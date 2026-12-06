@@ -1,0 +1,62 @@
+# Restore
+
+A restore has two halves: `i3cm-shipper fetch` reads a set from a target and writes the exchange
+format, verified; the kernel's restore command builds the instance or a tenant from that
+directory, up to a chosen point.
+
+> **State.** `fetch` and `verify-export` are built. The kernel's restore command for this format
+> is part of kernel 0.12 (**in progress**); until then the acceptance bench has a reference
+> restore that plays its part against the stand-in.
+
+## Fetch
+
+```sh
+# all tenants of the current set, with a holder's key
+i3cm-shipper fetch --config replica.toml --target offsite --identities holder.key --out export
+# one tenant, or several (comma-separated ids)
+i3cm-shipper fetch --config replica.toml --target offsite --identities holder.key --tenant <id> --out export-one
+# a replaced set, e.g. to reach a point before the current set's start
+i3cm-shipper fetch --config replica.toml --target offsite --identities holder.key --set <set> --out export-old
+i3cm-shipper verify-export export
+```
+
+- Without `--tenant`, every tenant of the set is fetched; a single tenant or a list is given
+  explicitly.
+- `--identities` is any one holder's key file; a plain set needs none.
+- `fetch` checks first without the data key (signed descriptor, signed head state, the manifest
+  chain up to it, checksums), then with it (record context, entry hash chain, contents). The
+  findings are in `verify.json`. An export with `ok: false` must not be restored without a
+  decision. `fetch` exits 1 in that case.
+- It works against any target: in house, a replica, or a tenant's own target.
+
+## The kernel's restore (kernel 0.12, in progress)
+
+The kernel restores one tenant per call from the directory, optionally under a new id and up to a
+transaction number of that tenant:
+
+```sh
+i3cm-server restore --tenant NAME [--as NEW] --from DIR [--until SEQ]
+```
+
+- It checks first that the modules the backup needs are installed in the same or a newer version,
+  then writes the objects, applies erasures up to `--until`, recomputes what is derived and runs
+  the module sync.
+- `--until` counts per tenant. Restoring "to a point in time" means choosing the last
+  transaction number committed before that time; a time option for this is not yet decided.
+- Credentials for third-party systems are not in the backup and must be entered again.
+- **Tokens.** With `--as` or `--until`, the restored tenant's tokens are revoked and their number
+  reported; they are issued anew. With a plain restore they stay valid, and a token revoked after
+  the last backed-up state is valid again: revoke it once more after the restore.
+- **Planned:** a list of tenants in one call (today "all" means one call per tenant), and a
+  two-phase restore as an option (current versions first, history afterwards); the full restore
+  stays the default.
+
+## After a restore
+
+- A shipper that kept running against a source that was rolled back sees chains that no longer
+  continue its targets. Start a new set (`new-set --force`) or a new target, so that the backup
+  does not mix two histories.
+- Erasures and redactions up to `--until` are applied by the restore; later ones are listed in
+  its report. Repeat them before the instance is released.
+- Run the comparison of your restore drill: the acceptance bench shows how
+  ([../developer/testing.md](../developer/testing.md)).
