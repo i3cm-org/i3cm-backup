@@ -39,8 +39,9 @@ nobody can delete a set earlier, so erased data stay in it until the lock ends.
 
 **Redaction** (overwriting named attributes of an object in place, kernel 0.12, **planned**)
 reaches the backup as a new change with a new number and a new entry that names what was
-redacted; old entries are not rewritten. The old values leave the backup with the next new set and
-the retirement of the old one.
+redacted; old entries are not rewritten. The old values stay in existing sets until a new set is
+started and the old one is retired; today the operator does both. Whether a redaction starts a new
+set automatically is an **open question**.
 
 ## Retention and new sets
 

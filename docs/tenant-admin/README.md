@@ -31,7 +31,7 @@ the tenant's target.
 
 ## Planned
 
-For kernel 0.12 the tenant administrator still asks the operator for a tenant backup, with the
-store and the holders' recipients. A `backup` module is **planned** in the operator tenant for
-targets, holders, runs and backlog as objects. Whether and how a tenant administrator can set up
-or trigger a tenant backup without the operator is not yet decided.
+The tenant administrator is meant to trigger a tenant backup. **Open question:** how, for kernel
+0.12. Proposed: the tenant administrator asks the operator, with the store and the holders'
+recipients, as today. The alternative: target and holders become objects in the tenant, while
+credentials and the scope of what the drone may read stay with the operator.

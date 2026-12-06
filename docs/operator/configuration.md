@@ -5,8 +5,8 @@ the shape and the decisions an operator makes; every key with its default is in
 [shipper/README.md §4](../../shipper/README.md#4-configuration-reference).
 
 > **In progress for kernel 0.12.** `[source]` is replaced by the address of the kernel and the
-> drone's token; the configuration moves into settings the operator keeps in the instance, and a
-> `backup` module is **planned** to hold targets, holders, runs and backlog as objects. The
+> drone's token. Where targets and holders are kept then (settings of the drone, or objects of a
+> `backup` module) is an **open question**. The
 > sections `[[target]]`, `[[replica]]` and `[alerts]` keep their meaning.
 
 ## Shape

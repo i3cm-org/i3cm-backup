@@ -11,7 +11,7 @@ An operator does not want to maintain hundreds of backups, one per tenant. A ten
 
 1. An instance backup holds every tenant in one set, each tenant in a chain of its own, so each can be restored alone.
 2. A tenant backup is a target with only that tenant's chain, its own holders and its own retention.
-3. Fetching a backup takes all tenants by default; a single tenant or a list is given explicitly. The kernel's restore takes one tenant per call; a list in one call is planned.
+3. Fetching a backup takes all tenants by default; a single tenant or a list is given explicitly. The restore itself is a kernel command, one tenant per call, optionally under a new id and up to a transaction number; the shipper only fetches. A list of tenants in one call and a two-phase restore (current versions first, history afterwards; the full restore stays the default) are confirmed as wishes but not yet offered by the kernel.
 
 ## Alternatives considered
 
@@ -20,4 +20,4 @@ An operator does not want to maintain hundreds of backups, one per tenant. A ten
 
 ## Consequences
 
-How a tenant administrator triggers a tenant backup without the operator is being decided; today the operator configures tenant targets.
+The decision says the tenant administrator triggers a tenant backup. **Open question:** how, for kernel 0.12: by asking the operator, or by keeping target and holders as objects in the tenant while credentials and scope stay with the operator. Today the operator configures tenant targets.

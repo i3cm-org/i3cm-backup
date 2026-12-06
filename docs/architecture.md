@@ -51,8 +51,8 @@ backup of the database cluster and the file store (see
 | New set and retire (erasure) | built, a new set starts from a base cut of every chain | **In progress:** a new set starts from number 0 of every tenant; no base cut |
 | Redaction | not applicable to the journal | **Planned:** a redacted object arrives as a new change with a new number; the backup gains an entry, old entries are never rewritten |
 | `fetch`, tenant filter | built (default: all tenants) | unchanged |
-| Restore | the bench's reference restore for the stand-in | **In progress:** the kernel's command, one tenant per call up to a transaction number; **planned:** a list of tenants, and two phases as an option |
-| Configuration and status as objects | file `config.toml`, status as JSON | **Planned:** a `backup` module with objects for targets, holders, runs and backlog |
+| Restore | the bench's reference restore for the stand-in | **In progress:** the kernel's command, one tenant per call up to a transaction number; requested of the kernel, not committed: a list of tenants, and two phases as an option |
+| Configuration and status as objects | file `config.toml`, status as JSON | **Open question:** what a `backup` module holds (targets, holders, events); running status stays with the shipper |
 | Journal gaps, bases, epochs, instance chain | built for the journal stand-in | **In progress:** dropped; they have no counterpart in the transaction sequence |
 | Large contents | held in memory whole | **Planned:** streamed, since a drone has little temporary space |
 
@@ -78,6 +78,8 @@ backup of the database cluster and the file store (see
   instance knows about them per tenant is in objects and therefore in the backup.
 - The state of the shipper itself (positions, keys); it is rebuilt from the target or, for keys,
   taken back with a holder's identity.
+- Volatile state (locks, sessions, caches), the instance's own secrets and the volumes of deployed
+  drones.
 
 ## Where to go next
 

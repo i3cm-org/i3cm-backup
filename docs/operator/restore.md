@@ -44,10 +44,10 @@ i3cm-server restore --tenant NAME [--as NEW] --from DIR [--until SEQ]
 - `--until` counts per tenant. Restoring "to a point in time" means choosing the last
   transaction number committed before that time; a time option for this is not yet decided.
 - Credentials for third-party systems are not in the backup and must be entered again.
-- **Tokens.** With `--as` or `--until`, the restored tenant's tokens are revoked and their number
+- **Tokens** (proposed, not yet confirmed). With `--as` or `--until`, the restored tenant's tokens are revoked and their number
   reported; they are issued anew. With a plain restore they stay valid, and a token revoked after
   the last backed-up state is valid again: revoke it once more after the restore.
-- **Planned:** a list of tenants in one call (today "all" means one call per tenant), and a
+- **Requested of the kernel, not committed:** a list of tenants in one call (today "all" means one call per tenant), and a
   two-phase restore as an option (current versions first, history afterwards); the full restore
   stays the default.
 
@@ -56,7 +56,8 @@ i3cm-server restore --tenant NAME [--as NEW] --from DIR [--until SEQ]
 - A shipper that kept running against a source that was rolled back sees chains that no longer
   continue its targets. Start a new set (`new-set --force`) or a new target, so that the backup
   does not mix two histories.
-- Erasures and redactions up to `--until` are applied by the restore; later ones are listed in
-  its report. Repeat them before the instance is released.
+- Erasures up to `--until` are applied by the restore; later ones are listed in its report. Repeat
+  them before the instance is released. **Open question:** whether redactions after `--until`
+  are always applied, or listed like erasures.
 - Run the comparison of your restore drill: the acceptance bench shows how
   ([../developer/testing.md](../developer/testing.md)).

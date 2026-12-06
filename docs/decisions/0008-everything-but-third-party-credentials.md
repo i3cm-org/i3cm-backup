@@ -12,6 +12,7 @@ A restore must bring back a working tenant: data, configuration, installed modul
 1. Everything that makes up the state of a tenant is a versioned object and therefore in the backup.
 2. Credentials for third-party systems (mail servers, office suites) are not in the backup; they are entered again after a restore.
 3. Module packages and the catalogue themselves come from the packages again; what a tenant knows about them is in objects.
+4. Volatile state (locks, sessions, caches), the instance's own secrets and the volumes of deployed drones are not in the backup.
 
 ## Alternatives considered
 

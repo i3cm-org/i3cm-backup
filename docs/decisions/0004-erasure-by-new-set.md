@@ -19,4 +19,4 @@ Data must sometimes be erased: a purged object, a removed tenant, a request unde
 
 ## Consequences
 
-A new set costs a full copy of the current data. It is also how retention is renewed: a set should be replaced at least once per retention period.
+A new set reads every tenant from number 0 again: the whole history minus what the kernel has erased, redacted rows in their current state. It is also how retention is renewed: a set should be replaced at least once per retention period.

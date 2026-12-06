@@ -76,7 +76,8 @@ reach in; prefer pushing from a host of its own. Details:
 
 ## Kernel 0.12: account, scope, token, trust (in progress)
 
-When the shipper runs as a drone against the kernel's backup routes, the operator also:
+Proposed, not yet confirmed: when the shipper runs as a drone against the kernel's backup routes,
+the operator also:
 
 - creates an ordinary account for it in the operator tenant, gives it the right `backup` and sets
   the scope of tenants it may read;

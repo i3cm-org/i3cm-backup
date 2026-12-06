@@ -1,6 +1,6 @@
 # 0010 — The shipper runs as a drone
 
-- Status: accepted in part (point 1 proposed)
+- Status: accepted in part (points 3 and 4 proposed or open)
 - Date: 2026-12-05
 
 ## Context
@@ -9,9 +9,10 @@ The backup reads the changes of many tenants and writes to stores out of house, 
 
 ## Decision
 
-1. Proposed, not yet confirmed: the shipper has an ordinary account in the operator tenant and the right `backup`; the operator sets which tenants it may read, and one token may cover several tenants.
-2. The shipper is a separate program (a drone), uses the operator interface instead of reading the database, and is started and supervised by `i3cm-start`, with its own data volume for positions and keys, and network access only to the names it is allowed.
-3. A `backup` module is planned for targets, holders, runs and backlog as objects.
+1. The shipper is a separate program (a drone) that uses the kernel's interface instead of reading the database. It has a backup credential of its own; one token may cover several tenants, and it fetches contents through download links like any other caller.
+2. It is started and supervised by `i3cm-start`, with its own data volume for positions and keys, and network access only to the names it is allowed.
+3. Proposed, not yet confirmed: the credential is an ordinary drone account in the operator tenant with the right `backup`, a scope object naming the tenants it may read, and tokens that expire after at most 90 days.
+4. **Open question:** a `backup` module is confirmed in principle, but what it holds is not: whether targets and holders are objects in it or settings of the drone, and which events become objects. Status that changes every run cannot be an object, since every object is itself a new transaction the shipper would back up.
 
 ## Alternatives considered
 

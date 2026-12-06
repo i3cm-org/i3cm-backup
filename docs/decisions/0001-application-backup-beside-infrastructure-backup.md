@@ -13,6 +13,8 @@ A database cluster backup with a write-ahead log archive restores a whole instan
 2. It does not replace a backup of the infrastructure (database cluster, file store, module volumes); the operator documentation describes both and how to run them together.
 3. The application backup can be switched off per instance. Switched off, it costs nothing at commit.
 
+**Open question:** with the transaction sequence as source, the kernel needs no switch of its own: "off" means that no shipper runs, and a shipper that falls behind never holds up the instance. An earlier design let a full journal put the instance into read-only mode by default; that mode would fall away. Both points are proposed and await confirmation.
+
 ## Alternatives considered
 
 - **Only an infrastructure backup:** no restore per tenant, no erasure in backups.

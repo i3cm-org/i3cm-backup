@@ -31,13 +31,17 @@ What follows for the shipper:
 - **Position.** It keeps, per tenant and target, the last number it has written; the kernel
   stores nothing about it and acknowledges nothing. Several shippers can read the same instance,
   each with its own position and targets. A shipper on an empty target starts at 0: a full backup.
-- **Account.** The shipper runs as a drone, intended with an ordinary account in the operator
-  tenant whose scope of tenants is set by the operator (proposed, not yet confirmed). `i3cm-start` starts it with its token,
+- **Account.** The shipper runs as a drone with a backup credential of its own; one token may
+  cover several tenants. Proposed, not yet confirmed: an ordinary account in the operator tenant
+  with the right `backup` and a scope of tenants set by the operator.
+- **Contents only by download link.** The shipper never asks for a content by its hash and never
+  builds links itself; hashes do not appear in addresses or logs. `i3cm-start` starts it with its token,
   data volume and the network names it may reach.
 - **Erased and redacted data.** What the kernel has erased is no longer delivered. A redaction is
   a new transaction with a new number; the change rows say what was redacted.
 - **Detecting a rolled-back source.** A source restored to an earlier state reuses numbers; the
-  shipper must compare what it stored with what the source now says before it continues.
+  shipper must compare what it stored with what the source now says before it continues. How it
+  does so reliably is not yet fixed.
 - **Not yet fixed** with the kernel: the field names of the change rows, the link to the
   replacement content of a redaction, and the exact input of the kernel's restore.
 
