@@ -35,8 +35,9 @@ What follows for the shipper:
   cover several tenants. Proposed, not yet confirmed: an ordinary account in the operator tenant
   with the right `backup` and a scope of tenants set by the operator.
 - **Contents only by download link.** The shipper never asks for a content by its hash and never
-  builds links itself; hashes do not appear in addresses or logs. `i3cm-start` starts it with its token,
-  data volume and the network names it may reach.
+  builds links itself; hashes do not appear in addresses or logs.
+- **Deployment.** `i3cm-start` starts the drone with its token, data volume and the network names it
+  may reach.
 - **Erased and redacted data.** What the kernel has erased is no longer delivered. A redaction is
   a new transaction with a new number; the change rows say what was redacted.
 - **Detecting a rolled-back source.** A source restored to an earlier state reuses numbers; the
