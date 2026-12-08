@@ -1,553 +1,376 @@
-//! Where the journal comes from.
+//! Where the backup comes from: the kernel's three routes for backup readers.
 //!
-//! * [`PgSource`]: the kernel's journal tables (role `i3cm_shipper`),
-//!   blobs from the file store (`<data dir>/blobs/<aa>/<bb>/<sha256>`, as `i3cm-store/src/files.rs`)
-//!   or the table `blob`.
-//! * [`DirSource`]: a directory in the exchange format. It stands in for the kernel until
-//!   0.12 has the journal, and it is what `fetch` writes, so a round trip can be compared.
+//! * `GET /v1/backup/tenants`: the tenants of the reader's scope, with their highest `seq`, its
+//!   commit time `lastSeqAt` and the `lifeId` that changes when a tenant is created or restored;
+//!   tenants removed for good as `{"id","name","purged":true,"purgedAt"}`.
+//! * `GET /v1/backup/tenants/{id}/changes?after=&maxRows=`: the rows of whole transactions after
+//!   `after`, as NDJSON; every transaction starts with its head line `{"seq","txn":{..}}`,
+//!   followed by its rows `{"seq","table","op","row"}`; the answer ends with
+//!   `{"end":true,"seq":..,"more":..}`. An answer without that line is incomplete.
+//! * `GET /v1/objects/{id}/content?at=&tenant=`: the bytes of a content, also in ranges; the
+//!   address comes ready in the field `download` of a content row.
 //!
-//! A source can also make a base cut: the rows of chains at one consistent point,
-//! without what was purged. The kernel makes it in PostgreSQL (`journal_base_rows`,
-//! `journal_base_refs`, read in one REPEATABLE READ snapshot with `journal_head`); a directory
-//! offers the bases that lie in it (`base/<chain>.json`).
+//! [`HttpSource`] reads them with the token of the drone account, re-read from its file at every
+//! `401` and otherwise every 60 s.
 
-use crate::journal::{Base, BaseRow, Entry, Event};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Head {
-    pub chain: String,
-    pub seq: i64,
-    pub committed_at: DateTime<Utc>,
-    #[serde(default)]
-    pub closed: bool,
+/// An error of the kernel (or of the way to it), in the classes the shipper acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceError {
+    /// `401`, also after reading the token file again.
+    Unauthorized,
+    /// The token file is empty or missing: the token is not there yet.
+    NoToken(String),
+    /// `403 backup.right_required` (or another refusal).
+    Denied(String),
+    /// `404 backup.tenant_unknown`: the tenant was purged or is out of the scope.
+    TenantUnknown,
+    /// `400 backup.after_invalid`: the position lies beyond the tenant's highest `seq`.
+    AfterInvalid,
+    /// `429 backup.too_many`: wait and ask again.
+    TooMany(Duration),
+    /// `503 content.not_restored`: the content of a restored tenant is not loaded yet.
+    NotRestored(Duration),
+    /// `404 content.lost`: the content did not come with a restore and will not come.
+    Lost,
+    /// `404` otherwise (`object.not_found`): the content is gone.
+    NotFound,
+    /// No connection, or a `5xx`.
+    Unreachable(String),
+    Other(String),
 }
 
-/// Entries of a chain the kernel discarded unsent (full journal in the mode "discard"):
-/// `from_seq..=to_seq` are gone. A set holding the chain only up to before `to_seq` cannot be
-/// continued; the shipper starts a new set from a base.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Gap {
-    pub chain: String,
-    pub from_seq: i64,
-    pub to_seq: i64,
-    pub at: DateTime<Utc>,
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SourceError::Unauthorized => write!(f, "the kernel refused the token (401)"),
+            SourceError::NoToken(m) => write!(f, "no token yet: {m}"),
+            SourceError::Denied(m) => write!(f, "the kernel refused the request: {m}"),
+            SourceError::TenantUnknown => write!(f, "backup.tenant_unknown"),
+            SourceError::AfterInvalid => write!(f, "backup.after_invalid"),
+            SourceError::TooMany(d) => write!(f, "backup.too_many (retry after {}s)", d.as_secs()),
+            SourceError::NotRestored(d) => write!(f, "content.not_restored (retry after {}s)", d.as_secs()),
+            SourceError::Lost => write!(f, "content.lost"),
+            SourceError::NotFound => write!(f, "object.not_found"),
+            SourceError::Unreachable(m) => write!(f, "kernel not reachable: {m}"),
+            SourceError::Other(m) => write!(f, "{m}"),
+        }
+    }
 }
 
-/// What a target reports back (`journal_target`, `journal_ack`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TargetReport {
+impl std::error::Error for SourceError {}
+
+/// One row of the tenants route.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tenant {
+    pub id: String,
     pub name: String,
-    pub mandatory: bool,
-    pub kind: String,
-    pub location: String,
-    pub avv: String,
-    pub heartbeat_at: DateTime<Utc>,
-    pub config_hash: String,
+    pub seq: i64,
+    pub last_seq_at: Option<DateTime<Utc>>,
+    pub life_id: Option<String>,
+    pub created_at: Option<String>,
+    pub purged: bool,
+    /// The row as the kernel sent it.
+    pub raw: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Ack {
-    pub target: String,
-    pub chain: String,
-    pub shipped_seq: i64,
-    pub complete_seq: i64,
-    pub acked_at: DateTime<Utc>,
-    pub receipt: String,
+impl Tenant {
+    pub fn from_value(v: Value) -> Result<Tenant, SourceError> {
+        let id = v["id"].as_str().ok_or_else(|| SourceError::Other("tenant row without id".into()))?.to_string();
+        Ok(Tenant {
+            name: v["name"].as_str().unwrap_or_default().to_string(),
+            seq: v["seq"].as_i64().unwrap_or(0),
+            last_seq_at: v["lastSeqAt"].as_str().and_then(crate::journal::parse_time),
+            life_id: v["lifeId"].as_str().map(String::from),
+            created_at: v["createdAt"].as_str().map(String::from),
+            purged: v["purged"].as_bool().unwrap_or(false),
+            id,
+            raw: v,
+        })
+    }
+
+    /// The row without what changes with every transaction (`seq`, `lastSeqAt`,
+    /// `contentsPending`): a set's tenant list is written again only when this changes.
+    pub fn identity(&self) -> Value {
+        let mut v = self.raw.clone();
+        if let Some(m) = v.as_object_mut() {
+            m.remove("seq");
+            m.remove("lastSeqAt");
+            m.remove("contentsPending");
+        }
+        v
+    }
+}
+
+/// The lines of one answer of `changes`, as they arrive.
+#[async_trait]
+pub trait Lines: Send {
+    /// The next line without its line end; `None` at the end of the answer.
+    async fn next_line(&mut self) -> Result<Option<String>, SourceError>;
+}
+
+/// A line of `changes`, classified.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Line {
+    Head { seq: i64, txn: Value, at: String },
+    Row { seq: i64, table: String, op: String, value: Value },
+    End { seq: i64, more: bool },
+}
+
+pub fn parse_line(l: &str) -> Result<Line, SourceError> {
+    let bad = |m: &str| SourceError::Other(format!("malformed line of changes ({m})"));
+    let v: Value = serde_json::from_str(l).map_err(|_| bad("not JSON"))?;
+    if v["end"].as_bool() == Some(true) {
+        return Ok(Line::End {
+            seq: v["seq"].as_i64().ok_or_else(|| bad("end without seq"))?,
+            more: v["more"].as_bool().unwrap_or(false),
+        });
+    }
+    let seq = v["seq"].as_i64().ok_or_else(|| bad("without seq"))?;
+    if v.get("txn").is_some() {
+        let txn = &v["txn"];
+        return Ok(Line::Head {
+            seq,
+            txn: txn.get("id").cloned().ok_or_else(|| bad("head without id"))?,
+            at: txn["at"].as_str().ok_or_else(|| bad("head without at"))?.to_string(),
+        });
+    }
+    Ok(Line::Row {
+        seq,
+        table: v["table"].as_str().ok_or_else(|| bad("row without table"))?.to_string(),
+        op: v["op"].as_str().ok_or_else(|| bad("row without op"))?.to_string(),
+        value: v,
+    })
 }
 
 #[async_trait]
 pub trait Source: Send + Sync {
-    async fn heads(&self) -> Result<Vec<Head>>;
-    /// Entries of `chain` with `seq > after`, at most `limit`, in order.
-    async fn read(&self, chain: &str, after: i64, limit: i64) -> Result<Vec<Entry>>;
-    async fn blob(&self, sha256: &str) -> Result<Option<Vec<u8>>>;
-    async fn report(&self, target: &TargetReport, acks: &[Ack]) -> Result<()>;
-    /// Bases of these chains at one consistent cut (chains without entries are left out);
-    /// `None` if the source cannot make one.
-    async fn base_cut(&self, chains: &[String]) -> Result<Option<Vec<Base>>> {
-        let _ = chains;
-        Ok(None)
-    }
-    /// Gaps the kernel recorded (discarded entries).
-    async fn gaps(&self) -> Result<Vec<Gap>> {
-        Ok(vec![])
-    }
+    async fn tenants(&self) -> Result<Vec<Tenant>, SourceError>;
+    async fn changes(&self, tenant: &str, after: i64, max_rows: i64) -> Result<Box<dyn Lines>, SourceError>;
+    /// The bytes of a content by its link; `range` is `(offset, length)`.
+    async fn content(&self, link: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, SourceError>;
 }
 
-pub fn blob_path(root: &Path, sha: &str) -> PathBuf {
-    root.join("blobs").join(&sha[..2]).join(&sha[2..4]).join(sha)
+/// A link of a content row: only paths of the content route are followed.
+pub fn valid_link(link: &str) -> bool {
+    link.starts_with("/v1/objects/") && link.contains("/content") && !link.contains("..") && !link.contains("://") && !link.contains('#')
 }
 
-pub fn base_path(root: &Path, chain: &str) -> PathBuf {
-    root.join("base").join(format!("{chain}.json"))
+pub struct HttpSource {
+    base: String,
+    token_file: PathBuf,
+    token: std::sync::Mutex<Option<(String, std::time::Instant)>>,
+    client: reqwest::Client,
 }
 
-pub fn entry_path(root: &Path, chain: &str, seq: i64) -> PathBuf {
-    root.join("chains").join(chain).join(format!("{seq:020}.json"))
-}
+/// The token is read again after this long, and at every `401`.
+const TOKEN_REREAD: Duration = Duration::from_secs(60);
 
-/// Write a file through a temporary name, so it appears whole or not at all.
-pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let dir = path.parent().context("path without parent")?;
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".{}.tmp", path.file_name().and_then(|f| f.to_str()).unwrap_or("x")));
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
-}
-
-pub struct DirSource {
-    pub root: PathBuf,
-}
-
-impl DirSource {
-    pub fn new(root: impl Into<PathBuf>) -> DirSource {
-        DirSource { root: root.into() }
-    }
-
-    pub fn append(&self, e: &Entry) -> Result<()> {
-        anyhow::ensure!(crate::keys::valid_chain(&e.chain), "invalid chain name {:?}", e.chain);
-        write_atomic(&entry_path(&self.root, &e.chain, e.seq), &serde_json::to_vec(e)?)
-    }
-
-    pub fn put_blob(&self, data: &[u8]) -> Result<String> {
-        let sha = crate::journal::sha256_hex(data);
-        let p = blob_path(&self.root, &sha);
-        // a file already there counts only if it holds what its name says
-        if std::fs::read(&p).map(|d| crate::journal::sha256_hex(&d) != sha).unwrap_or(true) {
-            write_atomic(&p, data)?;
-        }
-        Ok(sha)
-    }
-
-    /// Record a gap (`gaps.json`), as the kernel does when it discards entries.
-    pub fn put_gap(&self, g: &Gap) -> Result<()> {
-        let p = self.root.join("gaps.json");
-        let mut all: Vec<Gap> = match std::fs::read(&p) {
-            Ok(d) => serde_json::from_slice(&d)?,
-            Err(_) => vec![],
-        };
-        all.push(g.clone());
-        write_atomic(&p, &serde_json::to_vec_pretty(&all)?)
-    }
-
-    pub fn put_base(&self, b: &Base) -> Result<()> {
-        anyhow::ensure!(crate::keys::valid_chain(&b.chain), "invalid chain name {:?}", b.chain);
-        b.check()?;
-        write_atomic(&base_path(&self.root, &b.chain), &serde_json::to_vec(b)?)
-    }
-
-    pub fn base(&self, chain: &str) -> Result<Option<Base>> {
-        let p = base_path(&self.root, chain);
-        match std::fs::read(&p) {
-            Ok(d) => {
-                let b: Base = serde_json::from_slice(&d).with_context(|| format!("{} is not a base", p.display()))?;
-                anyhow::ensure!(b.chain == chain, "{} holds the base of {}", p.display(), b.chain);
-                b.check()?;
-                Ok(Some(b))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    pub fn close_chain(&self, chain: &str) -> Result<()> {
-        write_atomic(&self.root.join("chains").join(chain).join("CLOSED"), b"")
-    }
-
-    fn seqs(&self, chain: &str) -> Result<Vec<i64>> {
-        let dir = self.root.join("chains").join(chain);
-        let mut out = vec![];
-        for f in std::fs::read_dir(&dir).with_context(|| format!("cannot list {}", dir.display()))? {
-            let name = f?.file_name().into_string().unwrap_or_default();
-            if let Some(n) = name.strip_suffix(".json")
-                && !name.starts_with('.')
-                && let Ok(s) = n.parse::<i64>()
-            {
-                out.push(s);
-            }
-        }
-        out.sort();
-        Ok(out)
-    }
-
-    pub fn load(&self, chain: &str, seq: i64) -> Result<Entry> {
-        let p = entry_path(&self.root, chain, seq);
-        serde_json::from_slice(&std::fs::read(&p).with_context(|| format!("cannot read {}", p.display()))?).with_context(|| format!("{} is not an entry", p.display()))
-    }
-
-    /// Chains with entries or a base.
-    pub fn chains(&self) -> Result<Vec<String>> {
-        let mut out = std::collections::BTreeSet::new();
-        let dir = self.root.join("chains");
-        if dir.exists() {
-            for f in std::fs::read_dir(&dir)? {
-                let f = f?;
-                if f.file_type()?.is_dir() {
-                    out.insert(f.file_name().into_string().unwrap_or_default());
-                }
-            }
-        }
-        let dir = self.root.join("base");
-        if dir.exists() {
-            for f in std::fs::read_dir(&dir)? {
-                let name = f?.file_name().into_string().unwrap_or_default();
-                if let Some(c) = name.strip_suffix(".json")
-                    && !name.starts_with('.')
-                {
-                    out.insert(c.to_string());
-                }
-            }
-        }
-        Ok(out.into_iter().collect())
-    }
-
-    pub fn acks(&self, target: &str) -> Result<Vec<Ack>> {
-        let p = self.root.join("acks").join(format!("{target}.json"));
-        if !p.exists() {
-            return Ok(vec![]);
-        }
-        Ok(serde_json::from_slice(&std::fs::read(p)?)?)
-    }
-}
-
-#[async_trait]
-impl Source for DirSource {
-    async fn heads(&self) -> Result<Vec<Head>> {
-        let mut out = vec![];
-        for c in self.chains()? {
-            // a tenant chain being erased is not handed out until the kernel has blanked it
-            if self.root.join("chains").join(&c).join("ERASING").exists() {
-                continue;
-            }
-            let closed = self.root.join("chains").join(&c).join("CLOSED").exists();
-            let base = self.base(&c)?;
-            let last = if self.root.join("chains").join(&c).exists() { self.seqs(&c)?.last().copied() } else { None };
-            match (last, base) {
-                (Some(last), b) if b.as_ref().is_none_or(|b| last > b.seq) || b.is_none() => {
-                    let e = self.load(&c, last)?;
-                    out.push(Head {
-                        chain: c,
-                        seq: last,
-                        committed_at: e.committed_at,
-                        closed,
-                    });
-                }
-                (_, Some(b)) => out.push(Head {
-                    chain: c,
-                    seq: b.seq,
-                    committed_at: b.committed_at,
-                    closed,
-                }),
-                _ => {}
-            }
-        }
-        Ok(out)
-    }
-
-    async fn read(&self, chain: &str, after: i64, limit: i64) -> Result<Vec<Entry>> {
-        if !self.root.join("chains").join(chain).exists() {
-            return Ok(vec![]);
-        }
-        self.seqs(chain)?
-            .into_iter()
-            .filter(|s| *s > after)
-            .take(limit as usize)
-            .map(|s| self.load(chain, s))
-            .collect()
-    }
-
-    async fn blob(&self, sha256: &str) -> Result<Option<Vec<u8>>> {
-        let p = blob_path(&self.root, sha256);
-        match std::fs::read(&p) {
-            Ok(d) => Ok(Some(d)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("cannot read {}", p.display())),
-        }
-    }
-
-    async fn report(&self, target: &TargetReport, acks: &[Ack]) -> Result<()> {
-        write_atomic(&self.root.join("targets").join(format!("{}.json", target.name)), &serde_json::to_vec_pretty(target)?)?;
-        let mut all = self.acks(&target.name)?;
-        for a in acks {
-            all.retain(|x| x.chain != a.chain);
-            all.push(a.clone());
-        }
-        all.sort_by(|a, b| a.chain.cmp(&b.chain));
-        write_atomic(&self.root.join("acks").join(format!("{}.json", target.name)), &serde_json::to_vec_pretty(&all)?)
-    }
-
-    async fn gaps(&self) -> Result<Vec<Gap>> {
-        match std::fs::read(self.root.join("gaps.json")) {
-            Ok(d) => Ok(serde_json::from_slice(&d)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// The bases lying in the directory, if there is one for every chain asked for.
-    async fn base_cut(&self, chains: &[String]) -> Result<Option<Vec<Base>>> {
-        let mut out = vec![];
-        for c in chains {
-            match self.base(c)? {
-                Some(b) => out.push(b),
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(out))
-    }
-}
-
-pub struct PgSource {
-    client: tokio_postgres::Client,
-    data_dir: Option<PathBuf>,
-    url: String,
-    /// Whether `journal_head` has the column `erasing` (checked once per connection).
-    has_erasing: std::sync::OnceLock<bool>,
-}
-
-async fn pg_connect(url: &str) -> Result<tokio_postgres::Client> {
-    let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await.context("connect to the journal database")?;
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            tracing::error!("journal database connection: {e}");
-        }
-    });
-    Ok(client)
-}
-
-impl PgSource {
-    pub async fn connect(url: &str, data_dir: Option<PathBuf>) -> Result<PgSource> {
-        Ok(PgSource {
-            client: pg_connect(url).await?,
-            data_dir,
-            url: url.into(),
-            has_erasing: std::sync::OnceLock::new(),
+impl HttpSource {
+    pub fn new(base: &str, token_file: &Path) -> Result<HttpSource> {
+        Ok(HttpSource {
+            base: base.trim_end_matches('/').to_string(),
+            token_file: token_file.into(),
+            token: std::sync::Mutex::new(None),
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(120))
+                .build()?,
         })
     }
 
-    pub fn client(&self) -> &tokio_postgres::Client {
-        &self.client
+    fn token(&self, fresh: bool) -> Result<String, SourceError> {
+        let mut g = self.token.lock().unwrap_or_else(|e| e.into_inner());
+        if !fresh
+            && let Some((t, at)) = g.as_ref()
+            && at.elapsed() < TOKEN_REREAD
+        {
+            return Ok(t.clone());
+        }
+        let t = std::fs::read_to_string(&self.token_file).map_err(|e| SourceError::NoToken(format!("{}: {e}", self.token_file.display())))?;
+        let t = t.trim().to_string();
+        if t.is_empty() {
+            *g = None;
+            return Err(SourceError::NoToken(format!("{} is empty", self.token_file.display())));
+        }
+        *g = Some((t.clone(), std::time::Instant::now()));
+        Ok(t)
     }
 
-    /// Whether `journal_head` has the column `erasing` (once per connection, through the search path).
-    async fn has_erasing(&self) -> Result<bool> {
-        if let Some(b) = self.has_erasing.get() {
-            return Ok(*b);
+    async fn send(&self, path: &str, range: Option<(u64, u64)>) -> Result<reqwest::Response, SourceError> {
+        let mut fresh = false;
+        loop {
+            let token = self.token(fresh)?;
+            let mut req = self.client.get(format!("{}{path}", self.base)).bearer_auth(token);
+            if let Some((off, len)) = range {
+                req = req.header(reqwest::header::RANGE, format!("bytes={off}-{}", off + len.max(1) - 1));
+            }
+            let resp = req.send().await.map_err(|e| SourceError::Unreachable(e.without_url().to_string()))?;
+            let status = resp.status().as_u16();
+            if status == 401 && !fresh {
+                // the token may have been replaced: read the file again at once
+                fresh = true;
+                continue;
+            }
+            if resp.status().is_success() {
+                return Ok(resp);
+            }
+            return Err(error_of(resp).await);
         }
-        let b: bool = self
-            .client
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('journal_head') AND attname = 'erasing' AND NOT attisdropped)",
-                &[],
-            )
-            .await?
-            .get(0);
-        Ok(*self.has_erasing.get_or_init(|| b))
+    }
+}
+
+fn retry_after(h: &reqwest::header::HeaderMap) -> Duration {
+    Duration::from_secs(
+        h.get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1),
+    )
+}
+
+async fn error_of(resp: reqwest::Response) -> SourceError {
+    let status = resp.status().as_u16();
+    let retry = retry_after(resp.headers());
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    let id = body["error_id"].as_str().unwrap_or_default().to_string();
+    match (status, id.as_str()) {
+        (401, _) => SourceError::Unauthorized,
+        (403, _) => SourceError::Denied(if id.is_empty() { "403".into() } else { id }),
+        (404, "backup.tenant_unknown") => SourceError::TenantUnknown,
+        (404, "content.lost") => SourceError::Lost,
+        (404, _) => SourceError::NotFound,
+        (400, "backup.after_invalid") => SourceError::AfterInvalid,
+        (429, _) => SourceError::TooMany(retry),
+        (503, "content.not_restored") => SourceError::NotRestored(retry),
+        (s, _) if s >= 500 => SourceError::Unreachable(format!("{s} {id}")),
+        (s, _) => SourceError::Other(format!("{s} {id}")),
+    }
+}
+
+struct HttpLines {
+    stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes_alias::Bytes>> + Send>>,
+    buf: Vec<u8>,
+    done: bool,
+}
+
+mod bytes_alias {
+    pub use axum::body::Bytes;
+}
+
+#[async_trait]
+impl Lines for HttpLines {
+    async fn next_line(&mut self) -> Result<Option<String>, SourceError> {
+        use futures_util::StreamExt;
+        loop {
+            if let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
+                let rest = self.buf.split_off(i + 1);
+                let mut line = std::mem::replace(&mut self.buf, rest);
+                line.pop();
+                return String::from_utf8(line).map(Some).map_err(|_| SourceError::Other("line of changes is not UTF-8".into()));
+            }
+            if self.done {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                let line = std::mem::take(&mut self.buf);
+                return String::from_utf8(line).map(Some).map_err(|_| SourceError::Other("line of changes is not UTF-8".into()));
+            }
+            match self.stream.next().await {
+                Some(Ok(b)) => self.buf.extend_from_slice(&b),
+                // a broken answer ends here; the caller finds no end line
+                Some(Err(e)) => {
+                    tracing::warn!("answer of changes broke off: {}", e.without_url());
+                    self.done = true;
+                }
+                None => self.done = true,
+            }
+        }
     }
 }
 
 #[async_trait]
-impl Source for PgSource {
-    async fn heads(&self) -> Result<Vec<Head>> {
-        // `erasing`: a tenant chain whose payloads the kernel is still blanking after
-        // erasure kind=tenant is left out until it is done; kernels without the column have none
-        let has_erasing = self.has_erasing().await?;
-        let sql = if has_erasing {
-            "SELECT chain, seq, committed_at, closed FROM journal_head WHERE seq >= 0 AND NOT erasing ORDER BY chain"
-        } else {
-            "SELECT chain, seq, committed_at, closed FROM journal_head WHERE seq >= 0 ORDER BY chain"
-        };
-        let rows = self.client.query(sql, &[]).await?;
-        Ok(rows
+impl Source for HttpSource {
+    async fn tenants(&self) -> Result<Vec<Tenant>, SourceError> {
+        let resp = self.send("/v1/backup/tenants", None).await?;
+        let v: Value = resp.json().await.map_err(|e| SourceError::Unreachable(e.without_url().to_string()))?;
+        v["tenants"]
+            .as_array()
+            .ok_or_else(|| SourceError::Other("tenants: no list".into()))?
             .iter()
-            .map(|r| Head {
-                chain: r.get(0),
-                seq: r.get(1),
-                committed_at: r.get(2),
-                closed: r.get(3),
-            })
-            .collect())
+            .cloned()
+            .map(Tenant::from_value)
+            .collect()
     }
 
-    async fn read(&self, chain: &str, after: i64, limit: i64) -> Result<Vec<Entry>> {
-        // also here, not only in heads(): a purge that commits after the heads were read must not
-        // let its unblanked entries through
-        let sql = if self.has_erasing().await? {
-            "SELECT seq, epoch, prev, committed_at, body, hash FROM journal WHERE chain=$1 AND seq>$2 \
-             AND NOT EXISTS (SELECT 1 FROM journal_head h WHERE h.chain = $1 AND h.erasing) ORDER BY seq LIMIT $3"
-        } else {
-            "SELECT seq, epoch, prev, committed_at, body, hash FROM journal WHERE chain=$1 AND seq>$2 ORDER BY seq LIMIT $3"
-        };
-        let rows = self.client.query(sql, &[&chain, &after, &limit]).await?;
-        let mut out: Vec<Entry> = rows
-            .iter()
-            .map(|r| Entry {
-                chain: chain.into(),
-                seq: r.get(0),
-                epoch: r.get(1),
-                prev: r.get(2),
-                committed_at: r.get(3),
-                body: r.get(4),
-                hash: r.get(5),
-                events: vec![],
-            })
-            .collect();
-        if let (Some(first), Some(last)) = (out.first().map(|e| e.seq), out.last().map(|e| e.seq)) {
-            let ev = self
-                .client
-                .query(
-                    "SELECT seq, nonce, payload, erased FROM journal_event WHERE chain=$1 AND seq BETWEEN $2 AND $3 ORDER BY seq, idx",
-                    &[&chain, &first, &last],
-                )
-                .await?;
-            let mut i = 0;
-            for r in &ev {
-                let seq: i64 = r.get(0);
-                while i < out.len() && out[i].seq < seq {
-                    i += 1;
-                }
-                anyhow::ensure!(i < out.len() && out[i].seq == seq, "journal_event of {chain}#{seq} without its journal row");
-                out[i].events.push(Event {
-                    nonce: r.get(1),
-                    payload: r.get(2),
-                    erased: r.get(3),
-                });
+    async fn changes(&self, tenant: &str, after: i64, max_rows: i64) -> Result<Box<dyn Lines>, SourceError> {
+        if !crate::keys::valid_tenant(tenant) {
+            return Err(SourceError::Other(format!("invalid tenant id {tenant:?}")));
+        }
+        let resp = self.send(&format!("/v1/backup/tenants/{tenant}/changes?after={after}&maxRows={max_rows}"), None).await?;
+        Ok(Box::new(HttpLines {
+            stream: Box::pin(resp.bytes_stream()),
+            buf: vec![],
+            done: false,
+        }))
+    }
+
+    async fn content(&self, link: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, SourceError> {
+        if !valid_link(link) {
+            return Err(SourceError::Other("a content row names a link outside the content route".into()));
+        }
+        let resp = self.send(link, range).await?;
+        let partial = resp.status().as_u16() == 206;
+        let body = resp.bytes().await.map_err(|e| SourceError::Unreachable(e.without_url().to_string()))?.to_vec();
+        match range {
+            // a server that ignores the range sends everything
+            Some((off, len)) if !partial => Ok(body.into_iter().skip(off as usize).take(len as usize).collect()),
+            _ => Ok(body),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_are_classified() {
+        assert_eq!(
+            parse_line(r#"{"seq":7,"txn":{"at":"2026-12-07T10:00:00+00:00","id":1042,"seq":7}}"#).unwrap(),
+            Line::Head {
+                seq: 7,
+                txn: Value::from(1042),
+                at: "2026-12-07T10:00:00+00:00".into()
             }
-        }
-        Ok(out)
+        );
+        assert!(matches!(
+            parse_line(r#"{"seq":7,"table":"content","op":"opened","row":{}}"#).unwrap(),
+            Line::Row { seq: 7, .. }
+        ));
+        assert_eq!(parse_line(r#"{"end":true,"seq":9,"more":true}"#).unwrap(), Line::End { seq: 9, more: true });
+        assert!(parse_line("{").is_err());
+        assert!(parse_line(r#"{"table":"x"}"#).is_err());
     }
 
-    async fn blob(&self, sha256: &str) -> Result<Option<Vec<u8>>> {
-        if let Some(dir) = &self.data_dir {
-            match std::fs::read(blob_path(dir, sha256)) {
-                Ok(d) => return Ok(Some(d)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(self.client.query_opt("SELECT data FROM blob WHERE sha256=$1", &[&sha256]).await?.map(|r| r.get(0)))
+    #[test]
+    fn links_stay_on_the_content_route() {
+        assert!(valid_link("/v1/objects/0b8f/content?at=1001&tenant=7e5a"));
+        assert!(!valid_link("https://elsewhere/v1/objects/x/content"));
+        assert!(!valid_link("/v1/backup/tenants"));
+        assert!(!valid_link("/v1/objects/../admin/content"));
     }
 
-    async fn report(&self, t: &TargetReport, acks: &[Ack]) -> Result<()> {
-        self.client
-            .execute(
-                "INSERT INTO journal_target (name, mandatory, kind, location, avv, heartbeat_at, config_hash) VALUES ($1,$2,$3,$4,$5,$6,$7) \
-                 ON CONFLICT (name) DO UPDATE SET mandatory=EXCLUDED.mandatory, kind=EXCLUDED.kind, location=EXCLUDED.location, avv=EXCLUDED.avv, heartbeat_at=EXCLUDED.heartbeat_at, config_hash=EXCLUDED.config_hash",
-                &[&t.name, &t.mandatory, &t.kind, &t.location, &t.avv, &t.heartbeat_at, &t.config_hash],
-            )
-            .await?;
-        for a in acks {
-            self.client
-                .execute(
-                    "INSERT INTO journal_ack (target, chain, shipped_seq, complete_seq, acked_at, receipt) VALUES ($1,$2,$3,$4,$5,$6) \
-                     ON CONFLICT (target, chain) DO UPDATE SET shipped_seq=EXCLUDED.shipped_seq, complete_seq=EXCLUDED.complete_seq, acked_at=EXCLUDED.acked_at, receipt=EXCLUDED.receipt",
-                    &[&a.target, &a.chain, &a.shipped_seq, &a.complete_seq, &a.acked_at, &a.receipt],
-                )
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn gaps(&self) -> Result<Vec<Gap>> {
-        let has: bool = self.client.query_one("SELECT to_regclass('journal_gap') IS NOT NULL", &[]).await?.get(0);
-        if !has {
-            return Ok(vec![]);
-        }
-        Ok(self
-            .client
-            .query("SELECT chain, from_seq, to_seq, at FROM journal_gap ORDER BY at", &[])
-            .await?
-            .iter()
-            .map(|r| Gap {
-                chain: r.get(0),
-                from_seq: r.get(1),
-                to_seq: r.get(2),
-                at: r.get(3),
-            })
-            .collect())
-    }
-
-    /// One REPEATABLE READ snapshot on its own connection: heads, rows and contents agree.
-    async fn base_cut(&self, chains: &[String]) -> Result<Option<Vec<Base>>> {
-        let mut c = pg_connect(&self.url).await?;
-        let has: bool = c
-            .query_one(
-                "SELECT to_regproc('journal_base_rows') IS NOT NULL AND to_regproc('journal_base_refs') IS NOT NULL",
-                &[],
-            )
-            .await?
-            .get(0);
-        if !has {
-            return Ok(None);
-        }
-        // optional: the kernel's digest of the base rows
-        let has_digest: bool = c.query_one("SELECT to_regproc('journal_base_digest') IS NOT NULL", &[]).await?.get(0);
-        let tx = c
-            .build_transaction()
-            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .await?;
-        let mut out = vec![];
-        for ch in chains {
-            let Some(h) = tx
-                .query_opt("SELECT seq, epoch, hash, committed_at FROM journal_head WHERE chain=$1 AND seq >= 0", &[ch])
-                .await?
-            else {
-                continue;
-            };
-            let rows = tx
-                .query("SELECT tbl, data::text FROM journal_base_rows($1) ORDER BY 1, 2", &[ch])
-                .await
-                .with_context(|| format!("journal_base_rows({ch})"))?
-                .iter()
-                .map(|r| BaseRow { table: r.get(0), row: r.get(1) })
-                .collect();
-            let refs = tx
-                .query("SELECT DISTINCT sha256 FROM journal_base_refs($1) WHERE sha256 IS NOT NULL ORDER BY 1", &[ch])
-                .await
-                .with_context(|| format!("journal_base_refs({ch})"))?
-                .iter()
-                .map(|r| r.get(0))
-                .collect();
-            let digest = if has_digest {
-                tx.query_one("SELECT journal_base_digest($1)", &[ch])
-                    .await
-                    .with_context(|| format!("journal_base_digest({ch})"))?
-                    .try_get(0)
-                    .with_context(|| format!("journal_base_digest({ch}) must return text"))?
-            } else {
-                None
-            };
-            let b = Base {
-                chain: ch.clone(),
-                seq: h.get(0),
-                epoch: h.get(1),
-                hash: h.get(2),
-                committed_at: h.get(3),
-                rows,
-                refs,
-                digest,
-            };
-            b.check()?;
-            out.push(b);
-        }
-        tx.commit().await?;
-        Ok(Some(out))
+    #[test]
+    fn identity_leaves_out_what_moves() {
+        let t = Tenant::from_value(serde_json::json!({"id":"a","name":"acme","seq":5,"lastSeqAt":"2026-12-07T10:00:00+00:00","lifeId":"l1","contentsPending":true})).unwrap();
+        assert_eq!(t.seq, 5);
+        assert_eq!(t.identity(), serde_json::json!({"id":"a","name":"acme","lifeId":"l1"}));
     }
 }

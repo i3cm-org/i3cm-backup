@@ -2,7 +2,7 @@
 name = "i3cm-shipper"
 version = "0.1.0"
 edition = "2024"
-description = "Ships the i3cm backup journal, encrypted per set, to S3-compatible targets with Object Lock"
+description = "Backup drone of i3cm: reads the kernel's backup routes and ships them, sealed per set, to S3-compatible targets with Object Lock"
 license = "Apache-2.0"
 
 [dependencies]
@@ -12,20 +12,21 @@ async-trait = "0.1"
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
 aws-smithy-types = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
-tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,185 +1,694 @@
-//! Stand-in for the kernel's journal until 0.12 has it: writes chains as `journal_close()` would
-//! into a directory in the exchange format or into PostgreSQL tables
-//! of the same shape as the kernel's ([`PG_SCHEMA`]).
+//! Stand-in for the kernel's three routes for backup readers, in memory and over HTTP, in the row
+//! format of the kernel: heads `{"seq","txn":{..}}`, rows `{"seq","table","op","row"}` with
+//! camel case columns, a content row with `download`, the end line `{"end","seq","more"}`, and
+//! the tenant list with `lastSeqAt` and `lifeId`. It can also answer with the errors the shipper
+//! must handle (missing end line, a gap, refusals, contents that are gone or differ), and it
+//! counts what it was asked.
 
-use crate::journal::{Entry, GENESIS_PREV, build_entry, sha256_hex};
-use crate::source::DirSource;
-use anyhow::Result;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, SubsecRound, Utc};
-use rand::{Rng, RngCore};
-use serde_json::json;
+use rand::RngCore;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
-/// Tables of the journal as in the draft (only what the shipper reads and writes).
-pub const PG_SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS journal_head (chain text PRIMARY KEY, seq bigint NOT NULL, epoch bigint NOT NULL DEFAULT 1, hash text NOT NULL, committed_at timestamptz NOT NULL, closed boolean NOT NULL DEFAULT false);
-CREATE TABLE IF NOT EXISTS journal (chain text NOT NULL, seq bigint NOT NULL, epoch bigint NOT NULL, prev text NOT NULL, committed_at timestamptz NOT NULL, body bytea NOT NULL, hash text NOT NULL, bytes bigint NOT NULL, PRIMARY KEY (chain, seq));
-CREATE TABLE IF NOT EXISTS journal_event (chain text NOT NULL, seq bigint NOT NULL, idx int NOT NULL, nonce bytea NOT NULL, payload bytea, erased boolean NOT NULL DEFAULT false, PRIMARY KEY (chain, seq, idx));
-CREATE TABLE IF NOT EXISTS blob (sha256 text PRIMARY KEY, data bytea NOT NULL);
-CREATE TABLE IF NOT EXISTS journal_target (name text PRIMARY KEY, mandatory boolean NOT NULL, kind text NOT NULL, location text NOT NULL, avv text NOT NULL, heartbeat_at timestamptz NOT NULL, cert_expires_at timestamptz, config_hash text NOT NULL);
-CREATE TABLE IF NOT EXISTS journal_ack (target text NOT NULL, chain text NOT NULL, shipped_seq bigint NOT NULL, complete_seq bigint NOT NULL, acked_at timestamptz NOT NULL, receipt text NOT NULL, PRIMARY KEY (target, chain));
-"#;
-
-/// The base cut functions (`init-pg --base`); without them a source makes no base.
-pub const PG_BASE: &str = r#"
--- base cut: the stand-in has no business tables; its "rows" are the chain's position,
--- its contents all the chain ever referred to
-CREATE OR REPLACE FUNCTION journal_base_rows(ch text) RETURNS TABLE(tbl text, data jsonb) LANGUAGE sql STABLE AS $$
-  SELECT 'mock_state'::text, jsonb_build_object('chain', h.chain, 'seq', h.seq, 'hash', h.hash) FROM journal_head h WHERE h.chain = ch $$;
-CREATE OR REPLACE FUNCTION journal_base_refs(ch text) RETURNS TABLE(sha256 text) LANGUAGE sql STABLE AS $$
-  SELECT DISTINCT r FROM journal j, jsonb_array_elements_text(convert_from(j.body, 'UTF8')::jsonb -> 'refs') r WHERE j.chain = ch $$;
-"#;
-
-pub enum Sink<'a> {
-    Dir(&'a DirSource),
-    Pg(&'a tokio_postgres::Client),
+/// A row of a transaction, without its `seq` (given when served, so a tenant can be renumbered).
+#[derive(Debug, Clone)]
+pub struct MockRow {
+    pub table: String,
+    pub op: String,
+    pub row: Value,
+    /// Content rows that open carry the path of their bytes.
+    pub download: bool,
 }
 
-impl Sink<'_> {
-    async fn head(&self, chain: &str) -> Result<Option<(i64, String, DateTime<Utc>)>> {
-        match self {
-            Sink::Dir(d) => {
-                let es = crate::source::Source::read(*d, chain, -1, i64::MAX).await.unwrap_or_default();
-                Ok(es.last().map(|e| (e.seq, e.hash.clone(), e.committed_at)))
-            }
-            Sink::Pg(c) => Ok(c
-                .query_opt("SELECT seq, hash, committed_at FROM journal_head WHERE chain=$1", &[&chain])
-                .await?
-                .map(|r| (r.get(0), r.get(1), r.get(2)))),
-        }
-    }
+#[derive(Debug, Clone)]
+pub struct MockTxn {
+    pub id: i64,
+    pub at: String,
+    pub rows: Vec<MockRow>,
+}
 
-    async fn append(&self, e: &Entry) -> Result<()> {
-        match self {
-            Sink::Dir(d) => d.append(e),
-            Sink::Pg(c) => {
-                c.execute(
-                    "INSERT INTO journal (chain, seq, epoch, prev, committed_at, body, hash, bytes) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
-                    &[&e.chain, &e.seq, &e.epoch, &e.prev, &e.committed_at, &e.body, &e.hash, &(e.size() as i64)],
-                )
-                .await?;
-                for (i, ev) in e.events.iter().enumerate() {
-                    c.execute(
-                        "INSERT INTO journal_event (chain, seq, idx, nonce, payload, erased) VALUES ($1,$2,$3,$4,$5,$6)",
-                        &[&e.chain, &e.seq, &(i as i32), &ev.nonce, &ev.payload, &ev.erased],
-                    )
-                    .await?;
-                }
-                c.execute(
-                    "INSERT INTO journal_head (chain, seq, epoch, hash, committed_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (chain) DO UPDATE SET seq=EXCLUDED.seq, epoch=EXCLUDED.epoch, hash=EXCLUDED.hash, committed_at=EXCLUDED.committed_at",
-                    &[&e.chain, &e.seq, &e.epoch, &e.hash, &e.committed_at],
-                )
-                .await?;
-                Ok(())
-            }
-        }
-    }
+#[derive(Debug, Clone)]
+pub struct MockTenant {
+    pub id: String,
+    pub name: String,
+    pub root_room: String,
+    pub created_at: String,
+    pub life_id: String,
+    pub purged_at: Option<String>,
+    pub in_scope: bool,
+    pub contents_pending: bool,
+    pub txns: Vec<MockTxn>,
+    next_txn_id: i64,
+}
 
-    async fn put_blob(&self, data: &[u8]) -> Result<String> {
-        match self {
-            Sink::Dir(d) => d.put_blob(data),
-            Sink::Pg(c) => {
-                let sha = sha256_hex(data);
-                c.execute("INSERT INTO blob (sha256, data) VALUES ($1,$2) ON CONFLICT DO NOTHING", &[&sha, &data]).await?;
-                Ok(sha)
-            }
-        }
-    }
+/// How the mock misbehaves on purpose.
+#[derive(Debug, Default)]
+pub struct Faults {
+    /// The next answers of `changes` end without the end line (after half of their lines).
+    pub truncate: u32,
+    /// The next answer of `changes` leaves out its second transaction.
+    pub gap: u32,
+    /// Status and error id for the next answers of `tenants` and `changes`.
+    pub refuse: Option<(u16, String)>,
+    pub refuse_count: u32,
+    /// Answer every content request with 429 this many times.
+    pub too_many: u32,
+    /// Objects whose content answers `404 object.not_found`.
+    pub missing: BTreeSet<String>,
+    /// Objects whose content answers `404 content.lost`.
+    pub lost: BTreeSet<String>,
+    /// Objects whose content answers `503 content.not_restored`.
+    pub not_restored: BTreeSet<String>,
+    /// Objects whose bytes differ from this range (0-based) on.
+    pub differ_from_range: BTreeMap<String, u32>,
+    /// Every request fails with 503 (kernel down).
+    pub down: bool,
+}
 
-    async fn close(&self, chain: &str) -> Result<()> {
-        match self {
-            Sink::Dir(d) => d.close_chain(chain),
-            Sink::Pg(c) => {
-                c.execute("UPDATE journal_head SET closed=true WHERE chain=$1", &[&chain]).await?;
-                Ok(())
-            }
-        }
+#[derive(Debug, Default, Clone)]
+pub struct Counters {
+    pub tenants: u32,
+    pub changes: u32,
+    /// Content requests per object id.
+    pub content: BTreeMap<String, u32>,
+    /// Range requests per object id, by range number.
+    pub ranges: BTreeMap<String, Vec<u64>>,
+}
+
+impl Counters {
+    pub fn backup_requests(&self) -> u32 {
+        self.tenants + self.changes
     }
 }
 
-pub struct MockSpec {
-    pub tenants: Vec<String>,
-    pub entries: usize,
-    /// Every n-th entry carries a content (0: none).
-    pub blob_every: usize,
-    pub blob_size: usize,
+#[derive(Default)]
+struct Inner {
+    tenants: Vec<MockTenant>,
+    /// Bytes per tenant, object and version (`validFrom`).
+    contents: BTreeMap<(String, String, i64), Vec<u8>>,
+    /// Bytes that replaced every version of an object (redaction).
+    replaced: BTreeMap<(String, String), Vec<u8>>,
+    /// Objects removed for good.
+    purged: BTreeSet<(String, String)>,
+    /// Range numbers asked per object, for the counters.
+    clock: Option<DateTime<Utc>>,
 }
 
-/// Append to the chains (instance chain first). Returns the number of entries written.
-pub async fn generate(sink: &Sink<'_>, spec: &MockSpec) -> Result<usize> {
-    let mut n = 0;
-    let mut rng = rand::thread_rng();
-    let mut chains = vec![crate::keys::INSTANCE_CHAIN.to_string()];
-    chains.extend(spec.tenants.iter().map(|t| format!("t-{t}")));
-    for chain in chains {
-        let (mut seq, mut prev, mut at) = match sink.head(&chain).await? {
-            Some((s, h, t)) => (s + 1, h, t),
-            None => (0, GENESIS_PREV.to_string(), Utc::now() - chrono::Duration::seconds(spec.entries as i64 + 10)),
-        };
-        // like journal_close(): the commit time, at least one microsecond after the head (an old
-        // chain does not drift into the future)
-        let start = Utc::now() - chrono::Duration::milliseconds(spec.entries as i64 + 10);
-        if at < start {
-            at = start;
-        }
-        let count = if chain == crate::keys::INSTANCE_CHAIN { 2.min(spec.entries) } else { spec.entries };
-        for i in 0..count {
-            at += chrono::Duration::microseconds(rng.gen_range(1..1_000));
-            let mut refs = vec![];
-            let mut payloads = vec![];
-            if seq == 0 {
-                payloads.push(serde_json::to_vec(&json!({"op": "fact", "fact": "genesis", "empty": true}))?);
-            } else if chain == crate::keys::INSTANCE_CHAIN {
-                let mut pkg = vec![0u8; spec.blob_size.max(64)];
-                rng.fill_bytes(&mut pkg);
-                let sha = sink.put_blob(&pkg).await?;
-                refs.push(sha.clone());
-                payloads.push(serde_json::to_vec(&json!({"op": "put", "t": "module_install", "k": {"name": format!("mod{i}")}, "row": {"name": format!("mod{i}"), "version": "1.0.0", "sha256": sha, "pkg_sha256": sha, "key_id": "unsigned", "bundled": false}}))?);
-            } else {
-                let obj = uuid_like(&mut rng);
-                let tenant = chain.trim_start_matches("t-");
-                payloads.push(serde_json::to_vec(&json!({"op": "put", "t": "t_tasks_task", "k": {"tenant_id": tenant, "object_id": obj, "valid_from": 1000 + seq}, "row": {"title": format!("Task {seq}"), "done": false}}))?);
-                if seq > 1 {
-                    payloads.push(serde_json::to_vec(
-                        &json!({"op": "closed", "t": "object_state", "k": {"tenant_id": tenant, "object_id": obj, "valid_from": 999 + seq}, "valid_to": 1000 + seq}),
-                    )?);
-                }
-                if spec.blob_every > 0 && seq % spec.blob_every as i64 == 0 {
-                    let mut data = vec![0u8; spec.blob_size];
-                    rng.fill_bytes(&mut data);
-                    let sha = sink.put_blob(&data).await?;
-                    payloads.push(serde_json::to_vec(&json!({"op": "put", "t": "content", "k": {"tenant_id": tenant, "object_id": obj, "valid_from": 1000 + seq}, "row": {"sha256": sha, "media_type": "application/octet-stream", "size": data.len()}}))?);
-                    refs.push(sha);
-                }
-            }
-            let e = build_entry(&chain, seq, 1, &prev, at, &payloads, &refs);
-            sink.append(&e).await?;
-            prev = e.hash.clone();
-            at = e.committed_at;
-            seq += 1;
-            n += 1;
-        }
-    }
-    Ok(n)
+pub struct MockKernel {
+    inner: Mutex<Inner>,
+    pub token: Mutex<String>,
+    pub faults: Mutex<Faults>,
+    pub counters: Mutex<Counters>,
+    /// Size of the ranges the shipper asks for (to number them in the counters and faults).
+    pub part_size: Mutex<u64>,
 }
 
-pub async fn close(sink: &Sink<'_>, chain: &str) -> Result<()> {
-    let (seq, prev, at) = sink.head(chain).await?.ok_or_else(|| anyhow::anyhow!("no chain {chain}"))?;
-    let e = build_entry(
-        chain,
-        seq + 1,
-        1,
-        &prev,
-        (at + chrono::Duration::microseconds(1)).max(Utc::now().trunc_subsecs(6)),
-        &[serde_json::to_vec(&json!({"op": "fact", "fact": "erasure", "kind": "tenant"}))?],
-        &[],
-    );
-    sink.append(&e).await?;
-    sink.close(chain).await
-}
-
-fn uuid_like(rng: &mut impl RngCore) -> String {
+pub fn uuid() -> String {
     let mut b = [0u8; 16];
-    rng.fill_bytes(&mut b);
+    rand::thread_rng().fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
     let h = hex::encode(b);
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
+fn time(t: DateTime<Utc>) -> String {
+    t.trunc_subsecs(6).to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
+}
+
+impl MockKernel {
+    pub fn new(token: &str) -> Arc<MockKernel> {
+        Arc::new(MockKernel {
+            inner: Mutex::new(Inner::default()),
+            token: Mutex::new(token.into()),
+            faults: Mutex::new(Faults::default()),
+            counters: Mutex::new(Counters::default()),
+            part_size: Mutex::new(16 << 20),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn faults(&self) -> std::sync::MutexGuard<'_, Faults> {
+        self.faults.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn counters(&self) -> Counters {
+        self.counters.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Commit times from now on (for tests of lag and age); `None`: the real clock.
+    pub fn set_clock(&self, t: Option<DateTime<Utc>>) {
+        self.lock().clock = t;
+    }
+
+    pub fn add_tenant(&self, name: &str) -> String {
+        let id = uuid();
+        let now = self.lock().clock.unwrap_or_else(Utc::now);
+        self.lock().tenants.push(MockTenant {
+            id: id.clone(),
+            name: name.into(),
+            root_room: uuid(),
+            created_at: time(now),
+            life_id: uuid(),
+            purged_at: None,
+            in_scope: true,
+            contents_pending: false,
+            txns: vec![],
+            next_txn_id: 1001,
+        });
+        id
+    }
+
+    pub fn tenant(&self, id: &str) -> MockTenant {
+        self.lock().tenants.iter().find(|t| t.id == id).cloned().expect("tenant")
+    }
+
+    pub fn seq(&self, id: &str) -> i64 {
+        self.tenant(id).txns.len() as i64
+    }
+
+    /// Append a transaction; returns its `seq`.
+    pub fn txn(&self, tenant: &str, rows: Vec<MockRow>) -> i64 {
+        let mut g = self.lock();
+        let at = time(g.clock.unwrap_or_else(Utc::now));
+        let t = g.tenants.iter_mut().find(|t| t.id == tenant).expect("tenant");
+        let id = t.next_txn_id;
+        t.next_txn_id += 1;
+        t.txns.push(MockTxn { id, at, rows });
+        t.txns.len() as i64
+    }
+
+    /// The id the next transaction of a tenant gets (`validFrom` of its rows).
+    pub fn next_txn_id(&self, tenant: &str) -> i64 {
+        self.tenant(tenant).next_txn_id
+    }
+
+    fn row(table: &str, op: &str, row: Value) -> MockRow {
+        MockRow {
+            table: table.into(),
+            op: op.into(),
+            row,
+            download: false,
+        }
+    }
+
+    /// A new object of type `f:File` with a title and, if given, a content; returns its id and
+    /// the `seq` of the transaction.
+    pub fn put_object(&self, tenant: &str, title: &str, content: Option<Vec<u8>>) -> (String, i64) {
+        let obj = uuid();
+        let v = self.next_txn_id(tenant);
+        let mut rows = vec![
+            Self::row("object", "object", json!({"id": obj, "createdAt": time(Utc::now()), "createdBy": null, "createdTxn": v})),
+            Self::row("object_change", "opened", json!({"txn": v, "kind": 0, "objectId": obj})),
+            Self::row(
+                "object_state",
+                "opened",
+                json!({"roomId": uuid(), "objectId": obj, "deletedAt": null, "validFrom": v, "validTo": null}),
+            ),
+            Self::row("t_f_file", "opened", json!({"title": title, "objectId": obj, "validFrom": v, "validTo": null})),
+        ];
+        if let Some(c) = content {
+            rows.push(self.content_row(tenant, &obj, v, c));
+        }
+        let seq = self.txn(tenant, rows);
+        (obj, seq)
+    }
+
+    fn content_row(&self, tenant: &str, obj: &str, v: i64, c: Vec<u8>) -> MockRow {
+        let sha = crate::journal::sha256_hex(&c);
+        let size = c.len();
+        self.lock().contents.insert((tenant.into(), obj.into(), v), c);
+        MockRow {
+            table: "content".into(),
+            op: "opened".into(),
+            row: json!({"size": size, "sha256": sha, "filename": "file.bin", "objectId": obj, "mediaType": "application/octet-stream", "validFrom": v, "validTo": null}),
+            download: true,
+        }
+    }
+
+    /// A new version of an object: its title, and a new content if given.
+    pub fn update_object(&self, tenant: &str, obj: &str, title: &str, content: Option<Vec<u8>>) -> i64 {
+        let v = self.next_txn_id(tenant);
+        let from = self.current_from(tenant, obj, "t_f_file");
+        let mut rows = vec![
+            Self::row("object_change", "opened", json!({"txn": v, "kind": 0, "objectId": obj})),
+            Self::row("t_f_file", "closed", json!({"objectId": obj, "validFrom": from})),
+            Self::row("t_f_file", "opened", json!({"title": title, "objectId": obj, "validFrom": v, "validTo": null})),
+        ];
+        if let Some(c) = content {
+            if let Some(cf) = self.current_from(tenant, obj, "content").into() {
+                rows.push(Self::row("content", "closed", json!({"objectId": obj, "validFrom": cf})));
+            }
+            rows.push(self.content_row(tenant, obj, v, c));
+        }
+        self.txn(tenant, rows)
+    }
+
+    fn current_from(&self, tenant: &str, obj: &str, table: &str) -> i64 {
+        let t = self.tenant(tenant);
+        let mut from = 0;
+        for x in &t.txns {
+            for r in &x.rows {
+                if r.table == table && r.op == "opened" && r.row["objectId"] == obj {
+                    from = r.row["validFrom"].as_i64().unwrap_or(0);
+                }
+            }
+        }
+        from
+    }
+
+    /// One transaction with `n` rows of a type table (an import, a large change).
+    pub fn big_txn(&self, tenant: &str, n: usize, filler: usize) -> i64 {
+        let v = self.next_txn_id(tenant);
+        let pad = "x".repeat(filler);
+        let rows = (0..n)
+            .map(|i| {
+                Self::row(
+                    "t_f_file",
+                    "opened",
+                    json!({"title": format!("row {i} {pad}"), "objectId": uuid(), "validFrom": v, "validTo": null}),
+                )
+            })
+            .collect();
+        self.txn(tenant, rows)
+    }
+
+    /// Redact an object: its values replaced in place in every version, the content too if
+    /// `replacement` is given; a transaction with a row `redacted`.
+    pub fn redact(&self, tenant: &str, obj: &str, replacement: Option<Vec<u8>>) -> i64 {
+        let mut values = json!({"t_f_file": {"title": "xxx"}});
+        if let Some(c) = &replacement {
+            values["content"] = json!({"sha256": crate::journal::sha256_hex(c), "size": c.len()});
+            self.lock().replaced.insert((tenant.into(), obj.into()), c.clone());
+        }
+        // the rows of earlier versions change in place, the heads stay
+        {
+            let mut g = self.lock();
+            let t = g.tenants.iter_mut().find(|t| t.id == tenant).expect("tenant");
+            for x in &mut t.txns {
+                for r in &mut x.rows {
+                    if r.table == "t_f_file" && r.op == "opened" && r.row["objectId"] == obj {
+                        r.row["title"] = json!("xxx");
+                    }
+                    if let Some(c) = &replacement
+                        && r.table == "content"
+                        && r.op == "opened"
+                        && r.row["objectId"] == obj
+                    {
+                        r.row["sha256"] = json!(crate::journal::sha256_hex(c));
+                        r.row["size"] = json!(c.len());
+                    }
+                }
+            }
+        }
+        let id = self.lock().tenants.len() as i64;
+        self.txn(
+            tenant,
+            vec![Self::row(
+                "purge_log",
+                "redacted",
+                json!({"id": id, "at": time(Utc::now()), "kind": "redact", "target": obj, "who": "admin", "summary": {"values": values}}),
+            )],
+        )
+    }
+
+    /// Remove an object for good: its rows are no longer served, its contents are gone.
+    pub fn purge_object(&self, tenant: &str, obj: &str) -> i64 {
+        {
+            let mut g = self.lock();
+            g.purged.insert((tenant.into(), obj.into()));
+            let t = g.tenants.iter_mut().find(|t| t.id == tenant).expect("tenant");
+            for x in &mut t.txns {
+                x.rows.retain(|r| r.row["objectId"] != obj && r.row["id"] != obj);
+            }
+        }
+        self.txn(
+            tenant,
+            vec![Self::row(
+                "purge_log",
+                "purged",
+                json!({"id": 1, "at": time(Utc::now()), "kind": "object", "target": obj, "who": "admin", "summary": {}}),
+            )],
+        )
+    }
+
+    /// Remove a tenant for good.
+    pub fn purge_tenant(&self, tenant: &str) {
+        let mut g = self.lock();
+        let t = g.tenants.iter_mut().find(|t| t.id == tenant).expect("tenant");
+        t.purged_at = Some(time(Utc::now()));
+    }
+
+    /// A tenant restored under the same id: a new life, its transactions only up to `keep`, then
+    /// `more` new ones.
+    pub fn restore_same_id(&self, tenant: &str, keep: usize, more: usize) {
+        {
+            let mut g = self.lock();
+            let t = g.tenants.iter_mut().find(|t| t.id == tenant).expect("tenant");
+            t.txns.truncate(keep);
+            t.life_id = uuid();
+            t.purged_at = None;
+            t.next_txn_id += 500;
+        }
+        for i in 0..more {
+            self.put_object(tenant, &format!("after restore {i}"), None);
+        }
+    }
+
+    /// The same transactions numbered anew: the first one is left out (as a numbering that starts
+    /// elsewhere would), with or without a new life id.
+    pub fn renumber(&self, tenant: &str, new_life: bool) {
+        let mut g = self.lock();
+        let t = g.tenants.iter_mut().find(|t| t.id == tenant).expect("tenant");
+        if !t.txns.is_empty() {
+            t.txns.remove(0);
+        }
+        if new_life {
+            t.life_id = uuid();
+        }
+    }
+
+    /// Only the life id changes.
+    pub fn new_life(&self, tenant: &str) {
+        let mut g = self.lock();
+        g.tenants.iter_mut().find(|t| t.id == tenant).expect("tenant").life_id = uuid();
+    }
+
+    /// Change a value in the rows of the transaction `seq` in place (a redaction), head unchanged.
+    pub fn change_in_place(&self, tenant: &str, seq: i64) {
+        let mut g = self.lock();
+        let t = g.tenants.iter_mut().find(|t| t.id == tenant).expect("tenant");
+        for r in &mut t.txns[(seq - 1) as usize].rows {
+            if r.row.get("title").is_some() {
+                r.row["title"] = json!("xxx");
+            }
+        }
+    }
+
+    /// Drop the last transactions without a new life (a rolled back source).
+    pub fn truncate(&self, tenant: &str, keep: usize) {
+        let mut g = self.lock();
+        g.tenants.iter_mut().find(|t| t.id == tenant).expect("tenant").txns.truncate(keep);
+    }
+
+    pub fn set_scope(&self, tenant: &str, in_scope: bool) {
+        let mut g = self.lock();
+        g.tenants.iter_mut().find(|t| t.id == tenant).expect("tenant").in_scope = in_scope;
+    }
+
+    /// The lines of the transactions of a tenant after `after` as `changes` delivers them, without
+    /// the end line (to compare with what a fetch returns).
+    pub fn lines(&self, tenant: &str, after: i64) -> Vec<String> {
+        let t = self.tenant(tenant);
+        let mut out = vec![];
+        for (i, x) in t.txns.iter().enumerate() {
+            let seq = i as i64 + 1;
+            if seq > after {
+                out.extend(txn_lines(&t, seq, x));
+            }
+        }
+        out
+    }
+
+    fn tenants_json(&self) -> Value {
+        let g = self.lock();
+        let mut out = vec![];
+        for t in g.tenants.iter().filter(|t| t.in_scope) {
+            match &t.purged_at {
+                Some(p) => out.push(json!({"id": t.id, "name": t.name, "purged": true, "purgedAt": p})),
+                None => {
+                    let mut v = json!({
+                        "id": t.id, "name": t.name, "rootRoom": t.root_room, "createdAt": t.created_at, "development": false,
+                        "timeZone": null, "seq": t.txns.len(), "lastSeqAt": t.txns.last().map(|x| x.at.clone()), "lifeId": t.life_id,
+                    });
+                    if t.contents_pending {
+                        v["contentsPending"] = json!(true);
+                    }
+                    out.push(v);
+                }
+            }
+        }
+        json!({ "tenants": out })
+    }
+
+    /// Lines of one answer of `changes` (with the end line), or an error.
+    fn answer(&self, tenant: &str, after: i64, max_rows: i64) -> Result<Vec<String>, (u16, &'static str)> {
+        let t = {
+            let g = self.lock();
+            g.tenants.iter().find(|t| t.id == tenant && t.in_scope && t.purged_at.is_none()).cloned()
+        };
+        let Some(t) = t else { return Err((404, "backup.tenant_unknown")) };
+        if !(1..=100_000).contains(&max_rows) {
+            return Err((400, "backup.max_rows_invalid"));
+        }
+        let highest = t.txns.len() as i64;
+        if after < 0 || after > highest {
+            return Err((400, "backup.after_invalid"));
+        }
+        let mut out = vec![];
+        let (mut seq, mut rows) = (after, 0i64);
+        while seq < highest {
+            let x = &t.txns[seq as usize];
+            seq += 1;
+            let ls = txn_lines(&t, seq, x);
+            rows += ls.len() as i64;
+            out.push(ls);
+            if rows >= max_rows {
+                break;
+            }
+        }
+        {
+            let mut f = self.faults();
+            if f.gap > 0 && out.len() >= 3 {
+                f.gap -= 1;
+                out.remove(1);
+            }
+        }
+        let mut lines: Vec<String> = out.into_iter().flatten().collect();
+        lines.push(json!({"end": true, "seq": seq, "more": seq < highest}).to_string());
+        Ok(lines)
+    }
+}
+
+fn txn_lines(t: &MockTenant, seq: i64, x: &MockTxn) -> Vec<String> {
+    let mut out = vec![format!(
+        "{{\"seq\":{seq},\"txn\":{{\"at\":{},\"id\":{},\"seq\":{seq},\"tool\":null,\"audit\":[],\"module\":\"base\",\"account\":null,\"function\":\"write\"}}}}",
+        Value::String(x.at.clone()),
+        x.id
+    )];
+    for r in &x.rows {
+        let mut l = format!("{{\"seq\":{seq},\"table\":{},\"op\":\"{}\",\"row\":{}", Value::String(r.table.clone()), r.op, r.row);
+        if r.download {
+            let link = format!(
+                "/v1/objects/{}/content?at={}&tenant={}",
+                r.row["objectId"].as_str().unwrap_or_default(),
+                r.row["validFrom"],
+                t.id
+            );
+            l.push_str(&format!(",\"download\":{}", Value::String(link)));
+        }
+        l.push('}');
+        out.push(l);
+    }
+    out
+}
+
+fn error(status: u16, id: &str, retry: Option<u64>) -> Response {
+    let mut r = (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        axum::Json(json!({"error_id": id, "description": id, "params": {}})),
+    )
+        .into_response();
+    if let Some(s) = retry {
+        r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from(s));
+    }
+    r
+}
+
+impl MockKernel {
+    fn check(&self, h: &HeaderMap, backup_route: bool) -> Option<Response> {
+        if self.faults().down {
+            return Some(error(503, "server.unavailable", None));
+        }
+        let want = format!("Bearer {}", self.token.lock().unwrap_or_else(|e| e.into_inner()));
+        if h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some(want.as_str()) {
+            return Some(error(401, "auth.token_invalid", None));
+        }
+        if backup_route {
+            let mut f = self.faults();
+            if f.refuse_count > 0
+                && let Some((s, id)) = f.refuse.clone()
+            {
+                f.refuse_count -= 1;
+                return Some(error(s, &id, None));
+            }
+        }
+        None
+    }
+}
+
+async fn h_tenants(State(k): State<Arc<MockKernel>>, h: HeaderMap) -> Response {
+    k.counters.lock().unwrap_or_else(|e| e.into_inner()).tenants += 1;
+    if let Some(r) = k.check(&h, true) {
+        return r;
+    }
+    axum::Json(k.tenants_json()).into_response()
+}
+
+#[derive(Deserialize)]
+struct ChangesQ {
+    after: Option<i64>,
+    #[serde(rename = "maxRows")]
+    max_rows: Option<i64>,
+}
+
+async fn h_changes(State(k): State<Arc<MockKernel>>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<ChangesQ>) -> Response {
+    k.counters.lock().unwrap_or_else(|e| e.into_inner()).changes += 1;
+    if let Some(r) = k.check(&h, true) {
+        return r;
+    }
+    match k.answer(&id, q.after.unwrap_or(0), q.max_rows.unwrap_or(10_000)) {
+        Ok(mut lines) => {
+            {
+                let mut f = k.faults();
+                if f.truncate > 0 {
+                    f.truncate -= 1;
+                    let keep = (lines.len() - 1) / 2;
+                    lines.truncate(keep.max(1));
+                    // the connection drops: the last line ends without a line end
+                    let mut body = lines.join("\n");
+                    body.truncate(body.len().saturating_sub(3));
+                    return ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response();
+                }
+            }
+            let mut body = lines.join("\n");
+            body.push('\n');
+            ([(header::CONTENT_TYPE, "application/x-ndjson")], Body::from(body)).into_response()
+        }
+        Err((s, e)) => error(s, e, None),
+    }
+}
+
+#[derive(Deserialize)]
+struct ContentQ {
+    at: Option<i64>,
+    tenant: Option<String>,
+}
+
+fn range_of(h: &HeaderMap) -> Option<(u64, u64)> {
+    let v = h.get(header::RANGE)?.to_str().ok()?.strip_prefix("bytes=")?;
+    let (a, b) = v.split_once('-')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+async fn h_content(State(k): State<Arc<MockKernel>>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<ContentQ>) -> Response {
+    let range = range_of(&h);
+    let part_size = *k.part_size.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut c = k.counters.lock().unwrap_or_else(|e| e.into_inner());
+        *c.content.entry(id.clone()).or_default() += 1;
+        if let Some((a, _)) = range {
+            c.ranges.entry(id.clone()).or_default().push(a / part_size.max(1));
+        }
+    }
+    if let Some(r) = k.check(&h, false) {
+        return r;
+    }
+    {
+        let mut f = k.faults();
+        if f.too_many > 0 {
+            f.too_many -= 1;
+            return error(429, "backup.too_many", Some(0));
+        }
+        if f.missing.contains(&id) {
+            return error(404, "object.not_found", None);
+        }
+        if f.lost.contains(&id) {
+            return error(404, "content.lost", None);
+        }
+        if f.not_restored.contains(&id) {
+            return error(503, "content.not_restored", Some(1));
+        }
+    }
+    let tenant = q.tenant.unwrap_or_default();
+    let data = {
+        let g = k.lock();
+        if g.purged.contains(&(tenant.clone(), id.clone())) {
+            None
+        } else if let Some(r) = g.replaced.get(&(tenant.clone(), id.clone())) {
+            Some(r.clone())
+        } else {
+            g.contents.get(&(tenant.clone(), id.clone(), q.at.unwrap_or(0))).cloned()
+        }
+    };
+    let Some(mut data) = data else { return error(404, "object.not_found", None) };
+    if let Some(&from) = k.faults().differ_from_range.get(&id) {
+        let start = (from as u64 * part_size) as usize;
+        for b in data.iter_mut().skip(start) {
+            *b ^= 0x5a;
+        }
+    }
+    match range {
+        Some((a, b)) => {
+            let total = data.len() as u64;
+            let end = b.min(total.saturating_sub(1));
+            if a >= total {
+                return error(416, "range.invalid", None);
+            }
+            let slice = data[a as usize..=end as usize].to_vec();
+            let mut r = (StatusCode::PARTIAL_CONTENT, slice).into_response();
+            r.headers_mut()
+                .insert(header::CONTENT_RANGE, header::HeaderValue::from_str(&format!("bytes {a}-{end}/{total}")).expect("ascii"));
+            r
+        }
+        None => (StatusCode::OK, data).into_response(),
+    }
+}
+
+pub fn router(k: Arc<MockKernel>) -> axum::Router {
+    axum::Router::new()
+        .route("/v1/backup/tenants", axum::routing::get(h_tenants))
+        .route("/v1/backup/tenants/{id}/changes", axum::routing::get(h_changes))
+        .route("/v1/objects/{id}/content", axum::routing::get(h_content))
+        .with_state(k)
+}
+
+/// Serve the routes on `addr` (`127.0.0.1:0` for a free port); returns the base address.
+pub async fn serve(k: Arc<MockKernel>, addr: &str) -> anyhow::Result<String> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let local = listener.local_addr()?;
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, router(k)).await {
+            tracing::error!("mock kernel: {e}");
+        }
+    });
+    Ok(format!("http://{local}"))
+}
+
+/// Fill a kernel with tenants and transactions: each tenant gets `txns` transactions, every
+/// `content_every`-th with a content of `content_size` bytes (0: none).
+pub fn generate(k: &MockKernel, tenants: &[String], txns: usize, content_every: usize, content_size: usize) -> Vec<String> {
+    let mut ids = vec![];
+    for name in tenants {
+        let id = k.add_tenant(name);
+        for i in 1..=txns {
+            let content = (content_every > 0 && i % content_every == 0).then(|| {
+                let mut d = vec![0u8; content_size];
+                rand::thread_rng().fill_bytes(&mut d);
+                d
+            });
+            k.put_object(&id, &format!("{name} {i}"), content);
+        }
+        ids.push(id);
+    }
+    ids
 }

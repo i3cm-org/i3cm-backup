@@ -1,17 +1,32 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
-use i3cm_shipper::config::{Config, SourceConfig};
-use i3cm_shipper::source::{DirSource, PgSource, Source};
+use clap::{Args, Parser, Subcommand};
+use i3cm_shipper::config::Config;
+use i3cm_shipper::source::{HttpSource, Source, SourceError};
 use i3cm_shipper::store::{ObjectStore, S3Store};
 use i3cm_shipper::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "i3cm-shipper", version, about = "Ships the i3cm backup journal to S3-compatible targets with Object Lock")]
+#[command(
+    name = "i3cm-shipper",
+    version,
+    about = "Backup drone of i3cm: ships the kernel's backup routes to S3-compatible targets with Object Lock"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// Where the kernel is, and the drone account's token.
+#[derive(Args, Clone)]
+struct Kernel {
+    /// Address of the instance, e.g. `https://erp.example.org`.
+    #[arg(long, env = "I3CM_SHIPPER_SERVER")]
+    server: String,
+    /// File holding the drone account's token; read again at every 401 and every minute.
+    #[arg(long, env = "I3CM_SHIPPER_TOKEN_FILE")]
+    token_file: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -20,16 +35,21 @@ enum Cmd {
     Run {
         #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
         config: PathBuf,
+        #[command(flatten)]
+        kernel: Kernel,
     },
-    /// One pass over every target, then exit (non-zero if a target had errors).
+    /// One round over every target, then exit (non-zero if a target had errors).
     Once {
         #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
         config: PathBuf,
+        #[command(flatten)]
+        kernel: Kernel,
         /// Act as if this much time had passed (tests of the flush rules), e.g. `2m`.
         #[arg(long)]
         advance: Option<String>,
     },
-    /// Copy from one target to a replica (pull out of house); `--loop` keeps going.
+    /// Copy from one target to a replica (pull out of house, or push beside the in-house
+    /// target); `--loop` keeps going.
     Replicate {
         #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
         config: PathBuf,
@@ -40,15 +60,15 @@ enum Cmd {
         #[arg(long = "loop")]
         keep: bool,
     },
-    /// Dead man's switch at a target: exit 2 if the newest valid signed head state is too old or missing,
-    /// or if invalid head states lie on the target.
+    /// Dead man's switch at a target: exit 2 if the newest valid signed head state is too old or
+    /// missing, or if invalid head states lie on the target.
     Watch {
         #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
         config: PathBuf,
         #[arg(long)]
         target: String,
     },
-    /// Fetch one set from a target into the exchange format for `i3cm-server restore --from`.
+    /// Fetch one set from a target into the exchange format for a restore.
     Fetch {
         #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
         config: PathBuf,
@@ -59,32 +79,36 @@ enum Cmd {
         identities: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
-        /// The set (default: the newest with a valid head state).
+        /// The set (default: the current one).
         #[arg(long)]
         set: Option<String>,
-        /// Only these chains (name or pseudonym).
-        #[arg(long)]
-        chain: Vec<String>,
-        /// Only these tenants (id), together with the instance chain they need.
+        /// Only these tenants (id or name); repeatable or comma separated.
         #[arg(long, value_delimiter = ',')]
         tenant: Vec<String>,
     },
-    /// Check the chains of a directory in the exchange format.
-    VerifyExport { dir: PathBuf },
+    /// Check a directory in the exchange format.
+    VerifyExport {
+        dir: PathBuf,
+        /// A pending content is an error.
+        #[arg(long)]
+        complete: bool,
+    },
     /// Create a holder's key (age); prints its recipient for `holders` of a target. Keep the file
     /// away from the instance.
     HolderKeygen {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Start a new set on a target: base of every chain without what was purged; the
-    /// old set stays until it is retired.
+    /// Begin a new set on a target beside the current one; the drone switches once it has
+    /// caught up. Refused while the current set is not complete, unless `--force`.
     NewSet {
         #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
         config: PathBuf,
+        #[command(flatten)]
+        kernel: Kernel,
         #[arg(long)]
         target: String,
-        /// Switch even if the old set is not complete up to the cut, or cannot be continued.
+        /// Begin even if the current set is not complete, and switch at once.
         #[arg(long)]
         force: bool,
     },
@@ -94,6 +118,7 @@ enum Cmd {
         config: PathBuf,
         #[arg(long)]
         target: String,
+        /// age recipient (`age1…`).
         #[arg(long)]
         recipient: String,
     },
@@ -104,8 +129,8 @@ enum Cmd {
         #[arg(long)]
         target: String,
     },
-    /// Take a set's data key back from the target with a holder's identity (new instance host
-    /// that continues the set).
+    /// Take a set's data key back from the target with a holder's identity (a new host that
+    /// continues the set).
     SetKey {
         #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
         config: PathBuf,
@@ -117,7 +142,7 @@ enum Cmd {
         identities: PathBuf,
     },
     /// Delete a replaced set from a target once its retention has passed (Object Lock refuses
-    /// earlier); never the current set.
+    /// earlier); never a running set.
     RetireSet {
         #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
         config: PathBuf,
@@ -125,18 +150,6 @@ enum Cmd {
         target: String,
         #[arg(long)]
         set: String,
-    },
-    /// Stand-in for `i3cm-server journal export`: the journal tables into the exchange format.
-    ExportPg {
-        #[arg(long)]
-        url_file: PathBuf,
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long)]
-        out: PathBuf,
-        /// Also a base cut of every chain (`base/`), entries only after it.
-        #[arg(long)]
-        base: bool,
     },
     /// Write a probe object under retention, then try to delete that version and to overwrite it:
     /// the target must refuse both. Run it with credentials that may delete, or the delete check
@@ -147,7 +160,7 @@ enum Cmd {
         #[arg(long)]
         target: String,
     },
-    /// Create a signing key (head states, acknowledgements); prints the public key.
+    /// Create a signing key (head states, descriptors, acknowledgements); prints the public key.
     SigningKeygen {
         #[arg(long)]
         out: PathBuf,
@@ -159,31 +172,28 @@ enum Cmd {
         #[arg(long)]
         target: String,
     },
-    /// Stand-in for the kernel: create the journal tables in PostgreSQL.
-    InitPg {
-        #[arg(long)]
-        url_file: PathBuf,
-        /// Also the base cut functions.
-        #[arg(long)]
-        base: bool,
-    },
-    /// Stand-in for the kernel: append entries to chains (directory or PostgreSQL).
+    /// Stand-in for the kernel's backup routes, in memory, for tests without a kernel.
     Mock {
+        /// Address to listen on.
+        #[arg(long, default_value = "127.0.0.1:8099")]
+        listen: String,
+        /// File with the token the stand-in accepts.
         #[arg(long)]
-        dir: Option<PathBuf>,
-        #[arg(long)]
-        pg_url_file: Option<PathBuf>,
+        token_file: PathBuf,
+        /// Tenants to create (names).
         #[arg(long, value_delimiter = ',')]
         tenants: Vec<String>,
+        /// Transactions per tenant at start.
         #[arg(long, default_value_t = 20)]
-        entries: usize,
+        txns: usize,
+        /// Every n-th transaction carries a content (0: none).
         #[arg(long, default_value_t = 5)]
-        blob_every: usize,
+        content_every: usize,
         #[arg(long, default_value_t = 4096)]
-        blob_size: usize,
-        /// Close this chain (purged tenant) instead.
-        #[arg(long)]
-        close: Option<String>,
+        content_size: usize,
+        /// One new transaction per tenant this often (`0s`: none), e.g. `5s`.
+        #[arg(long, default_value = "0s")]
+        every: String,
     },
     /// Print the state of every target.
     Status {
@@ -192,99 +202,61 @@ enum Cmd {
     },
 }
 
-async fn open_source(cfg: &Config) -> Result<Arc<dyn Source>> {
-    match cfg.source.as_ref().context("configuration has no [source]")? {
-        SourceConfig::Dir { path } => Ok(Arc::new(DirSource::new(path))),
-        SourceConfig::Pg { url_file, data_dir } => {
-            let url = std::fs::read_to_string(url_file).with_context(|| format!("cannot read {}", url_file.display()))?;
-            Ok(Arc::new(PgSource::connect(url.trim(), data_dir.clone()).await?))
-        }
-    }
-}
-
 fn store_of(cfg: &Config, name: &str) -> Result<Arc<dyn ObjectStore>> {
     Ok(Arc::new(S3Store::new(&cfg.target(name)?.s3)?))
 }
 
-/// The shipper of one target only (locks only that target).
-/// A copier from a target to a replica (pull on the replica's host, push in house), with its
-/// process lock.
+fn drone(cfg: &Config, kernel: &Kernel) -> Result<ship::Drone> {
+    let source: Arc<dyn Source> = Arc::new(HttpSource::new(&kernel.server, &kernel.token_file)?);
+    ship::Drone::new(cfg, source, &|name| store_of(cfg, name))
+}
+
+/// A copier from a target to a replica, with its process lock.
 fn replicator(cfg: &Config, from: &str, to: &str, signing_key_file: &std::path::Path) -> Result<(replicate::Replicator, std::fs::File)> {
-    let dst_t = cfg.target(to)?;
-    std::fs::create_dir_all(&cfg.state_dir)?;
-    let state_path = cfg.state_dir.join(format!("replica-{to}.json"));
-    let lock_path = cfg.state_dir.join(format!("replica-{to}.lock"));
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
-    lock.try_lock().map_err(|_| anyhow::anyhow!("another process replicates to {to} ({} is locked)", lock_path.display()))?;
+    anyhow::ensure!(keys::valid_target(to), "invalid replica name {to:?}");
     let signer = Arc::new(crypto::SigningKey::read(signing_key_file)?);
-    let mut trusted = cfg.trusted_heads_keys.clone();
-    if cfg.source.is_some() {
-        // pushing from the instance's own configuration: its head states are trusted
-        let k = crypto::SigningKey::read(&cfg.signing_key_file).context("the instance's signing key")?;
-        anyhow::ensure!(k.public_hex() != signer.public_hex(), "replica {to}: the acknowledgement key must not be the instance's key");
-        trusted.push(k.public_hex());
-    }
-    Ok((
-        replicate::Replicator {
-            name: to.into(),
-            from_name: from.into(),
-            src: store_of(cfg, from)?,
-            dst: store_of(cfg, to)?,
-            policy: dst_t.policy.clone(),
-            signer,
-            trusted,
-            alerts: cfg.alerts.clone(),
-            alerter: alerts::Alerter::new(cfg.alerts.webhook.clone()),
-            state: replicate::Replicator::load_state(&state_path)?,
-            state_path,
-        },
-        lock,
-    ))
-}
-
-/// The push replicas of a configuration.
-fn pushers(cfg: &Config) -> Result<Vec<(replicate::Replicator, std::fs::File)>> {
-    cfg.replicas
-        .iter()
-        .filter(|r| r.mode == config::ReplicaMode::Push)
-        .map(|r| {
-            let f = r.signing_key_file.as_deref().expect("checked in Config::load");
-            let k = crypto::SigningKey::read(f)?;
-            // its acknowledgements must count where they arrive
-            anyhow::ensure!(
-                cfg.trusted_ack_keys.contains(&k.public_hex()),
-                "push replica {}: the public key of {} is not in trusted_ack_keys",
-                r.name,
-                f.display()
-            );
-            replicator(cfg, &r.via, &r.name, f)
-        })
-        .collect()
-}
-
-async fn shipper(config: &PathBuf, name: &str) -> Result<ship::Shipper> {
-    let cfg = Config::load(config)?;
-    let text = std::fs::read_to_string(config)?;
-    let t = cfg.target(name)?;
-    anyhow::ensure!(!cfg.replicas.iter().any(|r| r.name == name), "{name} is a replica, not a target the shipper writes to");
-    let source = open_source(&cfg).await?;
-    let keys = Arc::new(keys::Keys::open(&cfg.keys_dir)?);
-    let signer = Arc::new(crypto::SigningKey::read(&cfg.signing_key_file)?);
-    ship::Shipper::new(t, store_of(&cfg, name)?, source, keys, signer, &cfg, Config::hash(&text))
-}
-
-async fn shippers(config: &PathBuf) -> Result<Vec<ship::Shipper>> {
-    let cfg = Config::load(config)?;
-    let text = std::fs::read_to_string(config)?;
-    let source = open_source(&cfg).await?;
-    let keys = Arc::new(keys::Keys::open(&cfg.keys_dir)?);
-    let signer = Arc::new(crypto::SigningKey::read(&cfg.signing_key_file)?);
+    let state_path = cfg.state_dir.join(format!("replica-{}.json", keys::target_hash(to)));
     std::fs::create_dir_all(&cfg.state_dir)?;
-    cfg.targets
-        .iter()
-        .filter(|t| !cfg.replicas.iter().any(|r| r.name == t.name))
-        .map(|t| ship::Shipper::new(t, store_of(&cfg, &t.name)?, source.clone(), keys.clone(), signer.clone(), &cfg, Config::hash(&text)))
-        .collect()
+    let lock_path = cfg.state_dir.join(format!("replica-{}.lock", keys::target_hash(to)));
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+    lock.try_lock()
+        .map_err(|_| anyhow::anyhow!("another process copies to {to} ({} is locked)", lock_path.display()))?;
+    let r = replicate::Replicator {
+        name: to.into(),
+        from_name: from.into(),
+        src: store_of(cfg, from)?,
+        dst: store_of(cfg, to)?,
+        policy: cfg.target(to)?.policy.clone(),
+        signer,
+        trusted: cfg.trusted_heads_keys.clone(),
+        alerts: cfg.alerts.clone(),
+        alerter: alerts::Alerter::new(cfg.alerts.webhook.clone()),
+        state: replicate::Replicator::load_state(&state_path)?,
+        state_path,
+    };
+    Ok((r, lock))
+}
+
+fn unauthorized(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| matches!(c.downcast_ref::<SourceError>(), Some(SourceError::Unauthorized)))
+}
+
+/// Keys trusted for the drone's own head states and descriptors.
+fn trusted(cfg: &Config) -> Vec<String> {
+    let mut t = cfg.trusted_heads_keys.clone();
+    if let Ok(k) = crypto::SigningKey::read(&cfg.signing_key_file) {
+        t.push(k.public_hex());
+    }
+    t
+}
+
+fn print_reports(reps: &[ship::RoundReport]) -> bool {
+    let mut failed = false;
+    for r in reps {
+        println!("{}", serde_json::to_string(r).unwrap_or_default());
+        failed |= !r.errors.is_empty();
+    }
+    failed
 }
 
 #[tokio::main]
@@ -295,79 +267,56 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Run { config } => {
+        Cmd::Run { config, kernel } => {
             let cfg = Config::load(&config)?;
-            let mut ships = shippers(&config).await?;
-            // each push replica in its own task: a slow off-site store never holds up shipping
-            let every = cfg.heads_interval.clamp(std::time::Duration::from_secs(10), std::time::Duration::from_secs(60));
-            for (mut r, lock) in pushers(&cfg)? {
-                tokio::spawn(async move {
-                    let _lock = lock;
-                    loop {
-                        if let Err(e) = r.round(chrono::Utc::now()).await {
-                            tracing::error!(replica = %r.name, "{e:#}");
-                        }
-                        tokio::time::sleep(every).await;
-                    }
-                });
-            }
+            let mut d = drone(&cfg, &kernel)?;
             loop {
-                for s in &mut ships {
-                    if let Err(e) = s.round(chrono::Utc::now()).await {
-                        tracing::error!(target = %s.name, "{e:#}");
+                match d.round(chrono::Utc::now()).await {
+                    Ok(reps) => {
+                        for r in reps.iter().filter(|r| !r.errors.is_empty()) {
+                            tracing::error!(target = %r.target, "{}", r.errors.join("; "));
+                        }
                     }
+                    Err(e) if unauthorized(&e) => {
+                        tracing::error!("{e:#}");
+                        std::process::exit(4);
+                    }
+                    Err(e) => tracing::error!("{e:#}"),
                 }
-                tokio::time::sleep(cfg.poll_interval).await;
+                tokio::time::sleep(cfg.poll()).await;
             }
         }
-        Cmd::Once { config, advance } => {
+        Cmd::Once { config, kernel, advance } => {
+            let cfg = Config::load(&config)?;
             let mut now = chrono::Utc::now();
             if let Some(a) = advance {
                 now += chrono::Duration::from_std(config::parse_duration(&a)?)?;
             }
-            let mut failed = false;
-            for s in &mut shippers(&config).await? {
-                match s.round(now).await {
-                    Ok(r) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({"target": s.name, "set": s.state.set, "new_set": r.new_set, "gap": r.gap, "bases": r.bases, "segments": r.segments, "blobs": r.blobs, "heads": r.heads, "errors": r.errors})
-                        );
-                        failed |= !r.errors.is_empty();
-                    }
-                    Err(e) => {
-                        println!("{}", serde_json::json!({"target": s.name, "error": format!("{e:#}")}));
-                        failed = true;
+            let mut d = drone(&cfg, &kernel)?;
+            match d.round(now).await {
+                Ok(reps) => {
+                    if print_reports(&reps) {
+                        std::process::exit(1);
                     }
                 }
-            }
-            let cfg = Config::load(&config)?;
-            for (r, _) in &mut pushers(&cfg)? {
-                match r.round(now).await {
-                    Ok(rep) => {
-                        println!(
-                            "{}",
-                            serde_json::json!({"push": r.name, "manifests": rep.manifests, "objects": rep.objects, "errors": rep.errors})
-                        );
-                        failed |= !rep.errors.is_empty();
-                    }
-                    Err(e) => {
-                        println!("{}", serde_json::json!({"push": r.name, "error": format!("{e:#}")}));
-                        failed = true;
-                    }
+                Err(e) if unauthorized(&e) => {
+                    eprintln!("{e:#}");
+                    std::process::exit(4);
                 }
-            }
-            if failed {
-                std::process::exit(1);
+                Err(e) => return Err(e),
             }
         }
         Cmd::Replicate { config, from, to, keep } => {
             let cfg = Config::load(&config)?;
             let key = match cfg.replicas.iter().find(|r| r.name == to) {
                 Some(r) if r.mode == config::ReplicaMode::Push => {
-                    let f = r.signing_key_file.clone().expect("checked");
+                    let f = r.signing_key_file.clone().context("a push replica needs signing_key_file in the copier's configuration")?;
                     let k = crypto::SigningKey::read(&f)?;
-                    anyhow::ensure!(cfg.trusted_ack_keys.contains(&k.public_hex()), "push replica {to}: the public key of {} is not in trusted_ack_keys", f.display());
+                    anyhow::ensure!(
+                        cfg.trusted_ack_keys.contains(&k.public_hex()),
+                        "push replica {to}: the public key of {} is not in trusted_ack_keys",
+                        f.display()
+                    );
                     f
                 }
                 _ => cfg.signing_key_file.clone(),
@@ -380,7 +329,6 @@ async fn main() -> Result<()> {
                             "{}",
                             serde_json::json!({"replica": to, "manifests": rep.manifests, "objects": rep.objects, "errors": rep.errors})
                         );
-                        // a single run reports chain errors in its exit code too
                         if !keep && !rep.errors.is_empty() {
                             std::process::exit(1);
                         }
@@ -395,7 +343,7 @@ async fn main() -> Result<()> {
                 if !keep {
                     break;
                 }
-                tokio::time::sleep(cfg.poll_interval.max(std::time::Duration::from_secs(10))).await;
+                tokio::time::sleep(cfg.poll().max(std::time::Duration::from_secs(10))).await;
             }
         }
         Cmd::Watch { config, target } => {
@@ -416,13 +364,13 @@ async fn main() -> Result<()> {
             let dead = !found.is_empty();
             // active alerts persist between runs, so raised and cleared are each sent once
             std::fs::create_dir_all(&cfg.state_dir)?;
-            let path = cfg.state_dir.join(format!("watch-{target}.json"));
+            let path = cfg.state_dir.join(format!("watch-{}.json", keys::target_hash(&target)));
             let mut active: std::collections::BTreeMap<String, state::Alert> = std::fs::read(&path).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
             alerts::Alerter::new(cfg.alerts.webhook.clone()).sync(&mut active, &target, found).await;
-            source::write_atomic(&path, &serde_json::to_vec_pretty(&active)?)?;
+            state::write_atomic(&path, &serde_json::to_vec_pretty(&active)?)?;
             println!(
                 "{}",
-                serde_json::json!({"target": target, "heads_at": h.as_ref().map(|x| x.body.at), "dead": dead, "invalid": invalid.len()})
+                serde_json::json!({"target": target, "heads_at": h.as_ref().map(|x| x.body.at), "sealed": h.as_ref().map(|x| x.body.sealed), "dead": dead, "invalid": invalid.len()})
             );
             if dead {
                 std::process::exit(2);
@@ -434,7 +382,6 @@ async fn main() -> Result<()> {
             identities,
             out,
             set,
-            mut chain,
             tenant,
         } => {
             let cfg = Config::load(&config)?;
@@ -446,16 +393,7 @@ async fn main() -> Result<()> {
             if out.exists() && std::fs::read_dir(&out)?.next().is_some() {
                 bail!("{} is not empty", out.display());
             }
-            // a tenant comes with the instance chain it needs (catalogue, module packages), from an
-            // instance backup; a tenant backup has none
-            for t in &tenant {
-                chain.push(format!("t-{t}"));
-            }
-            let instance_scope = cfg.target(&target)?.scope == config::ScopeKind::Instance;
-            if !tenant.is_empty() && instance_scope && !chain.iter().any(|c| c == keys::INSTANCE_CHAIN) {
-                chain.push(keys::INSTANCE_CHAIN.into());
-            }
-            let rep = fetch::fetch(store, &target, &cfg.trusted_heads_keys, &ids, &out, &chain, set.as_deref(), chrono::Utc::now()).await?;
+            let rep = fetch::fetch(store, &target, &cfg.trusted_heads_keys, &ids, &out, &tenant, set.as_deref(), chrono::Utc::now()).await?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({"ok": rep.ok, "set": rep.set, "encrypted": rep.encrypted, "heads_ok": rep.heads_ok, "heads_invalid": rep.heads_invalid, "chains": rep.chains})).unwrap_or_default()
@@ -464,157 +402,77 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Cmd::VerifyExport { dir } => {
-            let src = DirSource::new(&dir);
-            let mut ok = true;
-            for c in src.chains()? {
-                let base = src.base(&c)?;
-                let (after, prev) = base.as_ref().map_or((-1, journal::GENESIS_PREV.to_string()), |b| (b.seq, b.hash.clone()));
-                if let Some(b) = &base {
-                    for r in &b.refs {
-                        if src.blob(r).await?.is_none() {
-                            ok = false;
-                            println!("{c} base: content {r} missing");
-                        }
-                    }
-                }
-                let es = src.read(&c, after, i64::MAX).await?;
-                match journal::verify_run(&es, after, &prev) {
-                    Ok(h) => println!("{c}: base {after}, {} entries, head {h}", es.len()),
-                    Err(e) => {
-                        ok = false;
-                        println!("{c}: {e:#}");
-                    }
-                }
-                for e in &es {
-                    for r in e.body()?.refs {
-                        if src.blob(&r).await?.is_none() && !e.events.iter().any(|x| x.erased) {
-                            ok = false;
-                            println!("{c}#{}: content {r} missing", e.seq);
-                        }
-                    }
-                }
+        Cmd::VerifyExport { dir, complete } => {
+            let problems = fetch::verify_export(&dir, complete)?;
+            for p in &problems {
+                println!("{p}");
             }
-            if !ok {
+            if !problems.is_empty() {
                 std::process::exit(1);
             }
+            println!("ok");
         }
         Cmd::HolderKeygen { out } => {
             let id = crypto::Identity::generate();
-            crypto::write_secret(&out, format!("# i3cm backup holder key, keep away from the instance\n{}\n", crypto::identity_string(&id)).as_bytes())?;
+            crypto::write_secret(
+                &out,
+                format!("# i3cm backup holder key, keep away from the instance\n{}\n", crypto::identity_string(&id)).as_bytes(),
+            )?;
             println!("{}", id.to_public());
         }
-        Cmd::NewSet { config, target, force } => {
-            let mut s = shipper(&config, &target).await?;
-            let r = s.new_set(chrono::Utc::now(), force).await?;
-            println!(
-                "{}",
-                serde_json::json!({"target": target, "set": r.new_set, "bases": r.bases, "segments": r.segments, "errors": r.errors})
-            );
-            if !r.errors.is_empty() {
+        Cmd::NewSet { config, kernel, target, force } => {
+            let cfg = Config::load(&config)?;
+            let mut d = drone(&cfg, &kernel)?;
+            let now = chrono::Utc::now();
+            d.plan_new_set(&target, force, now).await?;
+            let reps = d.round(now).await?;
+            if print_reports(&reps) {
                 std::process::exit(1);
             }
         }
         Cmd::HolderAdd { config, target, recipient } => {
-            let mut s = shipper(&config, &target).await?;
+            let cfg = Config::load(&config)?;
+            let t = cfg.target(&target)?;
+            let keys = Arc::new(keys::Keys::open(&cfg.keys_dir)?);
+            let signer = Arc::new(crypto::SigningKey::read(&cfg.signing_key_file)?);
+            let mut s = ship::Shipper::new(&cfg, t, store_of(&cfg, &target)?, keys, signer)?;
             let id = s.add_holder(&crypto::parse_recipient(&recipient)?, chrono::Utc::now()).await?;
-            println!("{}", serde_json::json!({"target": target, "set": s.state.set, "holder": id}));
+            println!("{}", serde_json::json!({"target": target, "set": s.state.set(), "holder": id}));
         }
         Cmd::Sets { config, target } => {
             let cfg = Config::load(&config)?;
-            let mut trusted = cfg.trusted_heads_keys.clone();
-            if let Ok(k) = crypto::SigningKey::read(&cfg.signing_key_file) {
-                trusted.push(k.public_hex());
-            }
-            let info = sets::info(store_of(&cfg, &target)?, &trusted, chrono::Utc::now()).await?;
+            let info = sets::info(store_of(&cfg, &target)?, &trusted(&cfg), chrono::Utc::now()).await?;
             println!("{}", serde_json::to_string_pretty(&info)?);
         }
-        Cmd::SetKey {
-            config,
-            target,
-            set,
-            identities,
-        } => {
+        Cmd::SetKey { config, target, set, identities } => {
             let cfg = Config::load(&config)?;
             let root = store_of(&cfg, &target)?;
-            let mut trusted = cfg.trusted_heads_keys.clone();
-            if let Ok(k) = crypto::SigningKey::read(&cfg.signing_key_file) {
-                trusted.push(k.public_hex());
-            }
-            let d = sets::descriptor(&*root, &set, &trusted).await?.with_context(|| format!("set {set} has no descriptor"))?;
+            let d = sets::descriptor(&*root, &set, &trusted(&cfg))
+                .await?
+                .with_context(|| format!("set {set} has no descriptor"))?;
             anyhow::ensure!(d.target == target, "set {set} belongs to target {}", d.target);
-            let k = if d.encrypted {
-                sets::reader(&*root, &d, &crypto::read_identities(&identities)?).await?
-            } else {
-                bail!("set {set} is plain: its key cannot be taken back from the target; start a new set")
-            };
+            anyhow::ensure!(d.encrypted, "set {set} is plain: its key cannot be taken back from the target; start a new set");
+            let k = sets::reader(&*root, &d, &crypto::read_identities(&identities)?).await?;
             keys::Keys::open(&cfg.keys_dir)?.save(&target, &k)?;
             println!("key of set {set} kept in {}", cfg.keys_dir.display());
         }
         Cmd::RetireSet { config, target, set } => {
             let cfg = Config::load(&config)?;
             let st = state::StateFile::new(&cfg.state_dir, &target).load()?;
-            anyhow::ensure!(st.set.as_deref() != Some(set.as_str()), "set {set} is the current set of {target}");
             let root = store_of(&cfg, &target)?;
-            let mut trusted = cfg.trusted_heads_keys.clone();
-            if let Ok(k) = crypto::SigningKey::read(&cfg.signing_key_file) {
-                trusted.push(k.public_hex());
-            }
-            // only a set a newer one replaced: a valid set with a head state names it as predecessor
-            let succ = sets::successor(root.clone(), &set, &trusted, chrono::Utc::now()).await?;
-            anyhow::ensure!(succ.is_some(), "set {set} was not replaced: no valid set with a head state names it as predecessor");
-            let r = sets::retire(&*root, &set).await?;
-            if r.refused == 0 {
+            let r = sets::retire_replaced(root, &set, &trusted(&cfg), &st, chrono::Utc::now()).await?;
+            if r.refused == 0 && r.deleted > 0 {
                 let _ = keys::Keys::open(&cfg.keys_dir)?.remove(&target, &set);
                 let mut st = st;
                 for o in st.old_sets.iter_mut().filter(|o| o.set == set) {
                     o.retired = true;
                 }
-                std::fs::create_dir_all(&cfg.state_dir)?;
                 state::StateFile::new(&cfg.state_dir, &target).save(&st)?;
             }
-            println!("{}", serde_json::json!({"target": target, "set": set, "successor": succ, "deleted": r.deleted, "refused": r.refused, "first_refusal": r.first_refusal}));
+            println!("{}", serde_json::to_string(&r)?);
             if r.refused > 0 {
                 std::process::exit(1);
             }
-        }
-        Cmd::ExportPg { url_file, data_dir, out, base } => {
-            let pg = PgSource::connect(std::fs::read_to_string(&url_file)?.trim(), data_dir).await?;
-            let dir = DirSource::new(&out);
-            let mut n = 0;
-            let heads = pg.heads().await?;
-            let mut starts = std::collections::BTreeMap::new();
-            if base {
-                let chains: Vec<String> = heads.iter().map(|h| h.chain.clone()).collect();
-                for b in pg.base_cut(&chains).await?.context("the database makes no base cut")? {
-                    for r in &b.refs {
-                        dir.put_blob(&pg.blob(r).await?.with_context(|| format!("content {r} of the base missing"))?)?;
-                    }
-                    starts.insert(b.chain.clone(), b.seq);
-                    dir.put_base(&b)?;
-                }
-            }
-            for h in heads {
-                let mut after = starts.get(&h.chain).copied().unwrap_or(-1);
-                loop {
-                    let es = pg.read(&h.chain, after, 500).await?;
-                    let Some(l) = es.last().map(|e| e.seq) else { break };
-                    for e in &es {
-                        dir.append(e)?;
-                        for r in e.body()?.refs {
-                            if let Some(b) = pg.blob(&r).await? {
-                                dir.put_blob(&b)?;
-                            }
-                        }
-                        n += 1;
-                    }
-                    after = l;
-                }
-                if h.closed {
-                    dir.close_chain(&h.chain)?;
-                }
-            }
-            println!("{n} entries");
         }
         Cmd::ProbeLock { config, target } => {
             let cfg = Config::load(&config)?;
@@ -657,51 +515,58 @@ async fn main() -> Result<()> {
             }
             println!("bucket of {target} created with Object Lock");
         }
-        Cmd::InitPg { url_file, base } => {
-            let url = std::fs::read_to_string(&url_file)?;
-            let pg = PgSource::connect(url.trim(), None).await?;
-            pg.client().batch_execute(mock::PG_SCHEMA).await?;
-            if base {
-                pg.client().batch_execute(mock::PG_BASE).await?;
-            }
-        }
         Cmd::Mock {
-            dir,
-            pg_url_file,
+            listen,
+            token_file,
             tenants,
-            entries,
-            blob_every,
-            blob_size,
-            close,
+            txns,
+            content_every,
+            content_size,
+            every,
         } => {
-            let spec = mock::MockSpec {
-                tenants,
-                entries,
-                blob_every,
-                blob_size,
-            };
-            let (d, pg);
-            let sink = match (&dir, &pg_url_file) {
-                (Some(p), None) => {
-                    d = DirSource::new(p);
-                    mock::Sink::Dir(&d)
+            let token = std::fs::read_to_string(&token_file).with_context(|| format!("cannot read {}", token_file.display()))?;
+            let k = mock::MockKernel::new(token.trim());
+            let ids = mock::generate(&k, &tenants, txns, content_every, content_size);
+            let base = mock::serve(k.clone(), &listen).await?;
+            println!("{}", serde_json::json!({"listen": base, "tenants": ids}));
+            let every = config::parse_duration(&every)?;
+            loop {
+                if every.is_zero() {
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                    continue;
                 }
-                (None, Some(f)) => {
-                    pg = PgSource::connect(std::fs::read_to_string(f)?.trim(), None).await?;
-                    mock::Sink::Pg(pg.client())
+                tokio::time::sleep(every).await;
+                for id in &ids {
+                    k.put_object(id, "tick", None);
                 }
-                _ => bail!("give exactly one of --dir and --pg-url-file"),
-            };
-            match close {
-                Some(c) => mock::close(&sink, &c).await?,
-                None => println!("{} entries", mock::generate(&sink, &spec).await?),
             }
         }
         Cmd::Status { config } => {
             let cfg = Config::load(&config)?;
-            for t in &cfg.targets {
+            for t in cfg.shipping_targets() {
                 let s = state::StateFile::new(&cfg.state_dir, &t.name).load()?;
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"target": t.name, "state": s}))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "target": t.name,
+                        "drone": cfg.drone_name(),
+                        "profile": cfg.profile,
+                        "mode": cfg.mode,
+                        "effective": {
+                            "poll_interval_s": cfg.poll().as_secs(),
+                            "flush_on": format!("{:?}", t.policy.flush.on()).to_lowercase(),
+                            "flush_max_bytes": t.policy.flush.max_bytes(),
+                            "flush_max_age_s": t.policy.flush.max_age().as_secs(),
+                            "binaries_when": format!("{:?}", t.policy.binaries.when).to_lowercase(),
+                            "max_rows": cfg.max_rows,
+                            "downloads": cfg.downloads,
+                            "inline_max": cfg.inline_max,
+                            "part_size": cfg.part_size,
+                            "buffer_budget": cfg.buffer_budget,
+                        },
+                        "state": s,
+                    }))?
+                );
             }
         }
     }

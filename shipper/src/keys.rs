@@ -1,32 +1,35 @@
-//! Keys on the instance.
+//! Keys on the instance, and the names the shipper accepts.
 //!
-//! `keys_dir/<target>/<set>.key` holds the data key of a set the shipper writes, readable only by
-//! its owner; nothing else on the instance opens a set. The key of a set that a new one replaced
-//! is removed from the instance at the switch: from then on only the set's holders can open it.
-//! A new instance host that must continue a set takes its key back from the target
-//! with a holder's identity (`set-key`).
+//! `keys_dir/<h>/<set>.key` holds the data key of a set the shipper writes, readable only by its
+//! owner; `<h>` is derived from the target's name ([`target_hash`]), so no name of a target ever
+//! becomes part of a path. The key of a set that a new one replaced is removed from the instance
+//! at the switch: from then on only the set's holders can open it. A new instance host that must
+//! continue a set takes its key back from the target with a holder's identity (`set-key`).
 
 use crate::crypto::SetKey;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const INSTANCE_CHAIN: &str = "instance";
-
-pub fn valid_chain(chain: &str) -> bool {
-    !chain.is_empty() && chain.len() <= 80 && chain.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+/// A target's name: `[a-z0-9-]`, 1 to 40 characters.
+pub fn valid_target(name: &str) -> bool {
+    (1..=40).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-/// An epoch number: 1 to 6 digits. Longer runs are no epoch: the last group of a UUID has 12
-/// characters, so `…-e<11 digits>` of a tenant id is never read as an epoch.
-pub fn is_epoch(n: &str) -> bool {
-    (1..=6).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit())
+/// A tenant id as the kernel gives it (a UUID): hex digits and `-`, at most 64 characters.
+pub fn valid_tenant(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
 }
 
-/// Whether `chain` is the chain `name` or one of its later epochs (`<name>-e<n>`, a new chain
-/// per epoch after a restore or after switching the backup on again).
-pub fn same_lineage(chain: &str, name: &str) -> bool {
-    chain == name || chain.strip_prefix(name).and_then(|r| r.strip_prefix("-e")).is_some_and(is_epoch)
+/// Files of a target on the volume are named after this: the first 32 hex characters of the
+/// SHA-256 of its full name.
+pub fn target_hash(name: &str) -> String {
+    crate::journal::sha256_hex(name.as_bytes())[..32].to_string()
+}
+
+/// The chain of a tenant.
+pub fn chain_of(tenant: &str) -> String {
+    format!("t-{tenant}")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -47,10 +50,10 @@ impl Keys {
     }
 
     fn path(&self, target: &str, set: &str) -> Result<PathBuf> {
-        if !valid_chain(target) || !crate::layout::valid_set_id(set) {
+        if !valid_target(target) || !crate::layout::valid_set_id(set) {
             bail!("invalid target {target:?} or set {set:?}");
         }
-        Ok(self.dir.join(target).join(format!("{set}.key")))
+        Ok(self.dir.join(target_hash(target)).join(format!("{set}.key")))
     }
 
     /// The data key of a set, `None` if the instance does not hold it.
@@ -94,16 +97,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn epochs_belong_to_their_chain() {
-        let t = "t-7e5a0000-0000-4000-8000-000000000001";
-        assert!(same_lineage(t, t));
-        assert!(same_lineage(&format!("{t}-e2"), t));
-        assert!(!same_lineage(&format!("{t}-ex"), t));
-        assert!(!same_lineage("t-7e5a0000-0000-4000-8000-0000000000011", t));
-        assert!(!same_lineage(&format!("{t}-e"), t));
-        // a UUID whose last group is `e` and eleven digits is a chain of its own, no epoch
-        let u = "t-7e5a0000-0000-4000-8000";
-        assert!(!same_lineage("t-7e5a0000-0000-4000-8000-e12345678901", u));
+    fn names() {
+        assert!(valid_target("inhouse") && valid_target("offsite-2"));
+        assert!(!valid_target("In-house") && !valid_target("a_b") && !valid_target("") && !valid_target(&"a".repeat(41)));
+        assert!(!valid_target("../x") && !valid_target("a/b"));
+        assert!(valid_tenant("7e5a0000-0000-4000-8000-000000000001"));
+        assert!(!valid_tenant("../x") && !valid_tenant("a/b") && !valid_tenant(""));
+        assert_eq!(target_hash("inhouse").len(), 32);
     }
 
     #[test]
@@ -119,6 +119,7 @@ mod tests {
         assert_eq!(back.hex(), sk.hex());
         assert!(back.encrypted);
         assert!(k.set_key("../x", &set).is_err());
+        assert!(d.path().join("k").join(target_hash("inhouse")).exists(), "the directory is named after the hash");
         assert!(k.remove("inhouse", &set).unwrap());
         assert!(k.set_key("inhouse", &set).unwrap().is_none());
     }

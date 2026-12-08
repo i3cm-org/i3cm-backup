@@ -11,8 +11,8 @@
 use crate::alerts::{Alerter, alert};
 use crate::config::{Alerts, Policy};
 use crate::crypto::SigningKey;
-use crate::journal::{GENESIS_PREV, sha256_hex};
-use crate::layout::{self, HeadChain, HeadsBody, KIND_ACK, KIND_HEADS, Manifest, ReplicaAck, Signed};
+use crate::journal::{ZERO, sha256_hex};
+use crate::layout::{self, HeadChain, HeadsBody, KIND_ACK, KIND_HEADS, Manifest, ObjRef, ReplicaAck, Signed};
 use crate::state::Alert;
 use crate::store::ObjectStore;
 use anyhow::{Context, Result, bail};
@@ -41,6 +41,9 @@ pub struct ReplSet {
     /// Highest head state number seen, by signing key.
     #[serde(default)]
     pub heads_n: BTreeMap<String, u64>,
+    /// When the last pass renewing the retention on the replica ended.
+    #[serde(default)]
+    pub renewed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -74,7 +77,7 @@ pub async fn latest_heads(store: &dyn ObjectStore, set: &str, trusted: &[String]
             anyhow::ensure!((stamp - now).num_seconds() <= CLOCK_SKEW, "named {} in the future", stamp);
             let bytes = store.get(k).await?.context("listed but not found")?;
             let body: HeadsBody = serde_json::from_slice(&Signed::open(&bytes, KIND_HEADS, trusted)?)?;
-            anyhow::ensure!(body.v == 2, "unknown head state version {}", body.v);
+            anyhow::ensure!(body.v == layout::VERSION, "unknown head state version {}", body.v);
             anyhow::ensure!(body.set == set, "belongs to set {}", body.set);
             anyhow::ensure!((body.at - now).num_seconds() <= CLOCK_SKEW, "dated {} in the future", body.at);
             anyhow::ensure!(layout::heads_key(body.at, body.n) == *k, "stored under another name than its content says");
@@ -92,6 +95,8 @@ pub async fn latest_heads(store: &dyn ObjectStore, set: &str, trusted: &[String]
 pub fn deadman(target: &str, heads: Option<&HeadsBody>, alerts: &Alerts, now: DateTime<Utc>) -> Option<Alert> {
     match heads {
         None => Some(alert("backup.target_dead", "alarm", target, None, now, format!("no valid signed head state on {target}"))),
+        // a sealed set, or one whose chains are all closed, gets no more head states on purpose
+        Some(h) if h.at_rest() => None,
         Some(h) => {
             let age = (now - h.at).to_std().unwrap_or_default();
             (age >= alerts.dead).then(|| {
@@ -141,7 +146,7 @@ impl Replicator {
     }
 
     fn save(&self) -> Result<()> {
-        crate::source::write_atomic(&self.state_path, &serde_json::to_vec_pretty(&self.state)?)
+        crate::state::write_atomic(&self.state_path, &serde_json::to_vec_pretty(&self.state)?)
     }
 
     async fn copy(&self, src: &dyn ObjectStore, dst: &dyn ObjectStore, key: &str, sha: &str, data: Option<Vec<u8>>, now: DateTime<Utc>) -> Result<bool> {
@@ -165,6 +170,45 @@ impl Replicator {
         }
         if self.policy.lock.require && self.policy.lock.days > 0 && m.retain_until.is_none() {
             bail!("replica did not confirm the retention of {key}");
+        }
+        Ok(true)
+    }
+
+    /// Copy a record: whole, or in the same parts (so its composite checksum stays the same).
+    async fn copy_obj(&self, src: &dyn ObjectStore, dst: &dyn ObjectStore, o: &ObjRef, now: DateTime<Utc>) -> Result<bool> {
+        if let Some(sha) = &o.sha256 {
+            return self.copy(src, dst, &o.key, sha, None, now).await;
+        }
+        let sum = o.stored_checksum();
+        if let Some(m) = dst.head(&o.key).await? {
+            if m.checksum().as_deref() == Some(sum.as_str()) {
+                return Ok(false);
+            }
+            bail!("replica {} holds {} with other content", self.name, o.key);
+        }
+        let data = src.get(&o.key).await?.with_context(|| format!("{} missing on {}", o.key, self.from_name))?;
+        anyhow::ensure!(data.len() as u64 == o.size, "{} on {} has another size than its manifest says", o.key, self.from_name);
+        let up = dst.multipart_start(&o.key, self.policy.retain_until(now)).await?;
+        let mut parts = vec![];
+        let mut off = 0usize;
+        for (i, p) in o.parts.iter().enumerate() {
+            let chunk = &data[off..off + p.size as usize];
+            off += p.size as usize;
+            if sha256_hex(chunk) != p.sha256 {
+                let _ = dst.multipart_abort(&o.key, &up).await;
+                bail!("part {} of {} on {} does not match its checksum (bit rot or tampering)", i + 1, o.key, self.from_name);
+            }
+            parts.push(dst.multipart_part(&o.key, &up, i as u32 + 1, chunk.to_vec()).await?);
+        }
+        let r = dst.multipart_complete(&o.key, &up, &parts).await?;
+        let m = dst.head(&o.key).await?.with_context(|| format!("{} not on the replica right after writing", o.key))?;
+        anyhow::ensure!(
+            m.checksum().as_deref() == Some(r.sha256.as_str()) && r.sha256 == sum,
+            "replica holds other content for {} than written",
+            o.key
+        );
+        if self.policy.lock.require && self.policy.lock.days > 0 && m.retain_until.is_none() {
+            bail!("replica did not confirm the retention of {}", o.key);
         }
         Ok(true)
     }
@@ -203,14 +247,11 @@ impl Replicator {
             );
         }
         for (k, bytes, m) in walk {
-            if let Some(b) = &m.base {
-                rep.objects += self.copy(src, dst, &b.key, &b.sha256, None, now).await? as usize;
-            }
             if let Some(seg) = &m.segment {
-                rep.objects += self.copy(src, dst, &seg.key, &seg.sha256, None, now).await? as usize;
+                rep.objects += self.copy_obj(src, dst, seg, now).await? as usize;
             }
             for b in &m.blobs {
-                rep.objects += self.copy(src, dst, &layout::blob_key(&hc.chain, &b.name), &b.sha256, None, now).await? as usize;
+                rep.objects += self.copy_obj(src, dst, &b.obj(&hc.chain), now).await? as usize;
             }
             let h = sha256_hex(&bytes);
             rep.objects += self.copy(src, dst, &k, &h, Some(bytes), now).await? as usize;
@@ -252,7 +293,10 @@ impl Replicator {
                 &self.from_name,
                 None,
                 now,
-                format!("set {set}: newest valid head state on {} is number {}, but {} was seen before", self.from_name, h.body.n, seen),
+                format!(
+                    "set {set}: newest valid head state on {} is number {}, but {} was seen before",
+                    self.from_name, h.body.n, seen
+                ),
             ));
             return Ok(Some(h.body));
         }
@@ -260,11 +304,11 @@ impl Replicator {
         let mut errors = 0;
         for hc in &h.body.chains {
             let mut rc = st.chains.get(&hc.chain).cloned().unwrap_or(ReplChain {
-                last: -1,
-                last_entry: GENESIS_PREV.into(),
+                last: 0,
+                last_entry: ZERO.into(),
                 last_manifest: layout::ZERO.into(),
                 last_manifest_key: None,
-                complete: -1,
+                complete: 0,
             });
             let res = async {
                 self.chain(&src, &dst, hc, &mut rc, now, rep).await?;
@@ -274,9 +318,9 @@ impl Replicator {
                 // one acknowledgement per position and head state (also the replica's heartbeat);
                 // a repeat after a crash finds it there
                 let key = layout::ack_key(&self.name, &hc.chain, rc.last, rc.complete, h.body.n);
-                if rc.last >= 0 && src.head(&key).await?.is_none() {
+                if rc.last > 0 && src.head(&key).await?.is_none() {
                     let ack = ReplicaAck {
-                        v: 1,
+                        v: layout::VERSION,
                         replica: self.name.clone(),
                         chain: hc.chain.clone(),
                         last: rc.last,
@@ -312,6 +356,39 @@ impl Replicator {
             self.state.sets.insert(set.into(), st.clone());
             self.save()?;
         }
+        // a running set: the replica renews the retention of its records like the shipper does
+        let days = self.policy.lock.days as i64;
+        if days > 0 && h.body.successor.is_none() && !h.body.sealed && st.renewed_at.is_none_or(|t| now - t >= chrono::Duration::days(days) / 4) {
+            let full = chrono::Duration::days(days);
+            let mut failed = None;
+            for k in dst.list("", None).await? {
+                let Some(m) = dst.head(&k).await? else { continue };
+                let until = m.retain_until.unwrap_or(now);
+                if until - now < full / 2
+                    && let Err(e) = dst.extend_retention(&k, (self.policy.lock.mode, now + full)).await
+                {
+                    failed = Some(match failed {
+                        Some((u, x)) if u <= until => (u, x),
+                        _ => (until, format!("{e:#}")),
+                    });
+                }
+            }
+            match failed {
+                Some((until, e)) => {
+                    let lvl = if until - now < full / 4 { "alarm" } else { "warn" };
+                    alerts.push(alert(
+                        "backup.retention_error",
+                        lvl,
+                        &self.name,
+                        None,
+                        now,
+                        format!("set {set}: the retention on the replica could not be renewed (earliest end {until}): {e}"),
+                    ));
+                }
+                None => st.renewed_at = Some(now),
+            }
+            self.state.sets.insert(set.into(), st.clone());
+        }
         // the head state goes to the replica only once it holds everything it names
         if errors == 0 && st.heads_key.as_deref() != Some(h.key.as_str()) {
             self.copy(&src, &dst, &h.key, &sha256_hex(&h.bytes), Some(h.bytes.clone()), now).await?;
@@ -331,6 +408,7 @@ impl Replicator {
         // the current set: the newest with a valid head state that no other names as predecessor
         let mut with_heads: Vec<HeadsBody> = vec![];
         let mut replaced: std::collections::BTreeSet<String> = Default::default();
+        let mut replaced_at: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
         let mut newest_without_heads: Option<crate::layout::SetDescriptor> = None;
         for set in crate::sets::list(&*self.src).await? {
             let d = match crate::sets::descriptor(&*self.src, &set, &self.trusted).await {
@@ -344,6 +422,7 @@ impl Replicator {
             };
             if let Some(p) = &d.predecessor {
                 replaced.insert(p.clone());
+                replaced_at.insert(p.clone(), d.created_at);
             }
             match self.set_round(&set, now, &mut rep, &mut alerts).await {
                 Ok(Some(h)) => {
@@ -357,6 +436,23 @@ impl Replicator {
                     rep.errors.push(msg);
                 }
             }
+        }
+        // two running sets of one target (two deployments under one name): the target is invalid
+        let running: Vec<&str> = with_heads
+            .iter()
+            // a set named as predecessor that still gets head states after its successor began runs too
+            .filter(|h| h.successor.is_none() && !h.sealed && replaced_at.get(&h.set).is_none_or(|t| h.at > *t))
+            .map(|h| h.set.as_str())
+            .collect();
+        if running.len() > 1 {
+            alerts.push(alert(
+                "backup.set_invalid",
+                "alarm",
+                &self.from_name,
+                None,
+                now,
+                format!("{} holds more than one running set: {}", self.from_name, running.join(", ")),
+            ));
         }
         // a set a newer one names as predecessor is not current (also if the clock went back)
         let current = match with_heads.iter().rposition(|h| !replaced.contains(&h.set)) {

@@ -2,10 +2,13 @@
 //! rules for tests.
 //!
 //! Writing is "put only new": a key that exists with the same content is a repeat (no harm), one
-//! with other content is a fork and an error. Every object carries its SHA-256 (metadata
-//! `sha256`, and `x-amz-checksum-sha256` so the store checks the upload) and, where the target
-//! says so, a retention date (Object Lock).
+//! with other content is a fork and an error. A record written whole carries its SHA-256
+//! (metadata `sha256`, and `x-amz-checksum-sha256` so the store checks the upload); a record in
+//! parts is a multipart upload whose every part carries its SHA-256, completed only with
+//! `If-None-Match: *`. Every record carries a retention date where the target says so (Object
+//! Lock).
 
+use crate::layout::PartRef;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -16,6 +19,7 @@ use std::sync::Mutex;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub key: String,
+    /// SHA-256 of a record written whole, composite checksum of one in parts.
     pub sha256: String,
     pub size: u64,
     pub version_id: Option<String>,
@@ -27,8 +31,30 @@ pub struct Receipt {
 #[derive(Debug, Clone)]
 pub struct Meta {
     pub size: u64,
+    /// SHA-256 of a record written whole.
     pub sha256: Option<String>,
     pub retain_until: Option<DateTime<Utc>>,
+    /// Size and SHA-256 of every part of a record in parts.
+    pub parts: Vec<PartRef>,
+}
+
+impl Meta {
+    /// The checksum the record is known by: its SHA-256, or the composite one over its parts.
+    pub fn checksum(&self) -> Option<String> {
+        match &self.sha256 {
+            Some(s) => Some(s.clone()),
+            None if !self.parts.is_empty() => Some(crate::layout::composite(&self.parts.iter().map(|p| p.sha256.clone()).collect::<Vec<_>>())),
+            None => None,
+        }
+    }
+}
+
+/// A part uploaded, with the tag the store gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uploaded {
+    pub n: u32,
+    pub etag: String,
+    pub part: PartRef,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -39,10 +65,12 @@ pub enum LockMode {
     Governance,
 }
 
+pub type Lock = Option<(LockMode, DateTime<Utc>)>;
+
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
     /// Write a new object (or confirm the same one), with a retention date if given.
-    async fn put(&self, key: &str, data: Vec<u8>, lock: Option<(LockMode, DateTime<Utc>)>) -> Result<Receipt>;
+    async fn put(&self, key: &str, data: Vec<u8>, lock: Lock) -> Result<Receipt>;
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
     async fn head(&self, key: &str) -> Result<Option<Meta>>;
     /// All keys below `prefix` after `start_after`, sorted.
@@ -68,6 +96,16 @@ pub trait ObjectStore: Send + Sync {
     }
     /// Extend the retention of the current version of an object (never shortens it).
     async fn extend_retention(&self, key: &str, lock: (LockMode, DateTime<Utc>)) -> Result<()>;
+    /// Begin a record in parts; retention and mode are set here. Returns the upload's id.
+    async fn multipart_start(&self, key: &str, lock: Lock) -> Result<String>;
+    /// Upload part `n` (from 1) with its SHA-256.
+    async fn multipart_part(&self, key: &str, upload: &str, n: u32, data: Vec<u8>) -> Result<Uploaded>;
+    /// Complete the record, only if the key is free (`If-None-Match: *`); a key that holds the
+    /// same parts is a repeat.
+    async fn multipart_complete(&self, key: &str, upload: &str, parts: &[Uploaded]) -> Result<Receipt>;
+    async fn multipart_abort(&self, key: &str, upload: &str) -> Result<()>;
+    /// Uploads begun and neither completed nor aborted below `prefix`: key and upload id.
+    async fn multipart_list(&self, prefix: &str) -> Result<Vec<(String, String)>>;
 }
 
 /// The part of a store below a prefix (one set): keys are given and listed without it.
@@ -83,11 +121,14 @@ impl Sub {
     fn k(&self, key: &str) -> String {
         format!("{}{key}", self.prefix)
     }
+    fn strip(&self, keys: Vec<String>) -> Vec<String> {
+        keys.into_iter().filter_map(|k| k.strip_prefix(&self.prefix).map(String::from)).collect()
+    }
 }
 
 #[async_trait]
 impl ObjectStore for Sub {
-    async fn put(&self, key: &str, data: Vec<u8>, lock: Option<(LockMode, DateTime<Utc>)>) -> Result<Receipt> {
+    async fn put(&self, key: &str, data: Vec<u8>, lock: Lock) -> Result<Receipt> {
         let mut r = self.inner.put(&self.k(key), data, lock).await?;
         r.key = key.into();
         Ok(r)
@@ -100,13 +141,7 @@ impl ObjectStore for Sub {
     }
     async fn list(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>> {
         let after = start_after.map(|s| self.k(s));
-        Ok(self
-            .inner
-            .list(&self.k(prefix), after.as_deref())
-            .await?
-            .into_iter()
-            .filter_map(|k| k.strip_prefix(&self.prefix).map(String::from))
-            .collect())
+        Ok(self.strip(self.inner.list(&self.k(prefix), after.as_deref()).await?))
     }
     async fn lock_enabled(&self) -> Result<bool> {
         self.inner.lock_enabled().await
@@ -127,39 +162,91 @@ impl ObjectStore for Sub {
             .collect())
     }
     async fn list_prefixes(&self, prefix: &str) -> Result<Vec<String>> {
-        Ok(self
-            .inner
-            .list_prefixes(&self.k(prefix))
-            .await?
-            .into_iter()
-            .filter_map(|k| k.strip_prefix(&self.prefix).map(String::from))
-            .collect())
+        Ok(self.strip(self.inner.list_prefixes(&self.k(prefix)).await?))
     }
     async fn extend_retention(&self, key: &str, lock: (LockMode, DateTime<Utc>)) -> Result<()> {
         self.inner.extend_retention(&self.k(key), lock).await
     }
-}
-
-fn check_same(key: &str, have: &Meta, sha: &str) -> Result<()> {
-    match &have.sha256 {
-        Some(h) if h == sha => Ok(()),
-        Some(h) => bail!("fork: {key} exists with other content (sha256 {h}, new {sha})"),
-        None => bail!("{key} exists without a sha256 mark; refusing to treat it as the same"),
+    async fn multipart_start(&self, key: &str, lock: Lock) -> Result<String> {
+        self.inner.multipart_start(&self.k(key), lock).await
+    }
+    async fn multipart_part(&self, key: &str, upload: &str, n: u32, data: Vec<u8>) -> Result<Uploaded> {
+        self.inner.multipart_part(&self.k(key), upload, n, data).await
+    }
+    async fn multipart_complete(&self, key: &str, upload: &str, parts: &[Uploaded]) -> Result<Receipt> {
+        let mut r = self.inner.multipart_complete(&self.k(key), upload, parts).await?;
+        r.key = key.into();
+        Ok(r)
+    }
+    async fn multipart_abort(&self, key: &str, upload: &str) -> Result<()> {
+        self.inner.multipart_abort(&self.k(key), upload).await
+    }
+    async fn multipart_list(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .inner
+            .multipart_list(&self.k(prefix))
+            .await?
+            .into_iter()
+            .filter_map(|(k, u)| k.strip_prefix(&self.prefix).map(|k| (k.to_string(), u)))
+            .collect())
     }
 }
 
-/// In-memory target that behaves like a bucket with Object Lock: objects under retention cannot
-/// be deleted or replaced.
-type Objects = BTreeMap<String, (Vec<u8>, Option<DateTime<Utc>>)>;
+fn check_same(key: &str, have: &Meta, sum: &str) -> Result<()> {
+    match have.checksum() {
+        Some(h) if h == sum => Ok(()),
+        Some(h) => bail!("fork: {key} exists with other content (checksum {h}, new {sum})"),
+        None => bail!("{key} exists without a checksum; refusing to treat it as the same"),
+    }
+}
 
+#[derive(Debug, Clone)]
+struct MemObj {
+    data: Vec<u8>,
+    until: Option<DateTime<Utc>>,
+    parts: Vec<PartRef>,
+}
+
+impl MemObj {
+    fn meta(&self) -> Meta {
+        Meta {
+            size: self.data.len() as u64,
+            sha256: self.parts.is_empty().then(|| crate::journal::sha256_hex(&self.data)),
+            retain_until: self.until,
+            parts: self.parts.clone(),
+        }
+    }
+}
+
+struct MemUpload {
+    key: String,
+    lock: Lock,
+    parts: BTreeMap<u32, Vec<u8>>,
+}
+
+/// In-memory target that behaves like a bucket with Object Lock: objects under retention cannot
+/// be deleted or replaced. Switches make it misbehave for tests.
 #[derive(Default)]
 pub struct MemStore {
-    objects: Mutex<Objects>,
+    objects: Mutex<BTreeMap<String, MemObj>>,
+    uploads: Mutex<BTreeMap<String, MemUpload>>,
     pub lock: bool,
     /// Puts that fail (for tests of retries): number of puts still to fail.
     pub fail_puts: Mutex<u32>,
     /// Heads that fail (an ambiguous write: stored, but not confirmed).
     pub fail_heads: Mutex<u32>,
+    /// Every request fails (target not reachable).
+    pub down: Mutex<bool>,
+    /// `put` replaces an object instead of refusing (a store without conditional writes).
+    pub overwrite: bool,
+    /// `multipart_complete` replaces an object instead of refusing.
+    pub overwrite_multipart: bool,
+    /// `extend_retention` is refused.
+    pub refuse_retention: Mutex<bool>,
+    /// Retention may be bypassed when deleting (governance mode with the right to bypass).
+    pub bypass: bool,
+    /// Parts uploaded, over all uploads (tests of records in parts).
+    pub parts_uploaded: Mutex<u32>,
 }
 
 impl MemStore {
@@ -170,15 +257,48 @@ impl MemStore {
         self.objects.lock().unwrap().keys().cloned().collect()
     }
     pub fn tamper(&self, key: &str, f: impl FnOnce(&mut Vec<u8>)) {
-        if let Some((d, _)) = self.objects.lock().unwrap().get_mut(key) {
-            f(d)
+        if let Some(o) = self.objects.lock().unwrap().get_mut(key) {
+            f(&mut o.data)
         }
+    }
+    pub fn set_down(&self, down: bool) {
+        *self.down.lock().unwrap() = down;
+    }
+    /// Retention dates of every object.
+    pub fn retention(&self) -> BTreeMap<String, Option<DateTime<Utc>>> {
+        self.objects.lock().unwrap().iter().map(|(k, o)| (k.clone(), o.until)).collect()
+    }
+    /// Uploads begun and not completed.
+    pub fn open_uploads(&self) -> usize {
+        self.uploads.lock().unwrap().len()
+    }
+    /// Let every retention end now (tests of retiring a set).
+    pub fn expire_all(&self) {
+        for o in self.objects.lock().unwrap().values_mut() {
+            o.until = None;
+        }
+    }
+    /// Let the retention of the objects below `prefix` end.
+    pub fn expire(&self, prefix: &str) {
+        for (_, o) in self.objects.lock().unwrap().iter_mut().filter(|(k, _)| k.starts_with(prefix)) {
+            o.until = None;
+        }
+    }
+    fn up(&self, what: &str) -> Result<()> {
+        if *self.down.lock().unwrap() {
+            bail!("target not reachable ({what})");
+        }
+        Ok(())
+    }
+    fn until(&self, lock: Lock) -> Option<DateTime<Utc>> {
+        if self.lock { lock.map(|l| l.1) } else { None }
     }
 }
 
 #[async_trait]
 impl ObjectStore for MemStore {
-    async fn put(&self, key: &str, data: Vec<u8>, lock: Option<(LockMode, DateTime<Utc>)>) -> Result<Receipt> {
+    async fn put(&self, key: &str, data: Vec<u8>, lock: Lock) -> Result<Receipt> {
+        self.up(key)?;
         {
             let mut f = self.fail_puts.lock().unwrap();
             if *f > 0 {
@@ -188,28 +308,22 @@ impl ObjectStore for MemStore {
         }
         let sha = crate::journal::sha256_hex(&data);
         let mut o = self.objects.lock().unwrap();
-        if let Some((have, until)) = o.get(key) {
-            check_same(
-                key,
-                &Meta {
-                    size: have.len() as u64,
-                    sha256: Some(crate::journal::sha256_hex(have)),
-                    retain_until: *until,
-                },
-                &sha,
-            )?;
+        if let Some(have) = o.get(key)
+            && !self.overwrite
+        {
+            check_same(key, &have.meta(), &sha)?;
             return Ok(Receipt {
                 key: key.into(),
                 sha256: sha,
-                size: have.len() as u64,
+                size: have.data.len() as u64,
                 version_id: None,
-                retain_until: *until,
+                retain_until: have.until,
                 existed: true,
             });
         }
-        let until = if self.lock { lock.map(|l| l.1) } else { None };
+        let until = self.until(lock);
         let size = data.len() as u64;
-        o.insert(key.into(), (data, until));
+        o.insert(key.into(), MemObj { data, until, parts: vec![] });
         Ok(Receipt {
             key: key.into(),
             sha256: sha,
@@ -220,9 +334,11 @@ impl ObjectStore for MemStore {
         })
     }
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self.objects.lock().unwrap().get(key).map(|(d, _)| d.clone()))
+        self.up(key)?;
+        Ok(self.objects.lock().unwrap().get(key).map(|o| o.data.clone()))
     }
     async fn head(&self, key: &str) -> Result<Option<Meta>> {
+        self.up(key)?;
         {
             let mut f = self.fail_heads.lock().unwrap();
             if *f > 0 {
@@ -230,13 +346,10 @@ impl ObjectStore for MemStore {
                 bail!("simulated failure reading {key}");
             }
         }
-        Ok(self.objects.lock().unwrap().get(key).map(|(d, u)| Meta {
-            size: d.len() as u64,
-            sha256: Some(crate::journal::sha256_hex(d)),
-            retain_until: *u,
-        }))
+        Ok(self.objects.lock().unwrap().get(key).map(|o| o.meta()))
     }
     async fn list(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>> {
+        self.up(prefix)?;
         Ok(self
             .objects
             .lock()
@@ -247,14 +360,17 @@ impl ObjectStore for MemStore {
             .collect())
     }
     async fn lock_enabled(&self) -> Result<bool> {
+        self.up("lock")?;
         Ok(self.lock)
     }
     async fn delete(&self, key: &str) -> Result<()> {
+        self.up(key)?;
         let mut o = self.objects.lock().unwrap();
-        if let Some((_, Some(until))) = o.get(key)
+        if let Some(MemObj { until: Some(until), .. }) = o.get(key)
             && *until > Utc::now()
+            && !self.bypass
         {
-            bail!("{key} is under retention until {until}");
+            bail!("AccessDenied: {key} is under retention until {until}");
         }
         o.remove(key);
         Ok(())
@@ -266,28 +382,126 @@ impl ObjectStore for MemStore {
         Ok(self.list(prefix, None).await?.into_iter().map(|k| (k, "v".to_string())).collect())
     }
     async fn extend_retention(&self, key: &str, lock: (LockMode, DateTime<Utc>)) -> Result<()> {
+        self.up(key)?;
+        if *self.refuse_retention.lock().unwrap() {
+            bail!("AccessDenied: PutObjectRetention on {key}");
+        }
         if !self.lock {
             return Ok(());
         }
         let mut o = self.objects.lock().unwrap();
-        let (_, u) = o.get_mut(key).with_context(|| format!("{key} not found"))?;
-        if u.is_none_or(|u| u < lock.1) {
-            *u = Some(lock.1);
+        let obj = o.get_mut(key).with_context(|| format!("{key} not found"))?;
+        if obj.until.is_none_or(|u| u < lock.1) {
+            obj.until = Some(lock.1);
         }
         Ok(())
     }
-}
-
-impl MemStore {
-    /// Let every retention end now (tests of retiring a set).
-    pub fn expire_all(&self) {
-        for (_, u) in self.objects.lock().unwrap().values_mut() {
-            *u = None;
+    async fn multipart_start(&self, key: &str, lock: Lock) -> Result<String> {
+        self.up(key)?;
+        let id = crate::crypto::random_key_hex()[..16].to_string();
+        self.uploads.lock().unwrap().insert(
+            id.clone(),
+            MemUpload {
+                key: key.into(),
+                lock,
+                parts: BTreeMap::new(),
+            },
+        );
+        Ok(id)
+    }
+    async fn multipart_part(&self, key: &str, upload: &str, n: u32, data: Vec<u8>) -> Result<Uploaded> {
+        self.up(key)?;
+        {
+            let mut f = self.fail_puts.lock().unwrap();
+            if *f > 0 {
+                *f -= 1;
+                bail!("simulated failure writing part {n} of {key}");
+            }
         }
+        let part = PartRef {
+            size: data.len() as u64,
+            sha256: crate::journal::sha256_hex(&data),
+        };
+        let mut u = self.uploads.lock().unwrap();
+        let up = u.get_mut(upload).filter(|u| u.key == key).with_context(|| format!("no upload {upload} of {key}"))?;
+        up.parts.insert(n, data);
+        *self.parts_uploaded.lock().unwrap() += 1;
+        Ok(Uploaded {
+            n,
+            etag: format!("\"{}\"", &part.sha256[..16]),
+            part,
+        })
+    }
+    async fn multipart_complete(&self, key: &str, upload: &str, parts: &[Uploaded]) -> Result<Receipt> {
+        self.up(key)?;
+        let up = self
+            .uploads
+            .lock()
+            .unwrap()
+            .remove(upload)
+            .filter(|u| u.key == key)
+            .with_context(|| format!("no upload {upload} of {key}"))?;
+        let mut data = vec![];
+        let mut refs = vec![];
+        for (i, p) in parts.iter().enumerate() {
+            anyhow::ensure!(p.n == i as u32 + 1, "parts of {key} out of order");
+            let d = up.parts.get(&p.n).with_context(|| format!("part {} of {key} was not uploaded", p.n))?;
+            anyhow::ensure!(crate::journal::sha256_hex(d) == p.part.sha256, "part {} of {key}: checksum differs", p.n);
+            data.extend_from_slice(d);
+            refs.push(p.part.clone());
+        }
+        let obj = MemObj {
+            data,
+            until: self.until(up.lock),
+            parts: refs,
+        };
+        let sum = obj.meta().checksum().unwrap_or_default();
+        let mut o = self.objects.lock().unwrap();
+        if let Some(have) = o.get(key)
+            && !self.overwrite_multipart
+        {
+            // If-None-Match: the store refuses; the same parts are a repeat
+            check_same(key, &have.meta(), &sum)?;
+            return Ok(Receipt {
+                key: key.into(),
+                sha256: sum,
+                size: have.data.len() as u64,
+                version_id: None,
+                retain_until: have.until,
+                existed: true,
+            });
+        }
+        let (size, until) = (obj.data.len() as u64, obj.until);
+        o.insert(key.into(), obj);
+        Ok(Receipt {
+            key: key.into(),
+            sha256: sum,
+            size,
+            version_id: Some(format!("v{}", o.len())),
+            retain_until: until,
+            existed: false,
+        })
+    }
+    async fn multipart_abort(&self, _key: &str, upload: &str) -> Result<()> {
+        self.up(upload)?;
+        self.uploads.lock().unwrap().remove(upload);
+        Ok(())
+    }
+    async fn multipart_list(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        self.up(prefix)?;
+        Ok(self
+            .uploads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, u)| u.key.starts_with(prefix))
+            .map(|(id, u)| (u.key.clone(), id.clone()))
+            .collect())
     }
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct S3Config {
     pub endpoint: String,
     #[serde(default = "default_region")]
@@ -338,6 +552,43 @@ impl S3Store {
         format!("{}{}", self.prefix, key)
     }
 
+    /// Size and SHA-256 of every part of a record in parts.
+    async fn parts_of(&self, key: &str) -> Result<Vec<PartRef>> {
+        use base64::Engine;
+        let out = self
+            .client
+            .get_object_attributes()
+            .bucket(&self.bucket)
+            .key(self.k(key))
+            .object_attributes(aws_sdk_s3::types::ObjectAttributes::ObjectParts)
+            .max_parts(10_000)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("parts of {key}: {}", aws_sdk_s3::error::DisplayErrorContext(e)))?;
+        let mut parts = vec![];
+        if let Some(op) = out.object_parts() {
+            for p in op.parts() {
+                let sum = p.checksum_sha256().with_context(|| format!("part {:?} of {key} has no SHA-256", p.part_number()))?;
+                // a part's checksum is the base64 of its SHA-256
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(sum)
+                    .with_context(|| format!("checksum of a part of {key}"))?;
+                parts.push(PartRef {
+                    size: p.size().unwrap_or(0) as u64,
+                    sha256: hex::encode(raw),
+                });
+            }
+        }
+        Ok(parts)
+    }
+
+    fn mode(m: LockMode) -> aws_sdk_s3::types::ObjectLockMode {
+        match m {
+            LockMode::Compliance => aws_sdk_s3::types::ObjectLockMode::Compliance,
+            LockMode::Governance => aws_sdk_s3::types::ObjectLockMode::Governance,
+        }
+    }
+
     /// Create the bucket with Object Lock (tests and first setup).
     pub async fn create_bucket_with_lock(&self) -> Result<()> {
         self.client
@@ -357,7 +608,7 @@ fn smithy_time(t: &aws_smithy_types::DateTime) -> Option<DateTime<Utc>> {
 
 #[async_trait]
 impl ObjectStore for S3Store {
-    async fn put(&self, key: &str, data: Vec<u8>, lock: Option<(LockMode, DateTime<Utc>)>) -> Result<Receipt> {
+    async fn put(&self, key: &str, data: Vec<u8>, lock: Lock) -> Result<Receipt> {
         use base64::Engine;
         use sha2::Digest;
         let raw = sha2::Sha256::digest(&data);
@@ -418,12 +669,30 @@ impl ObjectStore for S3Store {
     }
 
     async fn head(&self, key: &str) -> Result<Option<Meta>> {
-        match self.client.head_object().bucket(&self.bucket).key(self.k(key)).send().await {
-            Ok(out) => Ok(Some(Meta {
-                size: out.content_length().unwrap_or(0) as u64,
-                sha256: out.metadata().and_then(|m| m.get("sha256")).cloned(),
-                retain_until: out.object_lock_retain_until_date().and_then(smithy_time),
-            })),
+        match self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(self.k(key))
+            .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
+            .send()
+            .await
+        {
+            Ok(out) => {
+                let sha256 = out.metadata().and_then(|m| m.get("sha256")).cloned();
+                // a record in parts carries no sha256 mark: its parts are asked for
+                let parts = if sha256.is_none() && out.parts_count().unwrap_or(0) > 0 {
+                    self.parts_of(key).await?
+                } else {
+                    vec![]
+                };
+                Ok(Some(Meta {
+                    size: out.content_length().unwrap_or(0) as u64,
+                    sha256,
+                    retain_until: out.object_lock_retain_until_date().and_then(smithy_time),
+                    parts,
+                }))
+            }
             Err(e) if e.as_service_error().is_some_and(|s| s.is_not_found()) => Ok(None),
             Err(e) => bail!("head {key}: {}", aws_sdk_s3::error::DisplayErrorContext(e)),
         }
@@ -496,7 +765,10 @@ impl ObjectStore for S3Store {
             .await
             .map_err(|e| {
                 // a refusal of the store in one line (code and message), the rest only otherwise
-                match e.as_service_error().map(|s| (aws_sdk_s3::error::ProvideErrorMetadata::code(s), aws_sdk_s3::error::ProvideErrorMetadata::message(s))) {
+                match e
+                    .as_service_error()
+                    .map(|s| (aws_sdk_s3::error::ProvideErrorMetadata::code(s), aws_sdk_s3::error::ProvideErrorMetadata::message(s)))
+                {
                     Some((Some(c), m)) => anyhow::anyhow!("delete {key} version {version}: {c}: {}", m.unwrap_or_default()),
                     _ => anyhow::anyhow!("delete {key} version {version}: {}", aws_sdk_s3::error::DisplayErrorContext(e)),
                 }
@@ -594,6 +866,155 @@ impl ObjectStore for S3Store {
         out.sort();
         Ok(out)
     }
+
+    async fn multipart_start(&self, key: &str, lock: Lock) -> Result<String> {
+        let mut req = self
+            .client
+            .create_multipart_upload()
+            .bucket(&self.bucket)
+            .key(self.k(key))
+            .checksum_algorithm(aws_sdk_s3::types::ChecksumAlgorithm::Sha256);
+        if let Some((mode, until)) = lock {
+            req = req
+                .object_lock_mode(Self::mode(mode))
+                .object_lock_retain_until_date(aws_smithy_types::DateTime::from_secs(until.timestamp()));
+        }
+        let out = req
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("begin {key} in parts: {}", aws_sdk_s3::error::DisplayErrorContext(e)))?;
+        out.upload_id().map(String::from).with_context(|| format!("begin {key} in parts: no upload id"))
+    }
+
+    async fn multipart_part(&self, key: &str, upload: &str, n: u32, data: Vec<u8>) -> Result<Uploaded> {
+        use base64::Engine;
+        use sha2::Digest;
+        let raw = sha2::Sha256::digest(&data);
+        let part = PartRef {
+            size: data.len() as u64,
+            sha256: hex::encode(raw),
+        };
+        let out = self
+            .client
+            .upload_part()
+            .bucket(&self.bucket)
+            .key(self.k(key))
+            .upload_id(upload)
+            .part_number(n as i32)
+            .checksum_sha256(base64::engine::general_purpose::STANDARD.encode(raw))
+            .body(aws_sdk_s3::primitives::ByteStream::from(data))
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("part {n} of {key}: {}", aws_sdk_s3::error::DisplayErrorContext(e)))?;
+        Ok(Uploaded {
+            n,
+            etag: out.e_tag().unwrap_or_default().to_string(),
+            part,
+        })
+    }
+
+    async fn multipart_complete(&self, key: &str, upload: &str, parts: &[Uploaded]) -> Result<Receipt> {
+        use base64::Engine;
+        let done = aws_sdk_s3::types::CompletedMultipartUpload::builder()
+            .set_parts(Some(
+                parts
+                    .iter()
+                    .map(|p| {
+                        aws_sdk_s3::types::CompletedPart::builder()
+                            .part_number(p.n as i32)
+                            .e_tag(&p.etag)
+                            .checksum_sha256(base64::engine::general_purpose::STANDARD.encode(hex::decode(&p.part.sha256).unwrap_or_default()))
+                            .build()
+                    })
+                    .collect(),
+            ))
+            .build();
+        let refs: Vec<PartRef> = parts.iter().map(|p| p.part.clone()).collect();
+        let sum = crate::layout::composite(&refs.iter().map(|p| p.sha256.clone()).collect::<Vec<_>>());
+        let size = refs.iter().map(|p| p.size).sum();
+        match self
+            .client
+            .complete_multipart_upload()
+            .bucket(&self.bucket)
+            .key(self.k(key))
+            .upload_id(upload)
+            .multipart_upload(done)
+            .if_none_match("*")
+            .send()
+            .await
+        {
+            Ok(out) => Ok(Receipt {
+                key: key.into(),
+                sha256: sum,
+                size,
+                version_id: out.version_id().map(String::from),
+                retain_until: None,
+                existed: false,
+            }),
+            Err(e) => {
+                let precondition = e.raw_response().map(|r| r.status().as_u16() == 412).unwrap_or(false);
+                if !precondition {
+                    bail!("complete {key}: {}", aws_sdk_s3::error::DisplayErrorContext(e));
+                }
+                let _ = self.multipart_abort(key, upload).await;
+                let have = self.head(key).await?.with_context(|| format!("complete {key}: refused as existing, but not found"))?;
+                check_same(key, &have, &sum)?;
+                Ok(Receipt {
+                    key: key.into(),
+                    sha256: sum,
+                    size: have.size,
+                    version_id: None,
+                    retain_until: have.retain_until,
+                    existed: true,
+                })
+            }
+        }
+    }
+
+    async fn multipart_abort(&self, key: &str, upload: &str) -> Result<()> {
+        self.client
+            .abort_multipart_upload()
+            .bucket(&self.bucket)
+            .key(self.k(key))
+            .upload_id(upload)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("abort {key}: {}", aws_sdk_s3::error::DisplayErrorContext(e)))?;
+        Ok(())
+    }
+
+    async fn multipart_list(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut out = vec![];
+        let (mut km, mut um): (Option<String>, Option<String>) = (None, None);
+        loop {
+            let mut req = self.client.list_multipart_uploads().bucket(&self.bucket).prefix(self.k(prefix));
+            if let Some(k) = &km {
+                req = req.key_marker(k);
+            }
+            if let Some(u) = &um {
+                req = req.upload_id_marker(u);
+            }
+            let res = req
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("list uploads {prefix}: {}", aws_sdk_s3::error::DisplayErrorContext(e)))?;
+            for u in res.uploads() {
+                if let (Some(k), Some(id)) = (u.key(), u.upload_id()) {
+                    out.push((k.strip_prefix(&self.prefix).unwrap_or(k).to_string(), id.to_string()));
+                }
+            }
+            if res.is_truncated() == Some(true) {
+                km = res.next_key_marker().map(String::from);
+                um = res.next_upload_id_marker().map(String::from);
+                if km.is_none() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -613,6 +1034,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn records_in_parts() {
+        let s = MemStore::new(true);
+        let lock = Some((LockMode::Compliance, Utc::now() + chrono::Duration::days(1)));
+        let up = s.multipart_start("k", lock).await.unwrap();
+        let a = s.multipart_part("k", &up, 1, b"abc".to_vec()).await.unwrap();
+        let b = s.multipart_part("k", &up, 2, b"de".to_vec()).await.unwrap();
+        assert!(s.head("k").await.unwrap().is_none(), "nothing visible before completion");
+        let r = s.multipart_complete("k", &up, &[a.clone(), b.clone()]).await.unwrap();
+        let m = s.head("k").await.unwrap().unwrap();
+        assert_eq!(m.parts.len(), 2);
+        assert_eq!(m.checksum().unwrap(), r.sha256);
+        assert!(m.sha256.is_none() && m.retain_until.is_some());
+        // a second upload under the same key: refused unless it is the same
+        let up2 = s.multipart_start("k", lock).await.unwrap();
+        let c = s.multipart_part("k", &up2, 1, b"xyz".to_vec()).await.unwrap();
+        assert!(s.multipart_complete("k", &up2, &[c]).await.is_err());
+        let up3 = s.multipart_start("k2", lock).await.unwrap();
+        s.multipart_abort("k2", &up3).await.unwrap();
+        assert_eq!(s.open_uploads(), 0);
+    }
+
+    #[tokio::test]
     async fn sub_store_keeps_its_prefix() {
         let m: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(MemStore::new(false));
         let a = Sub::new(m.clone(), "sets/a/");
@@ -624,5 +1067,7 @@ mod tests {
         assert_eq!(m.list("sets/", None).await.unwrap().len(), 2);
         assert_eq!(a.list_versions("").await.unwrap().len(), 1);
         assert_eq!(m.list_prefixes("sets/").await.unwrap(), vec!["sets/a/", "sets/b/"]);
+        let up = a.multipart_start("c/x", None).await.unwrap();
+        assert_eq!(a.multipart_list("c/").await.unwrap(), vec![("c/x".to_string(), up)]);
     }
 }

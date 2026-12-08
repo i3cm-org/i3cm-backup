@@ -62,8 +62,22 @@ pub async fn descriptor(root: &dyn ObjectStore, set: &str, trusted: &[String]) -
         return Ok(None);
     };
     let d: SetDescriptor = serde_json::from_slice(&Signed::open(&bytes, KIND_SET, trusted).with_context(|| format!("descriptor of set {set}"))?)?;
-    anyhow::ensure!(d.v == 1, "descriptor of set {set}: unknown version {}", d.v);
+    anyhow::ensure!(d.v == layout::VERSION, "descriptor of set {set}: unknown version {}", d.v);
     anyhow::ensure!(d.set == set, "descriptor of set {set} names set {}", d.set);
+    Ok(Some(d))
+}
+
+/// The descriptor of a set, verified only with the signing key it names itself: whose set it is
+/// (a drone decides by it whether a set on its target is its own, a lost predecessor's or
+/// another drone's). Says nothing about whether that key is trusted.
+pub async fn descriptor_self(root: &dyn ObjectStore, set: &str) -> Result<Option<SetDescriptor>> {
+    let Some(bytes) = root.get(&(layout::set_prefix(set) + layout::DESCRIPTOR)).await? else {
+        return Ok(None);
+    };
+    let s: Signed = serde_json::from_slice(&bytes).context("not a signed object")?;
+    let claimed: SetDescriptor = serde_json::from_slice(&s.body).with_context(|| format!("descriptor of set {set}"))?;
+    let d: SetDescriptor = serde_json::from_slice(&Signed::open(&bytes, KIND_SET, std::slice::from_ref(&claimed.signing_key))?)?;
+    anyhow::ensure!(d.v == layout::VERSION && d.set == set, "descriptor of set {set}: other version or set");
     Ok(Some(d))
 }
 
@@ -123,6 +137,8 @@ pub async fn info(root: std::sync::Arc<dyn ObjectStore>, trusted: &[String], now
 
 #[derive(Debug, Default, Serialize)]
 pub struct Retired {
+    pub set: String,
+    pub successor: Option<String>,
     pub deleted: usize,
     pub refused: usize,
     pub first_refusal: Option<String>,
@@ -134,7 +150,10 @@ pub struct Retired {
 pub async fn retire(root: &dyn ObjectStore, set: &str) -> Result<Retired> {
     anyhow::ensure!(layout::valid_set_id(set), "invalid set id {set:?}");
     let prefix = layout::set_prefix(set);
-    let mut r = Retired::default();
+    let mut r = Retired {
+        set: set.into(),
+        ..Default::default()
+    };
     let meta = |k: &str| k.starts_with(&(prefix.clone() + "holders/")) || k == prefix.clone() + layout::DESCRIPTOR;
     let (keep, records): (Vec<_>, Vec<_>) = root.list_versions(&prefix).await?.into_iter().partition(|(k, _)| meta(k));
     for (k, v) in records.into_iter().chain(keep) {
@@ -147,5 +166,22 @@ pub async fn retire(root: &dyn ObjectStore, set: &str) -> Result<Retired> {
             }
         }
     }
+    Ok(r)
+}
+
+/// Retire a set that is no longer written: one a newer set replaced, or one at rest (sealed, or
+/// every chain closed). Never a set the drone writes now.
+pub async fn retire_replaced(root: std::sync::Arc<dyn ObjectStore>, set: &str, trusted: &[String], st: &crate::state::TargetState, now: DateTime<Utc>) -> Result<Retired> {
+    let running = [st.cur.as_ref(), st.next.as_ref()].into_iter().flatten().any(|s| s.set == set);
+    anyhow::ensure!(!running, "set {set} is being written; it cannot be retired");
+    let succ = successor(root.clone(), set, trusted, now).await?;
+    let sub = crate::store::Sub::new(root.clone(), layout::set_prefix(set));
+    let at_rest = crate::replicate::latest_heads(&sub, set, trusted, now)
+        .await?
+        .0
+        .is_some_and(|h| h.body.at_rest() || h.body.successor.is_some());
+    anyhow::ensure!(succ.is_some() || at_rest, "set {set} was not replaced and is not at rest");
+    let mut r = retire(&*root, set).await?;
+    r.successor = succ;
     Ok(r)
 }
