@@ -49,8 +49,10 @@ One round:
    of `buffer_budget`. Only complete transactions are taken; an answer with a gap or without its
    end line (also one whose connection breaks off) adds nothing and is asked again next round.
    A content row or purge log row that cannot be read keeps `complete` below it and raises
-   `backup.ship_error`. When a tenant has more to read and the answer brought something, the
-   next round follows after a second instead of `poll_interval`. `429 backup.too_many` on `changes` waits as told
+   `backup.ship_error`. When a tenant has more to read and the round wrote something, the next
+   round follows after a second instead of `poll_interval`. A round that read but wrote nothing
+   and failed (the target refuses writes) doubles the pause, from `poll_interval` up to 15 min,
+   until a round writes again. `429 backup.too_many` on `changes` waits as told
    and asks again; `403` raises `backup.source_denied` for the target; `401` ends the drone
    after the round (exit 4).
 4. Collected entries are written by the flush rule of the target. When the collected entries of
@@ -62,7 +64,11 @@ One round:
    left the scope since (with their last row). A head state follows a round that wrote
    something; while a target catches up, at most one every `min(heads_interval, 30 s)`, and one
    as soon as a round ends caught up; otherwise one every `heads_interval`. A sealing head state
-   that could not be written is written again, also after a restart.
+   that could not be written is written again, also after a restart. The first head state after
+   a start (or after one whose write was not confirmed) continues number and hash of the newest
+   one on the target, so a crash between head state and state file does not fork the chain of
+   head states. After a lost state, a chain whose manifests cannot be read yet is left out of
+   the head states and tried again every round; it is never named empty.
 
 ## 3. Entries, segments, manifests
 
@@ -253,8 +259,8 @@ plain set (`encrypt = false`) the same objects are framed, not encrypted.
 ## 8. Alerts
 
 Alerts go to `alerts.webhook` when raised and when they end. An event the webhook does not take
-waits in the state and is sent again, in order, after 10 s, doubling up to 15 min; at most 1000
-wait. Ids:
+waits in the state and is sent again, in order, after 10 s, doubling up to 15 min; one refused
+20 times is dropped with a log line; at most 1000 wait. Ids:
 
 | Id | When |
 |---|---|
