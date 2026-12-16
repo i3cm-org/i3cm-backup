@@ -69,7 +69,7 @@ impl World {
 
     fn start(&mut self) {
         self.drone = None;
-        let source = Arc::new(HttpSource::new(&self.base, &self.dir.path().join("token")).unwrap());
+        let source = Arc::new(HttpSource::new(&self.base, &self.dir.path().join("token"), true).unwrap());
         let stores = self.stores.clone();
         self.drone = Some(Drone::new(&self.cfg, source, &|n| Ok(stores[n].clone() as Arc<dyn ObjectStore>)).unwrap());
     }
@@ -645,6 +645,12 @@ async fn upload_left_open_by_a_crash_is_cleared() {
     let s = w.store("inhouse");
     let up = s.multipart_start(&format!("{}c/p/b/x.age", layout::set_prefix(&set)), None).await.unwrap();
     s.multipart_part(&format!("{}c/p/b/x.age", layout::set_prefix(&set)), &up, 1, vec![1; 10]).await.unwrap();
+    // a fresh one may belong to another writer: left alone
+    w.drone = None;
+    w.start();
+    w.round(later(90)).await;
+    assert_eq!(s.open_uploads(), 1);
+    s.age_uploads(Duration::hours(2));
     w.drone = None;
     w.start();
     w.k.put_object(&a, "large", Some(bytes(200 << 10, 4)));
@@ -1414,4 +1420,367 @@ async fn second_drone_on_the_same_target_makes_the_target_invalid() {
     assert_eq!(sets.len(), 2, "{sets:?} {r:?}");
     assert!(r2[0].heads, "{r2:?}");
     assert!(rp.state.alerts.values().any(|x| x.id == "backup.set_invalid"), "{:?}", rp.state.alerts);
+}
+
+/// Fetch the current set of a target for the given tenants only; the report and the lines of
+/// each tenant.
+async fn fetch_only(w: &World, t: &str, only: &[&str]) -> (fetch::VerifyReport, BTreeMap<String, Vec<String>>) {
+    let out = tempfile::tempdir().unwrap();
+    let trusted = vec![crypto::SigningKey::read(&w.cfg.signing_key_file).unwrap().public_hex()];
+    let only: Vec<String> = only.iter().map(|s| s.to_string()).collect();
+    let rep = fetch::fetch(w.store(t), t, &trusted, &w.ids, out.path(), &only, None, Utc::now() + Duration::days(30))
+        .await
+        .unwrap();
+    let mut by = BTreeMap::new();
+    if let Ok(dirs) = std::fs::read_dir(out.path().join("changes")) {
+        for d in dirs {
+            let d = d.unwrap().path();
+            let mut files: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path()).collect();
+            files.sort();
+            let mut lines = vec![];
+            for f in files {
+                lines.extend(std::fs::read_to_string(f).unwrap().lines().map(String::from));
+            }
+            by.insert(d.file_name().unwrap().to_str().unwrap().to_string(), lines);
+        }
+    }
+    (rep, by)
+}
+
+/// Keys of the head states of the current set.
+fn heads_keys(w: &mut World, t: &str) -> Vec<String> {
+    let set = w.shipper(t).state.set().unwrap().to_string();
+    let p = layout::set_prefix(&set) + "heads/";
+    w.store(t).keys().into_iter().filter(|k| k.starts_with(&p)).collect()
+}
+
+#[tokio::test]
+async fn tenant_list_keeps_the_chains_of_tenants_out_of_scope() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let b = w.k.add_tenant("beta");
+    w.k.put_object(&a, "x", None);
+    w.k.put_object(&b, "y", None);
+    w.round(later(60)).await;
+    // beta leaves the scope, and the tenant list changes: beta's chain stays restorable
+    w.k.set_scope(&b, false);
+    w.k.add_tenant("gamma");
+    w.k.put_object(&a, "z", None);
+    w.round(later(120)).await;
+    let (rep, by) = fetch_only(&w, "inhouse", &[]).await;
+    assert!(rep.ok, "{:?}", rep.chains);
+    let (rep, by_b) = fetch_only(&w, "inhouse", &[&b]).await;
+    assert!(rep.ok, "{:?}", rep.chains);
+    assert_eq!(by_b.get(&b), Some(&w.k.lines(&b, 0)));
+    assert_eq!(by.get(&b), Some(&w.k.lines(&b, 0)));
+}
+
+#[tokio::test]
+async fn lost_state_keeps_the_chain_of_a_purged_tenant() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let b = w.k.add_tenant("beta");
+    w.k.put_object(&a, "x", None);
+    w.k.put_object(&b, "y", None);
+    w.round(later(60)).await;
+    let lines_b = w.k.lines(&b, 0);
+    w.k.purge_tenant(&b);
+    w.drone = None;
+    std::fs::remove_file(w.dir.path().join("state").join(format!("t-{}.json", keys::target_hash("inhouse")))).unwrap();
+    w.start();
+    w.k.put_object(&a, "z", None);
+    let r = w.round(later(120)).await;
+    assert!(r[0].new_set.is_none(), "{r:?}");
+    let ch = w.chain("inhouse", &b);
+    assert_eq!(ch.shipped_seq, 1);
+    assert!(ch.closed);
+    let (rep, by) = fetch_only(&w, "inhouse", &[&b]).await;
+    assert!(rep.ok, "{:?}", rep.chains);
+    assert_eq!(by.get(&b), Some(&lines_b));
+    let (rep, _) = fetch_only(&w, "inhouse", &[]).await;
+    assert!(rep.ok, "{:?}", rep.chains);
+}
+
+#[tokio::test]
+async fn sealing_head_state_that_fails_is_written_again() {
+    let mut w = World::new(&["inhouse"], false, |c| c.mode = config::Mode::Snapshot).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    *w.store("inhouse").fail_puts_matching.lock().unwrap() = Some(("/heads/".into(), 1));
+    let base = later(60);
+    w.round(base).await;
+    assert!(w.shipper("inhouse").cur.as_ref().unwrap().st.sealed);
+    // the drone restarts before the head state could be written
+    w.start();
+    w.round(base + Duration::seconds(30)).await;
+    let set = w.shipper("inhouse").state.set().unwrap().to_string();
+    let trusted = vec![crypto::SigningKey::read(&w.cfg.signing_key_file).unwrap().public_hex()];
+    let sub = store::Sub::new(w.store("inhouse"), layout::set_prefix(&set));
+    let (h, _) = replicate::latest_heads(&sub, &set, &trusted, base + Duration::minutes(1)).await.unwrap();
+    assert!(h.unwrap().body.sealed, "the sealing head state is written after all");
+}
+
+#[tokio::test]
+async fn snapshot_is_not_sealed_while_contents_wait_for_their_manifest() {
+    let mut w = World::new(&["inhouse"], false, |c| c.mode = config::Mode::Snapshot).await;
+    let a = w.k.add_tenant("acme");
+    let (o, _) = w.k.put_object(&a, "x", Some(bytes(1000, 1)));
+    w.k.faults().not_restored.insert(o.clone());
+    let base = later(60);
+    w.round(base).await;
+    assert!(!w.shipper("inhouse").cur.as_ref().unwrap().st.sealed);
+    w.k.faults().not_restored.clear();
+    // the content is written, its manifest fails
+    *w.store("inhouse").fail_puts_matching.lock().unwrap() = Some(("/m/".into(), 1));
+    w.round(base + Duration::seconds(30)).await;
+    assert!(!w.shipper("inhouse").cur.as_ref().unwrap().st.sealed, "not sealed with a content in no manifest");
+    w.round(base + Duration::seconds(60)).await;
+    assert!(w.shipper("inhouse").cur.as_ref().unwrap().st.sealed);
+    let (rep, _) = fetch_only(&w, "inhouse", &[]).await;
+    assert!(rep.ok && rep.chains[0].pending.is_empty(), "{:?}", rep.chains);
+}
+
+#[tokio::test]
+async fn snapshot_with_a_tenant_purged_before_it_was_read_seals() {
+    let mut w = World::new(&["inhouse"], false, |c| c.mode = config::Mode::Snapshot).await;
+    let a = w.k.add_tenant("acme");
+    let b = w.k.add_tenant("beta");
+    w.k.put_object(&a, "x", None);
+    w.k.put_object(&b, "y", None);
+    // the first round fixes the point but reads nothing
+    w.k.faults().refuse = Some((403, "backup.right_required".into()));
+    w.k.faults().refuse_changes = 2;
+    let base = later(60);
+    w.round(base).await;
+    assert!(w.shipper("inhouse").cur.as_ref().unwrap().st.snapshot.is_some());
+    w.k.purge_tenant(&b);
+    w.round(base + Duration::seconds(30)).await;
+    w.round(base + Duration::seconds(60)).await;
+    assert!(w.shipper("inhouse").cur.as_ref().unwrap().st.sealed);
+}
+
+#[tokio::test]
+async fn records_in_parts_are_read_part_by_part() {
+    let mut w = World::new(&["inhouse"], true, small_parts).await;
+    *w.k.part_size.lock().unwrap() = 64 << 10;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "large", Some(bytes(300 << 10, 2)));
+    w.k.big_txn(&a, 20_000, 40);
+    let base = later(60);
+    w.round(base).await;
+    let s = w.store("inhouse");
+    *s.largest_read.lock().unwrap() = 0;
+    // a lost state: the drone reads its segments again
+    w.drone = None;
+    std::fs::remove_file(w.dir.path().join("state").join(format!("t-{}.json", keys::target_hash("inhouse")))).unwrap();
+    w.start();
+    w.k.put_object(&a, "after", None);
+    let r = w.round(base + Duration::seconds(30)).await;
+    assert!(r[0].errors.is_empty() && r[0].new_set.is_none(), "{r:?}");
+    let bound = (64 << 10) + 4096;
+    assert!(*s.largest_read.lock().unwrap() <= bound, "restart read {} at once", s.largest_read.lock().unwrap());
+    assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0));
+    assert!(*s.largest_read.lock().unwrap() <= bound, "fetch read {} at once", s.largest_read.lock().unwrap());
+    let (mut rp, _) = replicator(&w, "inhouse", Arc::new(MemStore::new(true)), 4);
+    let rep = rp.round(base + Duration::seconds(40)).await.unwrap();
+    assert!(rep.errors.is_empty(), "{rep:?}");
+    assert!(*s.largest_read.lock().unwrap() <= bound, "replicate read {} at once", s.largest_read.lock().unwrap());
+}
+
+#[tokio::test]
+async fn an_answer_stops_at_a_byte_bound() {
+    let mut w = World::new(&["inhouse"], false, |c| c.buffer_budget = 256 << 10).await;
+    let a = w.k.add_tenant("acme");
+    for i in 0..60 {
+        w.k.big_txn(&a, 10, 1000 + i);
+    }
+    let r = w.round(later(60)).await;
+    let ch = w.chain("inhouse", &a);
+    assert!(ch.shipped_seq < 60 && r[0].behind, "one answer took {} transactions", ch.shipped_seq);
+    for i in 0..20 {
+        w.round(later(61 + i)).await;
+    }
+    assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0));
+}
+
+#[tokio::test]
+async fn content_row_that_cannot_be_read_holds_complete_and_is_reported() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    w.k.txn(
+        &a,
+        vec![mock::MockRow {
+            table: "content".into(),
+            op: "opened".into(),
+            row: serde_json::json!({"objectId": "0b8f", "size": 10, "validFrom": 1}),
+            download: true,
+        }],
+    );
+    w.k.put_object(&a, "y", None);
+    let r = w.round(later(60)).await;
+    let ch = w.chain("inhouse", &a);
+    assert_eq!(ch.shipped_seq, 3);
+    assert_eq!(ch.complete_seq(), 1, "complete stops before the row that cannot be read");
+    assert!(!r[0].errors.is_empty(), "{r:?}");
+}
+
+#[tokio::test]
+async fn failed_webhook_deliveries_are_sent_again_in_order() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let hits = Arc::new(AtomicU32::new(0));
+    let got = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let (h, g) = (hits.clone(), got.clone());
+    let app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |axum::Json(v): axum::Json<serde_json::Value>| {
+            let (h, g) = (h.clone(), g.clone());
+            async move {
+                if h.fetch_add(1, Ordering::SeqCst) < 2 {
+                    return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                }
+                g.lock().unwrap().push(v);
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let mut w = World::new(&["inhouse"], false, |c| c.alerts.webhook = Some(url)).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    w.k.faults().refuse = Some((403, "backup.right_required".into()));
+    w.k.faults().refuse_count = 1;
+    let base = later(60);
+    w.round(base).await;
+    assert!(w.has_alert("inhouse", "backup.source_denied"));
+    for i in 1..=12 {
+        w.round(base + Duration::minutes(i)).await;
+    }
+    let got = got.lock().unwrap().clone();
+    let events: Vec<(String, String)> = got
+        .iter()
+        .map(|v| (v["event"].as_str().unwrap().into(), v["alert"]["id"].as_str().unwrap().into()))
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            ("raised".to_string(), "backup.source_denied".to_string()),
+            ("cleared".to_string(), "backup.source_denied".to_string())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn catching_up_writes_few_head_states() {
+    let mut w = World::new(&["inhouse"], false, |c| c.max_rows = 6).await;
+    let a = w.k.add_tenant("acme");
+    for i in 0..12 {
+        w.k.put_object(&a, &format!("x{i}"), None);
+    }
+    let base = later(60);
+    let mut i = 0;
+    loop {
+        let r = w.round(base + Duration::seconds(i)).await;
+        i += 1;
+        if !r[0].behind || i > 30 {
+            break;
+        }
+    }
+    assert_eq!(w.chain("inhouse", &a).shipped_seq, 12);
+    let n = heads_keys(&mut w, "inhouse").len();
+    assert!(n <= 3, "{n} head states for {i} rounds of catching up");
+    // the last one names the end of the catch-up
+    let (_, by) = fetch_only(&w, "inhouse", &[]).await;
+    assert_eq!(by.get(&a), Some(&w.k.lines(&a, 0)));
+}
+
+#[tokio::test]
+async fn replica_copies_every_head_state_and_checks_their_chain() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let base = later(60);
+    for i in 0..3 {
+        w.k.put_object(&a, &format!("x{i}"), None);
+        w.round(base + Duration::minutes(i)).await;
+    }
+    let src = heads_keys(&mut w, "inhouse");
+    assert!(src.len() >= 3);
+    let off = Arc::new(MemStore::new(true));
+    let (mut rp, _) = replicator(&w, "inhouse", off.clone(), 4);
+    let rep = rp.round(base + Duration::minutes(5)).await.unwrap();
+    assert!(rep.errors.is_empty(), "{rep:?}");
+    let copied: Vec<String> = off.keys().into_iter().filter(|k| k.contains("/heads/")).collect();
+    assert_eq!(copied, src, "every head state is on the replica");
+    // a head state signed with the right key that does not follow its predecessor
+    let set = w.shipper("inhouse").state.set().unwrap().to_string();
+    let sk = crypto::SigningKey::read(&w.cfg.signing_key_file).unwrap();
+    let last = w.store("inhouse").get(src.last().unwrap()).await.unwrap().unwrap();
+    let mut body: layout::HeadsBody = serde_json::from_slice(&layout::Signed::open(&last, layout::KIND_HEADS, &[sk.public_hex()]).unwrap()).unwrap();
+    body.n += 1;
+    body.at = base + Duration::minutes(6);
+    body.prev = "f".repeat(64);
+    let key = layout::set_prefix(&set) + &layout::heads_key(body.at, body.n);
+    w.store("inhouse")
+        .put(&key, layout::Signed::sign(&sk, layout::KIND_HEADS, &body).unwrap(), None)
+        .await
+        .unwrap();
+    rp.round(base + Duration::minutes(7)).await.unwrap();
+    assert!(rp.state.alerts.values().any(|x| x.id == "backup.heads_invalid"), "{:?}", rp.state.alerts);
+    assert!(!off.keys().contains(&key), "a head state outside the chain is not copied");
+}
+
+#[tokio::test]
+async fn replica_checks_the_tenant_list_against_the_head_state() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    let base = later(60);
+    w.round(base).await;
+    let list = w.store("inhouse").keys().into_iter().find(|k| k.contains("/tenants/")).unwrap();
+    w.store("inhouse").tamper(&list, |d| {
+        let i = d.len() / 2;
+        d[i] ^= 1;
+    });
+    let off = Arc::new(MemStore::new(true));
+    let (mut rp, _) = replicator(&w, "inhouse", off.clone(), 4);
+    let rep = rp.round(base + Duration::seconds(10)).await.unwrap();
+    assert!(!rep.errors.is_empty(), "{rep:?}");
+    assert!(!off.keys().contains(&list), "a rotten tenant list is not copied");
+    assert!(!off.keys().iter().any(|k| k.contains("/heads/")), "nor the head state that names it");
+}
+
+#[tokio::test]
+async fn status_names_no_content_hash() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let c = bytes(1000, 7);
+    let (o, _) = w.k.put_object(&a, "x", Some(c.clone()));
+    w.k.faults().missing.insert(o);
+    w.round(later(60)).await;
+    let st = w.shipper("inhouse").state.clone();
+    let v = ship::status_view(&st);
+    let text = serde_json::to_string(&v).unwrap();
+    assert!(!text.contains(&journal::sha256_hex(&c)), "{text}");
+    assert!(text.contains("pending"), "{text}");
+}
+
+#[tokio::test]
+async fn answer_that_breaks_off_is_asked_again_without_an_error() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    for i in 0..6 {
+        w.k.put_object(&a, &format!("x{i}"), None);
+    }
+    w.k.faults().break_stream = 1;
+    let r = w.round(later(60)).await;
+    assert!(r[0].errors.is_empty(), "{r:?}");
+    assert_eq!(w.chain("inhouse", &a).shipped_seq, 0);
+    w.k.faults().cut_at_line = 1;
+    let r = w.round(later(120)).await;
+    assert!(r[0].errors.is_empty(), "{r:?}");
+    assert_eq!(w.chain("inhouse", &a).shipped_seq, 0);
+    w.round(later(180)).await;
+    assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0));
 }

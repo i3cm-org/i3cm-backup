@@ -50,8 +50,16 @@ pub struct MockTenant {
 /// How the mock misbehaves on purpose.
 #[derive(Debug, Default)]
 pub struct Faults {
-    /// The next answers of `changes` end without the end line (after half of their lines).
+    /// The next answers of `changes` end without the end line (after half of their lines), the
+    /// last line cut short.
     pub truncate: u32,
+    /// The next answers of `changes` break off: half of their lines, then a piece of the next
+    /// line, then the body ends with an error (the connection drops).
+    pub break_stream: u32,
+    /// The next answers of `changes` end cleanly after half of their lines, without the end line.
+    pub cut_at_line: u32,
+    /// Content requests of these objects get more bytes than their row names.
+    pub oversize: BTreeSet<String>,
     /// The next answer of `changes` leaves out its second transaction.
     pub gap: u32,
     /// Status and error id for the next answers of `tenants` and `changes`.
@@ -329,12 +337,15 @@ impl MockKernel {
 
     /// Remove an object for good: its rows are no longer served, its contents are gone.
     pub fn purge_object(&self, tenant: &str, obj: &str) -> i64 {
+        let mut removed = 0usize;
         {
             let mut g = self.lock();
             g.purged.insert((tenant.into(), obj.into()));
             let t = g.tenants.iter_mut().find(|t| t.id == tenant).expect("tenant");
             for x in &mut t.txns {
+                let before = x.rows.len();
                 x.rows.retain(|r| r.row["objectId"] != obj && r.row["id"] != obj);
+                removed += before - x.rows.len();
             }
         }
         let (id, txn) = (self.purge_id(), self.next_txn_id(tenant));
@@ -343,7 +354,7 @@ impl MockKernel {
             vec![Self::row(
                 "purge_log",
                 "purged",
-                json!({"id": id, "at": time(Utc::now()), "kind": "object", "target": obj, "who": "admin", "summary": {"ids": [obj]}, "txn": txn}),
+                json!({"id": id, "at": time(Utc::now()), "kind": "object", "target": obj, "who": "admin", "summary": {"tenant": tenant, "ids": [obj], "rows": removed}, "txn": txn}),
             )],
         )
     }
@@ -604,6 +615,29 @@ async fn h_changes(State(k): State<Arc<MockKernel>>, h: HeaderMap, Path(id): Pat
         Ok(mut lines) => {
             {
                 let mut f = k.faults();
+                if f.break_stream > 0 {
+                    f.break_stream -= 1;
+                    let keep = ((lines.len() - 1) / 2).max(1);
+                    let next = lines.get(keep).cloned().unwrap_or_default();
+                    let mut body = lines[..keep].join("\n");
+                    body.push('\n');
+                    body.push_str(&next[..next.len() / 2]);
+                    use futures_util::StreamExt;
+                    // the first piece goes out, then the connection drops
+                    let first = futures_util::stream::iter([Ok::<axum::body::Bytes, std::io::Error>(body.into())]);
+                    let broken = futures_util::stream::once(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        Err::<axum::body::Bytes, std::io::Error>(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection dropped"))
+                    });
+                    return ([(header::CONTENT_TYPE, "application/x-ndjson")], Body::from_stream(first.chain(broken))).into_response();
+                }
+                if f.cut_at_line > 0 {
+                    f.cut_at_line -= 1;
+                    let keep = ((lines.len() - 1) / 2).max(1);
+                    let mut body = lines[..keep].join("\n");
+                    body.push('\n');
+                    return ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response();
+                }
                 if f.truncate > 0 {
                     f.truncate -= 1;
                     let keep = (lines.len() - 1) / 2;
@@ -675,6 +709,9 @@ async fn h_content(State(k): State<Arc<MockKernel>>, h: HeaderMap, Path(id): Pat
         }
     };
     let Some(mut data) = data else { return error(404, "object.not_found", None) };
+    if k.faults().oversize.contains(&id) {
+        data.extend(std::iter::repeat_n(0u8, 4096));
+    }
     if let Some(&from) = k.faults().differ_from_range.get(&id) {
         let start = (from as u64 * part_size) as usize;
         for b in data.iter_mut().skip(start) {

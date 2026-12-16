@@ -72,6 +72,8 @@ pub trait ObjectStore: Send + Sync {
     /// Write a new object (or confirm the same one), with a retention date if given.
     async fn put(&self, key: &str, data: Vec<u8>, lock: Lock) -> Result<Receipt>;
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
+    /// `len` bytes of an object from `offset` (a part of a record in parts).
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>>;
     async fn head(&self, key: &str) -> Result<Option<Meta>>;
     /// All keys below `prefix` after `start_after`, sorted.
     async fn list(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>>;
@@ -104,8 +106,9 @@ pub trait ObjectStore: Send + Sync {
     /// same parts is a repeat.
     async fn multipart_complete(&self, key: &str, upload: &str, parts: &[Uploaded]) -> Result<Receipt>;
     async fn multipart_abort(&self, key: &str, upload: &str) -> Result<()>;
-    /// Uploads begun and neither completed nor aborted below `prefix`: key and upload id.
-    async fn multipart_list(&self, prefix: &str) -> Result<Vec<(String, String)>>;
+    /// Uploads begun and neither completed nor aborted below `prefix`: key, upload id and when
+    /// it began, if the store says.
+    async fn multipart_list(&self, prefix: &str) -> Result<Vec<(String, String, Option<DateTime<Utc>>)>>;
 }
 
 /// The part of a store below a prefix (one set): keys are given and listed without it.
@@ -135,6 +138,9 @@ impl ObjectStore for Sub {
     }
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         self.inner.get(&self.k(key)).await
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
+        self.inner.get_range(&self.k(key), offset, len).await
     }
     async fn head(&self, key: &str) -> Result<Option<Meta>> {
         self.inner.head(&self.k(key)).await
@@ -181,13 +187,13 @@ impl ObjectStore for Sub {
     async fn multipart_abort(&self, key: &str, upload: &str) -> Result<()> {
         self.inner.multipart_abort(&self.k(key), upload).await
     }
-    async fn multipart_list(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+    async fn multipart_list(&self, prefix: &str) -> Result<Vec<(String, String, Option<DateTime<Utc>>)>> {
         Ok(self
             .inner
             .multipart_list(&self.k(prefix))
             .await?
             .into_iter()
-            .filter_map(|(k, u)| k.strip_prefix(&self.prefix).map(|k| (k.to_string(), u)))
+            .filter_map(|(k, u, t)| k.strip_prefix(&self.prefix).map(|k| (k.to_string(), u, t)))
             .collect())
     }
 }
@@ -220,6 +226,7 @@ impl MemObj {
 
 struct MemUpload {
     key: String,
+    started: DateTime<Utc>,
     lock: Lock,
     parts: BTreeMap<u32, Vec<u8>>,
 }
@@ -247,6 +254,10 @@ pub struct MemStore {
     pub bypass: bool,
     /// Parts uploaded, over all uploads (tests of records in parts).
     pub parts_uploaded: Mutex<u32>,
+    /// Puts of keys that contain this text fail, this many times.
+    pub fail_puts_matching: Mutex<Option<(String, u32)>>,
+    /// The most bytes one read returned (tests of the memory bound).
+    pub largest_read: Mutex<u64>,
 }
 
 impl MemStore {
@@ -268,6 +279,12 @@ impl MemStore {
     pub fn retention(&self) -> BTreeMap<String, Option<DateTime<Utc>>> {
         self.objects.lock().unwrap().iter().map(|(k, o)| (k.clone(), o.until)).collect()
     }
+    /// Let every open upload have begun `d` earlier.
+    pub fn age_uploads(&self, d: chrono::Duration) {
+        for u in self.uploads.lock().unwrap().values_mut() {
+            u.started -= d;
+        }
+    }
     /// Uploads begun and not completed.
     pub fn open_uploads(&self) -> usize {
         self.uploads.lock().unwrap().len()
@@ -283,6 +300,10 @@ impl MemStore {
         for (_, o) in self.objects.lock().unwrap().iter_mut().filter(|(k, _)| k.starts_with(prefix)) {
             o.until = None;
         }
+    }
+    fn read(&self, n: usize) {
+        let mut l = self.largest_read.lock().unwrap();
+        *l = (*l).max(n as u64);
     }
     fn up(&self, what: &str) -> Result<()> {
         if *self.down.lock().unwrap() {
@@ -303,6 +324,14 @@ impl ObjectStore for MemStore {
             let mut f = self.fail_puts.lock().unwrap();
             if *f > 0 {
                 *f -= 1;
+                bail!("simulated failure writing {key}");
+            }
+            let mut m = self.fail_puts_matching.lock().unwrap();
+            if let Some((text, n)) = m.as_mut()
+                && *n > 0
+                && key.contains(text.as_str())
+            {
+                *n -= 1;
                 bail!("simulated failure writing {key}");
             }
         }
@@ -335,7 +364,19 @@ impl ObjectStore for MemStore {
     }
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         self.up(key)?;
-        Ok(self.objects.lock().unwrap().get(key).map(|o| o.data.clone()))
+        let d = self.objects.lock().unwrap().get(key).map(|o| o.data.clone());
+        self.read(d.as_ref().map_or(0, |d| d.len()));
+        Ok(d)
+    }
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
+        self.up(key)?;
+        let d = self.objects.lock().unwrap().get(key).map(|o| {
+            let a = (offset as usize).min(o.data.len());
+            let b = (offset.saturating_add(len) as usize).min(o.data.len());
+            o.data[a..b].to_vec()
+        });
+        self.read(d.as_ref().map_or(0, |d| d.len()));
+        Ok(d)
     }
     async fn head(&self, key: &str) -> Result<Option<Meta>> {
         self.up(key)?;
@@ -403,6 +444,7 @@ impl ObjectStore for MemStore {
             id.clone(),
             MemUpload {
                 key: key.into(),
+                started: Utc::now(),
                 lock,
                 parts: BTreeMap::new(),
             },
@@ -487,7 +529,7 @@ impl ObjectStore for MemStore {
         self.uploads.lock().unwrap().remove(upload);
         Ok(())
     }
-    async fn multipart_list(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+    async fn multipart_list(&self, prefix: &str) -> Result<Vec<(String, String, Option<DateTime<Utc>>)>> {
         self.up(prefix)?;
         Ok(self
             .uploads
@@ -495,7 +537,7 @@ impl ObjectStore for MemStore {
             .unwrap()
             .iter()
             .filter(|(_, u)| u.key.starts_with(prefix))
-            .map(|(id, u)| (u.key.clone(), id.clone()))
+            .map(|(id, u)| (u.key.clone(), id.clone(), Some(u.started)))
             .collect())
     }
 }
@@ -663,6 +705,22 @@ impl ObjectStore for S3Store {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         match self.client.get_object().bucket(&self.bucket).key(self.k(key)).send().await {
             Ok(out) => Ok(Some(out.body.collect().await.with_context(|| format!("read {key}"))?.into_bytes().to_vec())),
+            Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_key()) => Ok(None),
+            Err(e) => bail!("get {key}: {}", aws_sdk_s3::error::DisplayErrorContext(e)),
+        }
+    }
+
+    async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
+        if len == 0 {
+            return Ok(Some(vec![]));
+        }
+        let range = format!("bytes={offset}-{}", offset + len - 1);
+        match self.client.get_object().bucket(&self.bucket).key(self.k(key)).range(range).send().await {
+            Ok(out) => {
+                let d = out.body.collect().await.with_context(|| format!("read {key}"))?.into_bytes().to_vec();
+                anyhow::ensure!(d.len() as u64 == len, "read {key}: {} bytes of the range, {len} asked", d.len());
+                Ok(Some(d))
+            }
             Err(e) if e.as_service_error().is_some_and(|s| s.is_no_such_key()) => Ok(None),
             Err(e) => bail!("get {key}: {}", aws_sdk_s3::error::DisplayErrorContext(e)),
         }
@@ -983,7 +1041,7 @@ impl ObjectStore for S3Store {
         Ok(())
     }
 
-    async fn multipart_list(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+    async fn multipart_list(&self, prefix: &str) -> Result<Vec<(String, String, Option<DateTime<Utc>>)>> {
         let mut out = vec![];
         let (mut km, mut um): (Option<String>, Option<String>) = (None, None);
         loop {
@@ -1000,7 +1058,8 @@ impl ObjectStore for S3Store {
                 .map_err(|e| anyhow::anyhow!("list uploads {prefix}: {}", aws_sdk_s3::error::DisplayErrorContext(e)))?;
             for u in res.uploads() {
                 if let (Some(k), Some(id)) = (u.key(), u.upload_id()) {
-                    out.push((k.strip_prefix(&self.prefix).unwrap_or(k).to_string(), id.to_string()));
+                    let started = u.initiated().and_then(|t| DateTime::<Utc>::from_timestamp(t.secs(), 0));
+                    out.push((k.strip_prefix(&self.prefix).unwrap_or(k).to_string(), id.to_string(), started));
                 }
             }
             if res.is_truncated() == Some(true) {
@@ -1068,6 +1127,7 @@ mod tests {
         assert_eq!(a.list_versions("").await.unwrap().len(), 1);
         assert_eq!(m.list_prefixes("sets/").await.unwrap(), vec!["sets/a/", "sets/b/"]);
         let up = a.multipart_start("c/x", None).await.unwrap();
-        assert_eq!(a.multipart_list("c/").await.unwrap(), vec![("c/x".to_string(), up)]);
+        let l = a.multipart_list("c/").await.unwrap();
+        assert_eq!(l.iter().map(|x| (x.0.clone(), x.1.clone())).collect::<Vec<_>>(), vec![("c/x".to_string(), up)]);
     }
 }

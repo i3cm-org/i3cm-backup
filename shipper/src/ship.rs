@@ -50,6 +50,9 @@ pub struct Env {
     pub replicas: Vec<Replica>,
     pub trusted_acks: Vec<String>,
     pub max_rows: i64,
+    /// An answer of `changes` stops at the next transaction once it holds this many bytes
+    /// (half the buffer budget): `max_rows` counts rows, not bytes.
+    pub answer_max: u64,
     pub inline_max: u64,
     pub part_size: u64,
     pub snapshot: bool,
@@ -146,7 +149,7 @@ impl From<SourceError> for ChainError {
 /// (records up to `inline_max`; at most `cap` bytes).
 #[derive(Default)]
 pub struct ContentCache {
-    data: BTreeMap<String, Vec<u8>>,
+    data: BTreeMap<String, Arc<Vec<u8>>>,
     bytes: u64,
     cap: u64,
 }
@@ -155,22 +158,22 @@ impl ContentCache {
     pub fn new(cap: u64) -> ContentCache {
         ContentCache { cap, ..Default::default() }
     }
-    fn get(&self, sha: &str) -> Option<&Vec<u8>> {
-        self.data.get(sha)
+    fn get(&self, sha: &str) -> Option<Arc<Vec<u8>>> {
+        self.data.get(sha).cloned()
     }
-    fn put(&mut self, sha: &str, d: &[u8]) {
+    fn put(&mut self, sha: &str, d: &Arc<Vec<u8>>) {
         if self.bytes + d.len() as u64 <= self.cap && !self.data.contains_key(sha) {
             self.bytes += d.len() as u64;
-            self.data.insert(sha.into(), d.to_vec());
+            self.data.insert(sha.into(), d.clone());
         }
     }
 }
 
 /// Fetch a content (or a range of it); `backup.too_many` waits as told and asks again.
-async fn fetch_content(source: &dyn Source, link: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, SourceError> {
+async fn fetch_content(source: &dyn Source, link: &str, range: Option<(u64, u64)>, max: u64) -> Result<Vec<u8>, SourceError> {
     let mut tries = 0;
     loop {
-        match source.content(link, range).await {
+        match source.content(link, range, max).await {
             Err(SourceError::TooMany(d)) if tries < 30 => {
                 tries += 1;
                 tokio::time::sleep(d.min(Duration::from_secs(60)).max(Duration::from_millis(50))).await;
@@ -207,30 +210,44 @@ pub enum Effect {
     /// Objects were removed for good (the target and every id the purge took with it): their
     /// earlier contents are waived.
     Purged { objects: Vec<String> },
+    /// A content row or purge log row that cannot be read: `complete` stops before it.
+    Unreadable(String),
 }
 
 /// The effect of one line of `changes`, if it has one (only content rows and the purge log).
+/// A row of these tables that cannot be read is [`Effect::Unreadable`], never passed over.
 pub fn effect_of(line: &str) -> Option<Effect> {
-    if !line.contains("\"table\":\"content\"") && !line.contains("\"table\":\"purge_log\"") {
+    // a cheap test first that does not depend on how the line is written
+    if !line.contains("content") && !line.contains("purge_log") {
         return None;
     }
     let v: Value = serde_json::from_str(line).ok()?;
     let row = &v["row"];
-    match (v["table"].as_str()?, v["op"].as_str()?) {
-        ("content", "opened") => Some(Effect::Content {
-            object: row["objectId"].as_str()?.into(),
-            sha256: row["sha256"].as_str()?.into(),
-            size: row["size"].as_u64()?,
-            link: v["download"].as_str().unwrap_or_default().into(),
-        }),
+    let (table, op) = (v["table"].as_str()?, v["op"].as_str().unwrap_or_default());
+    let bad = |what: &str| Some(Effect::Unreadable(format!("a {table} row ({op}) without {what}")));
+    match (table, op) {
+        ("content", "opened") => {
+            let (Some(object), Some(sha256)) = (row["objectId"].as_str(), row["sha256"].as_str()) else {
+                return bad("objectId or sha256");
+            };
+            let Some(size) = row["size"].as_u64() else { return bad("a size") };
+            Some(Effect::Content {
+                object: object.into(),
+                sha256: sha256.into(),
+                size,
+                link: v["download"].as_str().unwrap_or_default().into(),
+            })
+        }
         ("purge_log", "redacted") => {
+            let Some(target) = row["target"].as_str() else { return bad("a target") };
             let c = &row["summary"]["values"]["content"];
             let replacement = match (c["sha256"].as_str(), c["size"].as_u64()) {
                 (Some(s), Some(n)) => Some((s.to_string(), n, v["download"].as_str().map(String::from))),
-                _ => None,
+                (None, None) => None,
+                _ => return bad("a whole replacement content"),
             };
             Some(Effect::Redacted {
-                object: row["target"].as_str()?.into(),
+                object: target.into(),
                 replacement,
             })
         }
@@ -241,8 +258,12 @@ pub fn effect_of(line: &str) -> Option<Effect> {
             {
                 objects.push(t.into());
             }
+            if objects.is_empty() {
+                return bad("a target");
+            }
             Some(Effect::Purged { objects })
         }
+        ("content", _) | ("purge_log", _) => None,
         _ => None,
     }
 }
@@ -306,6 +327,9 @@ fn apply_effects(ch: &mut ChainState, links: &mut BTreeMap<(String, String), Str
                 for object in objects {
                     waive(ch, &object, seq);
                 }
+            }
+            Effect::Unreadable(detail) => {
+                ch.unreadable.insert(seq, detail);
             }
         }
     }
@@ -508,8 +532,6 @@ pub struct Live {
     events: Vec<(String, &'static str, &'static str, String)>,
     /// The last link seen per tenant and object.
     pub links: BTreeMap<(String, String), String>,
-    /// The snapshot is complete in this round: the last head state is written sealed.
-    sealing: bool,
     /// What this round did.
     pub segments: usize,
     pub contents: usize,
@@ -530,7 +552,6 @@ impl Live {
             heads_due: false,
             events: vec![],
             links: BTreeMap::new(),
-            sealing: false,
             segments: 0,
             contents: 0,
             behind: false,
@@ -558,8 +579,8 @@ impl Live {
         let mut st = self.chain(tenant).clone();
         let p = st.pseudonym.clone();
         let keys = self.store.list(&layout::manifest_prefix(&p), st.last_manifest_key.as_deref()).await?;
-        let mut last_seg: Option<(i64, i64, ObjRef)> = None;
-        let mut segs: Vec<(i64, i64, ObjRef)> = vec![];
+        // segments with the hash of the entry before each
+        let mut segs: Vec<(i64, i64, ObjRef, String)> = vec![];
         let mut listed: BTreeSet<String> = BTreeSet::new();
         let mut adopted = 0;
         for k in keys {
@@ -577,8 +598,9 @@ impl Live {
             }
             if m.count > 0 {
                 st.late_n = 0;
-                last_seg = m.segment.clone().map(|o| (m.first, m.last, o));
-                segs.extend(last_seg.clone());
+                if let Some(o) = m.segment.clone() {
+                    segs.push((m.first, m.last, o, st.shipped_hash.clone()));
+                }
             } else {
                 st.late_n = layout::manifest_k(&k);
             }
@@ -588,28 +610,49 @@ impl Live {
             st.last_manifest_key = Some(k.clone());
             adopted += 1;
         }
-        // what the adopted segments mean for contents (the state that knew it was lost)
+        // what the adopted segments mean for contents (the state that knew it was lost), read
+        // line by line; the last one gives the anchor
         let chain = chain_of(tenant);
-        for (first, last, seg) in &segs {
-            let entries = read_segment(&*self.store, &self.key, &p, *first, *last, seg).await?;
-            let now = Utc::now();
+        let now = Utc::now();
+        let n = segs.len();
+        for (i, (first, last, seg, prev)) in segs.iter().enumerate() {
+            let mut effects: Vec<(i64, DateTime<Utc>, Effect)> = vec![];
+            let mut cur_at = now;
+            let mut anchor: Option<Anchor> = None;
+            let hash = scan_segment(&*self.store, &self.key, &p, *first, *last, seg, prev, &mut |it| {
+                match it {
+                    crate::journal::SegItem::Begin { txn, at, .. } => {
+                        cur_at = crate::journal::parse_time(at).unwrap_or(now);
+                        anchor = Some(Anchor {
+                            txn: txn.clone(),
+                            at: at.to_string(),
+                        });
+                    }
+                    crate::journal::SegItem::Line { seq, line } => {
+                        if let Some(e) = effect_of(line) {
+                            effects.push((seq, cur_at, e));
+                        }
+                    }
+                    crate::journal::SegItem::End { .. } => {}
+                }
+                Ok(())
+            })
+            .await?;
             let mut links = std::mem::take(&mut self.links);
-            apply_effects(&mut st, &mut links, &self.key, tenant, effects_of(&entries, now));
+            apply_effects(&mut st, &mut links, &self.key, tenant, effects);
             self.links = links;
+            if i + 1 == n {
+                if *last != st.shipped_seq || hash != st.shipped_hash {
+                    return Err(ChainError::Fork("the last segment does not end at its manifest".into()));
+                }
+                st.anchor = anchor;
+                tracing::info!(set = %self.st.set, tenant, "adopted {adopted} manifests from the target");
+            }
         }
-        if !segs.is_empty() {
+        if !listed.is_empty() {
             let key = self.key.clone();
             st.contents.retain(|c| !listed.contains(&key.blob_name(&chain, &c.sha256)));
             st.waived.retain(|w| !listed.contains(w));
-        }
-        if let Some((first, last, seg)) = last_seg {
-            let entries = read_segment(&*self.store, &self.key, &p, first, last, &seg).await?;
-            let last = entries.last().context("segment without entries")?;
-            if last.seq != st.shipped_seq || last.hash() != st.shipped_hash {
-                return Err(ChainError::Fork("the last segment does not end at its manifest".into()));
-            }
-            st.anchor = Some(last.anchor());
-            tracing::info!(set = %self.st.set, tenant, "adopted {adopted} manifests from the target");
         }
         st.listed_complete = st.listed_complete.max(if st.unlisted.is_empty() { st.complete_seq() } else { 0 });
         self.st.chains.insert(tenant.into(), st);
@@ -690,7 +733,8 @@ impl Live {
             .and_then(|e| e.time())
             .or_else(|| self.chain_time(tenant));
         self.chain(tenant).unread_at = if more { last_at } else { None };
-        Ok(more)
+        // behind only if this answer brought something: otherwise the next round waits
+        Ok(more && last_read.is_some())
     }
 
     /// Commit time of the transaction at the position of a chain, if known.
@@ -723,6 +767,7 @@ impl Live {
         let max = env.policy.flush.max_bytes();
         let mut after = (pos - 1).max(0);
         let mut expect = after + 1;
+        let mut held = 0u64;
         loop {
             let mut lines = changes_waiting(source, tenant, after, env.max_rows).await?;
             let mut cur: Option<Txn> = None;
@@ -740,6 +785,7 @@ impl Live {
                             lines: x.lines,
                         };
                         prev = e.hash();
+                        held += x.bytes + 96;
                         items.push(Item::Small(e, x.bytes + 96));
                     }
                     if let Some(mut b) = big.take() {
@@ -757,6 +803,11 @@ impl Live {
                     Line::Head { seq, txn, at } => {
                         if seq != expect {
                             return Err(ChainError::Gap(format!("the answer goes from seq {} to {seq}", expect - 1)));
+                        }
+                        // enough held: stop between two transactions; the rest comes next round
+                        if seq > pos + 1 && held + cur.as_ref().map_or(0, |x| x.bytes) >= env.answer_max {
+                            close!();
+                            return Ok(Some((seq - 1, true)));
                         }
                         close!();
                         expect = seq + 1;
@@ -804,11 +855,13 @@ impl Live {
                         if x.bytes > max {
                             // too large to collect: from here on it is written while it is read
                             let x = cur.take().expect("present");
-                            let mut b = Box::new(Streaming::new(self, env, tenant, x.seq, x.txn, x.at, &prev, now)?);
+                            let b = Box::new(Streaming::new(self, env, tenant, x.seq, x.txn, x.at, &prev, now)?);
+                            *big = Some(b);
+                            let b = big.as_mut().expect("just set");
                             for l in &x.lines {
+                                // on failure the caller aborts the upload of `big`
                                 b.line(l).await?;
                             }
-                            *big = Some(b);
                         }
                     }
                     Line::End { seq, more } => {
@@ -1026,15 +1079,32 @@ impl Live {
         ch.waived.clear();
         ch.late_n = k;
         ch.listed_complete = ch.complete_seq();
-        // the signed head state follows what was written in this round
-        self.heads_due = true;
+        // the signed head state follows what was written (while catching up, not after each write)
+        self.st.written = true;
         Ok(())
     }
 
     /// Write the tenant list of the set if the tenants (without what moves) changed.
     async fn write_tenants(&mut self, env: &Env, tenants: &[&Tenant], now: DateTime<Utc>) -> Result<()> {
-        let rows: Vec<Value> = tenants.iter().map(|t| t.raw.clone()).collect();
-        let ident: Vec<Value> = tenants.iter().map(|t| t.identity()).collect();
+        // the rows of the route, and for every chain of the set whose tenant was purged or left
+        // the scope its last full row: the list keeps naming every chain of the set
+        let mut rows: Vec<Value> = vec![];
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for t in tenants {
+            seen.insert(t.id.as_str());
+            match self.st.chains.get(&t.id).and_then(|c| c.row.as_ref()) {
+                Some(r) if t.purged => rows.push(r.clone()),
+                _ => rows.push(t.raw.clone()),
+            }
+        }
+        for (id, c) in &self.st.chains {
+            if !seen.contains(id.as_str())
+                && let Some(r) = &c.row
+            {
+                rows.push(r.clone());
+            }
+        }
+        let ident: Vec<Value> = rows.iter().map(crate::source::identity_of).collect();
         let hash = sha256_hex(&serde_json::to_vec(&ident)?);
         if self.st.tenants_hash.as_deref() == Some(hash.as_str()) {
             return Ok(());
@@ -1108,6 +1178,8 @@ impl Live {
         self.st.heads_n = n;
         self.st.heads_prev = Some(sha256_hex(&bytes));
         self.st.heads_at = Some(now);
+        self.st.written = false;
+        self.st.sealed_heads = self.st.sealed;
         self.heads_due = false;
         Ok(())
     }
@@ -1206,13 +1278,15 @@ impl Live {
             return Err(SourceError::NotFound);
         }
         if c.size <= env.inline_max {
+            // shared with the cache, not copied
             let data = match cache.get(&c.sha256) {
-                Some(d) => d.clone(),
+                Some(d) => d,
                 None => {
-                    let d = fetch_content(source, &c.link, None).await?;
+                    let d = fetch_content(source, &c.link, None, c.size).await?;
                     if d.len() as u64 != c.size || sha256_hex(&d) != c.sha256 {
                         return Err(SourceError::NotFound);
                     }
+                    let d = Arc::new(d);
                     cache.put(&c.sha256, &d);
                     d
                 }
@@ -1245,7 +1319,7 @@ impl Live {
         let mut done = vec![];
         while off < c.size {
             let len = env.part_size.min(c.size - off);
-            let chunk = match fetch_content(source, &c.link, Some((off, len))).await {
+            let chunk = match fetch_content(source, &c.link, Some((off, len)), len).await {
                 Ok(x) => x,
                 Err(e) => return Err(abort(e).await),
             };
@@ -1370,17 +1444,46 @@ impl Live {
 }
 
 /// Read a segment (whole or in parts): open, unpack, parse.
-pub async fn read_segment(store: &dyn ObjectStore, key: &SetKey, p: &str, first: i64, last: i64, seg: &ObjRef) -> Result<Vec<Entry>> {
-    let data = store.get(&seg.key).await?.with_context(|| format!("{} missing", seg.key))?;
-    let packed = open_record(key, seg, &data, &layout::seg_context(p, first, last))?;
-    let plain = zstd::decode_all(&packed[..]).with_context(|| format!("{}: not zstd", seg.key))?;
-    let (h, entries) = crate::journal::parse_segment(&plain)?;
-    anyhow::ensure!(
-        h.first == first && h.last == last && entries.first().map(|e| e.seq) == Some(first) && entries.last().map(|e| e.seq) == Some(last),
-        "{}: header and entries disagree with the manifest",
-        seg.key
-    );
-    Ok(entries)
+/// Read a record without holding it: whole when it is not in parts (at most `inline_max`),
+/// otherwise part by part with a ranged read each; every piece is checked against the manifest
+/// and opened, and its plain bytes are handed on.
+pub async fn read_record(store: &dyn ObjectStore, key: &SetKey, obj: &ObjRef, ctx: &str, f: &mut (dyn FnMut(Vec<u8>) -> Result<()> + Send)) -> Result<()> {
+    let name = &obj.key;
+    if obj.parts.is_empty() {
+        let data = store.get(name).await?.with_context(|| format!("{name} missing"))?;
+        return f(open_record(key, obj, &data, ctx)?);
+    }
+    let n = obj.parts.len();
+    let mut off = 0u64;
+    for (i, p) in obj.parts.iter().enumerate() {
+        let chunk = store.get_range(name, off, p.size).await?.with_context(|| format!("{name} missing"))?;
+        anyhow::ensure!(chunk.len() as u64 == p.size, "{name}: shorter than its parts");
+        anyhow::ensure!(sha256_hex(&chunk) == p.sha256, "{name}: part {} differs from its checksum", i + 1);
+        f(key.open(&layout::part_context(name, i as u32 + 1, i + 1 == n), &chunk)?)?;
+        off += p.size;
+    }
+    anyhow::ensure!(off == obj.size, "{name}: its parts do not add up to its size");
+    Ok(())
+}
+
+/// Read a segment line by line without holding it, checked against its manifest (range) and
+/// against `prev`, the hash of the entry before it. Returns the hash of its last entry.
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_segment(
+    store: &dyn ObjectStore,
+    key: &SetKey,
+    p: &str,
+    first: i64,
+    last: i64,
+    seg: &ObjRef,
+    prev: &str,
+    f: &mut (dyn FnMut(crate::journal::SegItem<'_>) -> Result<()> + Send),
+) -> Result<String> {
+    let mut scan = crate::journal::SegmentScan::new(first, last, prev)?;
+    read_record(store, key, seg, &layout::seg_context(p, first, last), &mut |plain| scan.push(&plain, &mut *f))
+        .await
+        .with_context(|| seg.key.clone())?;
+    scan.finish(f).with_context(|| seg.key.clone())
 }
 
 /// Open a record: whole under `ctx`, or part by part, each under its own context.
@@ -1402,6 +1505,51 @@ pub fn open_record(key: &SetKey, obj: &ObjRef, data: &[u8], ctx: &str) -> Result
         off = end;
     }
     Ok(out)
+}
+
+/// What `status` shows of a target's state: positions and counts, never a content's hash, link
+/// or blob name (they would end up in the operator's logs).
+pub fn status_view(st: &crate::state::TargetState) -> Value {
+    let set = |s: &SetState| {
+        let chains: serde_json::Map<String, Value> = s
+            .chains
+            .iter()
+            .map(|(t, c)| {
+                (
+                    t.clone(),
+                    serde_json::json!({
+                        "shipped_seq": c.shipped_seq,
+                        "complete_seq": c.complete_seq(),
+                        "source_seq": c.source_seq,
+                        "pending": c.contents.len(),
+                        "pending_objects": c.contents.iter().map(|x| x.object.as_str()).collect::<BTreeSet<_>>(),
+                        "unlisted": c.unlisted.len(),
+                        "waived": c.waived.len(),
+                        "unreadable": c.unreadable.len(),
+                        "closed": c.closed,
+                        "out_of_scope": c.out_of_scope,
+                        "rewound": c.rewound,
+                    }),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "set": s.set,
+            "created_at": s.created_at,
+            "sealed": s.sealed,
+            "snapshot": s.snapshot.is_some(),
+            "heads_n": s.heads_n,
+            "heads_at": s.heads_at,
+            "chains": chains,
+        })
+    };
+    serde_json::json!({
+        "cur": st.cur.as_ref().map(set),
+        "next": st.next.as_ref().map(set),
+        "old_sets": st.old_sets.iter().map(|o| o.set.clone()).collect::<Vec<_>>(),
+        "alerts": st.alerts,
+        "webhook_waiting": st.outbox.len(),
+    })
 }
 
 /// One target: its sets, state and alerts.
@@ -1435,10 +1583,20 @@ pub struct RoundReport {
     pub segments: usize,
     pub contents: usize,
     pub heads: bool,
-    /// A tenant has more to read than one answer held: the next round may follow at once.
+    /// A tenant has more to read than one answer held, and the answer brought something: the
+    /// next round may follow at once.
     pub behind: bool,
     pub errors: Vec<String>,
 }
+
+/// Pause of `run` after a round: short while a target catches up (an answer brought something
+/// and more waits, whatever failed elsewhere), otherwise `poll`.
+pub fn next_pause(reps: &[RoundReport], poll: Duration) -> Duration {
+    if reps.iter().any(|r| r.behind) { CATCH_UP_PAUSE.min(poll) } else { poll }
+}
+
+/// Least pause between two rounds while catching up.
+pub const CATCH_UP_PAUSE: Duration = Duration::from_secs(1);
 
 impl Shipper {
     pub fn new(cfg: &Config, target: &Target, root: Arc<dyn ObjectStore>, keys: Arc<Keys>, signer: Arc<SigningKey>) -> Result<Shipper> {
@@ -1470,6 +1628,7 @@ impl Shipper {
                 replicas: cfg.replicas.iter().filter(|r| r.via == target.name).cloned().collect(),
                 trusted_acks: cfg.trusted_ack_keys.clone(),
                 max_rows: cfg.max_rows,
+                answer_max: (cfg.buffer_budget / 2).max(1),
                 inline_max: cfg.inline_max,
                 part_size: cfg.part_size,
                 snapshot: cfg.mode == crate::config::Mode::Snapshot,
@@ -1577,8 +1736,12 @@ impl Shipper {
             );
             bail!("target {} does not honour If-None-Match on records in parts", env.name);
         }
-        // uploads left open by a crash
-        for (k, u) in self.root.multipart_list("").await? {
+        // uploads left open by a crash: only those older than an hour (another writer's upload
+        // under the same prefix may be running)
+        for (k, u, started) in self.root.multipart_list("").await? {
+            if started.is_some_and(|t| now - t < chrono::Duration::hours(1)) {
+                continue;
+            }
             tracing::info!(target = %env.name, key = %k, "aborting an upload left open");
             let _ = self.root.multipart_abort(&k, &u).await;
         }
@@ -1644,8 +1807,19 @@ impl Shipper {
                 if let Some(snap) = self.first_heads_snapshot(&set, &k, now).await? {
                     st.snapshot = Some(snap.0);
                     st.sealed = snap.1;
+                    st.sealed_heads = snap.1;
                 }
-                self.cur = Some(Live::new(st, k, &self.root));
+                // every chain the newest head state names, also of tenants that were purged or
+                // left the scope since: the set keeps naming them
+                let recovered = self.recover_chains(&set, &k, now).await?;
+                let mut live = Live::new(st, k, &self.root);
+                for (t, ch) in recovered {
+                    live.st.chains.insert(t.clone(), ch);
+                    if let Err(e) = live.reconcile(&t).await {
+                        Self::chain_failed(&mut live, &t, e);
+                    }
+                }
+                self.cur = Some(live);
                 return Ok(None);
             }
             // the drone's own set, written with a key this instance no longer has: its lost
@@ -1795,6 +1969,9 @@ impl Shipper {
             if ch.closed {
                 return Ok(false);
             }
+            if !live.reconciled.contains(tenant) {
+                live.reconcile(tenant).await?;
+            }
             // read entries go at once; the chain closes at its last position
             live.flush(env, tenant, now).await?;
             let ch = live.chain(tenant);
@@ -1811,6 +1988,7 @@ impl Shipper {
             ch.life_id = t.life_id.clone();
             ch.created_at = t.created_at.clone();
         }
+        live.chain(tenant).row = Some(t.raw.clone());
         if !live.reconciled.contains(tenant) {
             live.reconcile(tenant).await?;
         }
@@ -1935,12 +2113,14 @@ impl Shipper {
                 if !live.st.sealed
                     && let Some(snap) = &live.st.snapshot
                     && live.collected.is_empty()
-                    && snap
-                        .iter()
-                        .all(|(t, q)| live.st.chains.get(t).is_some_and(|c| (c.shipped_seq >= *q || c.resting()) && c.contents.is_empty()) || *q == 0)
+                    && snap.iter().all(|(t, q)| match live.st.chains.get(t) {
+                        Some(c) => (c.shipped_seq >= *q || c.resting()) && c.contents.is_empty() && c.unlisted.is_empty() && c.waived.is_empty(),
+                        // purged before it was read: nothing of it can come
+                        None => *q == 0 || tenants.iter().any(|x| &x.id == t && x.purged),
+                    })
                 {
                     live.st.sealed = true;
-                    live.sealing = true;
+                    live.st.sealed_heads = false;
                     live.heads_due = true;
                     let n = snap.len();
                     live.event(
@@ -1953,8 +2133,14 @@ impl Shipper {
                 if !live.st.sealed {
                     live.renew(&env, now, 1000).await;
                 }
-                let due = live.heads_due || live.st.heads_at.is_none_or(|t| age(now, t) >= env.heads_interval);
-                if due && (!live.st.sealed || std::mem::take(&mut live.sealing)) {
+                // while catching up, a head state at most every `min(heads_interval, 30 s)`; one
+                // as soon as a round ends caught up
+                let catching = env.heads_interval.min(Duration::from_secs(30));
+                let due = live.heads_due
+                    || (live.st.sealed && !live.st.sealed_heads)
+                    || (live.st.written && (!live.behind || live.st.heads_at.is_none_or(|t| age(now, t) >= catching)))
+                    || live.st.heads_at.is_none_or(|t| age(now, t) >= env.heads_interval);
+                if due && !(live.st.sealed && live.st.sealed_heads) {
                     match live.write_heads(&env, now, None, &trusted).await {
                         Ok(()) => rep.heads = true,
                         Err(e) => {
@@ -1992,6 +2178,11 @@ impl Shipper {
             }
             for (t, ch) in &live.st.chains {
                 let chain = chain_of(t);
+                if let Some((seq, d)) = ch.unreadable.first_key_value() {
+                    let detail = format!("{} rows cannot be read, the first at seq {seq}: {d}; complete stays below it", ch.unreadable.len());
+                    rep.errors.push(format!("backup.ship_error: {detail}"));
+                    alerts.push(alert("backup.ship_error", "alarm", &env.name, Some(&chain), now, detail));
+                }
                 if let Some(m) = &ch.rewound {
                     alerts.push(alert(
                         "backup.source_rewound",
@@ -2031,7 +2222,7 @@ impl Shipper {
         // one per id and chain
         let mut seen = BTreeSet::new();
         alerts.retain(|a| seen.insert(crate::alerts::key(a)));
-        self.alerter.sync(&mut self.state.alerts, &env.name, alerts).await;
+        self.alerter.sync(&mut self.state.alerts, &env.name, alerts, &mut self.state.outbox, now).await;
         rep.set = self.cur.as_ref().map(|l| l.st.set.clone());
         if let Err(e) = self.save() {
             rep.errors.push(format!("state: {e:#}"));
@@ -2083,7 +2274,8 @@ impl Shipper {
         keep.extend(lag);
         let mut seen = BTreeSet::new();
         keep.retain(|a| seen.insert(crate::alerts::key(a)));
-        self.alerter.sync(&mut self.state.alerts, &self.env.name.clone(), keep).await;
+        let name = self.env.name.clone();
+        self.alerter.sync(&mut self.state.alerts, &name, keep, &mut self.state.outbox, now).await;
     }
 
     /// The source cannot be read in this round: only head states (the dead man's switch), and
@@ -2110,6 +2302,34 @@ impl Shipper {
 
     /// The snapshot point (by tenant) and the seal of a set of this drone, from its head states
     /// on the target (`mode = "snapshot"` after a lost state).
+    /// The chains of the newest valid head state of a set, with the tenant row the set's tenant
+    /// list holds for each (a lost state).
+    async fn recover_chains(&self, set: &str, k: &SetKey, now: DateTime<Utc>) -> Result<Vec<(String, ChainState)>> {
+        let store = Sub::new(self.root.clone(), layout::set_prefix(set));
+        let trusted = vec![self.env.signer.public_hex()];
+        let (Some(h), _) = crate::replicate::latest_heads(&store, set, &trusted, now).await? else {
+            return Ok(vec![]);
+        };
+        let Some(t) = &h.body.tenants else { return Ok(vec![]) };
+        let data = store.get(&t.key).await?.context("tenant list missing")?;
+        let plain = open_record(k, t, &data, &layout::tenants_context(&t.key))?;
+        let list: TenantList = serde_json::from_slice(&plain)?;
+        let mut out = vec![];
+        for row in list.tenants {
+            let Some(id) = row["id"].as_str().map(String::from) else { continue };
+            let p = k.pseudonym(&chain_of(&id));
+            let Some(hc) = h.body.chains.iter().find(|c| c.chain == p) else { continue };
+            let mut ch = ChainState::new(p);
+            ch.closed = hc.closed;
+            ch.source_seq = hc.source_seq;
+            ch.life_id = row["lifeId"].as_str().map(String::from);
+            ch.created_at = row["createdAt"].as_str().map(String::from);
+            ch.row = Some(row);
+            out.push((id, ch));
+        }
+        Ok(out)
+    }
+
     async fn first_heads_snapshot(&self, set: &str, k: &SetKey, now: DateTime<Utc>) -> Result<Option<(BTreeMap<String, i64>, bool)>> {
         if !self.env.snapshot {
             return Ok(None);
@@ -2422,6 +2642,20 @@ mod tests {
     use super::*;
 
     /// Lines as the kernel writes them (from its documentation and its tests).
+    #[test]
+    fn run_pauses_unless_a_round_made_progress() {
+        let poll = Duration::from_secs(10);
+        let r = |behind: bool, errors: usize| RoundReport {
+            behind,
+            errors: vec!["x".into(); errors],
+            ..Default::default()
+        };
+        assert_eq!(next_pause(&[r(false, 0)], poll), poll);
+        assert_eq!(next_pause(&[r(true, 0)], poll), CATCH_UP_PAUSE);
+        assert_eq!(next_pause(&[r(true, 1), r(false, 0)], poll), CATCH_UP_PAUSE, "errors of one chain do not stop the others");
+        assert_eq!(next_pause(&[], poll), poll);
+    }
+
     #[test]
     fn effects_of_kernel_rows() {
         let content = r#"{"seq":7,"table":"content","op":"opened","row":{"objectId":"0b8f","sha256":"ab12","mediaType":"text/plain","size":19,"filename":"a.txt","validFrom":1042,"validTo":null},"download":"/v1/objects/0b8f/content?at=1042&tenant=7e5a"}"#;

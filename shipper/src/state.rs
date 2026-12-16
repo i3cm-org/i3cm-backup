@@ -109,6 +109,13 @@ pub struct ChainState {
     pub redacted: u64,
     #[serde(default)]
     pub purged: u64,
+    /// The tenant's row as the tenants route last gave it before the tenant was purged or left
+    /// the scope: the set's tenant list keeps naming the chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<serde_json::Value>,
+    /// Content rows that could not be read, by seq: `complete` stays below the first.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unreadable: BTreeMap<i64, String>,
 }
 
 impl ChainState {
@@ -136,12 +143,15 @@ impl ChainState {
             out_of_scope: false,
             redacted: 0,
             purged: 0,
+            row: None,
+            unreadable: BTreeMap::new(),
         }
     }
 
     /// Last seq up to which entries and all their contents are on the target.
     pub fn complete_seq(&self) -> i64 {
-        match self.contents.iter().map(|c| c.seq).min() {
+        let first = self.contents.iter().map(|c| c.seq).chain(self.unreadable.keys().copied()).min();
+        match first {
             Some(s) => (s - 1).min(self.shipped_seq),
             None => self.shipped_seq,
         }
@@ -208,6 +218,12 @@ pub struct SetState {
     pub snapshot: Option<BTreeMap<String, i64>>,
     #[serde(default)]
     pub sealed: bool,
+    /// The head state that says `sealed` is on the target.
+    #[serde(default)]
+    pub sealed_heads: bool,
+    /// Entries were written since the last head state.
+    #[serde(default)]
+    pub written: bool,
     /// Switch to this set as soon as it has a head state (`new-set --force`).
     #[serde(default)]
     pub force_switch: bool,
@@ -235,6 +251,8 @@ impl SetState {
             tenants_obj: None,
             snapshot: None,
             sealed: false,
+            sealed_heads: false,
+            written: false,
             force_switch: false,
             renew_cursor: None,
             renew_done_at: None,
@@ -256,6 +274,9 @@ pub struct TargetState {
     /// Active alerts by key (`<target>/<id>/<chain>`).
     #[serde(default)]
     pub alerts: BTreeMap<String, Alert>,
+    /// Webhook events not yet delivered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbox: Vec<crate::alerts::Queued>,
 }
 
 impl TargetState {

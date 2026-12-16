@@ -2,7 +2,25 @@
 
 use crate::state::Alert;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Events not yet delivered to the webhook, kept in the state so none is lost across rounds or
+/// restarts: sent in order, the first failure stops the delivery until its time comes again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Queued {
+    pub event: serde_json::Value,
+    pub tries: u32,
+    pub next_at: DateTime<Utc>,
+}
+
+/// At most this many events wait; beyond it the oldest are dropped (and logged).
+const OUTBOX_MAX: usize = 1000;
+
+/// Wait after the `n`th failed try: 10 s, doubling, at most 15 min.
+fn backoff(n: u32) -> chrono::Duration {
+    chrono::Duration::seconds((10i64 << n.saturating_sub(1).min(7)).min(900))
+}
 
 pub struct Alerter {
     webhook: Option<String>,
@@ -35,9 +53,9 @@ impl Alerter {
         }
     }
 
-    /// Replace the active alerts of the scope by `now_active`; send what was raised or cleared.
-    /// An alert that stays keeps its first `since`.
-    pub async fn sync(&self, active: &mut BTreeMap<String, Alert>, scope: &str, now_active: Vec<Alert>) {
+    /// Replace the active alerts of the scope by `now_active`; send what was raised or cleared,
+    /// after what still waits in `outbox`. An alert that stays keeps its first `since`.
+    pub async fn sync(&self, active: &mut BTreeMap<String, Alert>, scope: &str, now_active: Vec<Alert>, outbox: &mut Vec<Queued>, now: DateTime<Utc>) {
         let mut next: BTreeMap<String, Alert> = BTreeMap::new();
         for a in now_active {
             let k = key(&a);
@@ -76,10 +94,30 @@ impl Alerter {
                 log.drain(..n - 1000);
             }
         }
-        if let Some(url) = &self.webhook {
-            for e in events {
-                if let Err(err) = self.client.post(url).json(&e).send().await.and_then(|r| r.error_for_status()) {
-                    tracing::error!("webhook: {}", err.without_url());
+        let Some(url) = &self.webhook else {
+            outbox.clear();
+            return;
+        };
+        outbox.extend(events.into_iter().map(|event| Queued { event, tries: 0, next_at: now }));
+        if outbox.len() > OUTBOX_MAX {
+            let n = outbox.len() - OUTBOX_MAX;
+            tracing::error!("webhook: {n} undelivered events dropped (more than {OUTBOX_MAX} waiting)");
+            outbox.drain(..n);
+        }
+        let waiting = outbox.len();
+        while let Some(q) = outbox.first_mut() {
+            if q.next_at > now {
+                break;
+            }
+            match self.client.post(url).json(&q.event).send().await.and_then(|r| r.error_for_status()) {
+                Ok(_) => {
+                    outbox.remove(0);
+                }
+                Err(err) => {
+                    q.tries += 1;
+                    q.next_at = now + backoff(q.tries);
+                    tracing::error!("webhook: {} ({} events wait, try {} again at {})", err.without_url(), waiting, q.tries + 1, q.next_at);
+                    break;
                 }
             }
         }

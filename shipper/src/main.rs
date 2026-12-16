@@ -27,6 +27,10 @@ struct Kernel {
     /// File holding the drone account's token; read again at every 401 and every minute.
     #[arg(long, env = "I3CM_SHIPPER_TOKEN_FILE")]
     token_file: PathBuf,
+    /// Allow a plain `http://` address: the token then crosses the network unencrypted. For
+    /// tests against `mock` only.
+    #[arg(long, env = "I3CM_SHIPPER_INSECURE_HTTP")]
+    insecure_http: bool,
 }
 
 #[derive(Subcommand)]
@@ -207,7 +211,7 @@ fn store_of(cfg: &Config, name: &str) -> Result<Arc<dyn ObjectStore>> {
 }
 
 fn drone(cfg: &Config, kernel: &Kernel) -> Result<ship::Drone> {
-    let source: Arc<dyn Source> = Arc::new(HttpSource::new(&kernel.server, &kernel.token_file)?);
+    let source: Arc<dyn Source> = Arc::new(HttpSource::new(&kernel.server, &kernel.token_file, kernel.insecure_http)?);
     ship::Drone::new(cfg, source, &|name| store_of(cfg, name))
 }
 
@@ -271,23 +275,24 @@ async fn main() -> Result<()> {
             let cfg = Config::load(&config)?;
             let mut d = drone(&cfg, &kernel)?;
             loop {
-                match d.round(chrono::Utc::now()).await {
+                let pause = match d.round(chrono::Utc::now()).await {
                     Ok(reps) => {
                         for r in reps.iter().filter(|r| !r.errors.is_empty()) {
                             tracing::error!(target = %r.target, "{}", r.errors.join("; "));
                         }
-                        // catching up: the next answer at once
-                        if reps.iter().any(|r| r.behind && r.errors.is_empty()) {
-                            continue;
-                        }
+                        // catching up: the next answer after a short pause, as long as rounds bring something
+                        ship::next_pause(&reps, cfg.poll())
                     }
                     Err(e) if unauthorized(&e) => {
                         tracing::error!("{e:#}");
                         std::process::exit(4);
                     }
-                    Err(e) => tracing::error!("{e:#}"),
-                }
-                tokio::time::sleep(cfg.poll()).await;
+                    Err(e) => {
+                        tracing::error!("{e:#}");
+                        cfg.poll()
+                    }
+                };
+                tokio::time::sleep(pause).await;
             }
         }
         Cmd::Once { config, kernel, advance } => {
@@ -370,8 +375,11 @@ async fn main() -> Result<()> {
             std::fs::create_dir_all(&cfg.state_dir)?;
             let path = cfg.state_dir.join(format!("watch-{}.json", keys::target_hash(&target)));
             let mut active: std::collections::BTreeMap<String, state::Alert> = std::fs::read(&path).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
-            alerts::Alerter::new(cfg.alerts.webhook.clone()).sync(&mut active, &target, found).await;
+            let opath = cfg.state_dir.join(format!("watch-{}.outbox.json", keys::target_hash(&target)));
+            let mut outbox: Vec<alerts::Queued> = std::fs::read(&opath).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+            alerts::Alerter::new(cfg.alerts.webhook.clone()).sync(&mut active, &target, found, &mut outbox, now).await;
             state::write_atomic(&path, &serde_json::to_vec_pretty(&active)?)?;
+            state::write_atomic(&opath, &serde_json::to_vec(&outbox)?)?;
             println!(
                 "{}",
                 serde_json::json!({"target": target, "heads_at": h.as_ref().map(|x| x.body.at), "sealed": h.as_ref().map(|x| x.body.sealed), "dead": dead, "invalid": invalid.len()})
@@ -568,7 +576,7 @@ async fn main() -> Result<()> {
                             "part_size": cfg.part_size,
                             "buffer_budget": cfg.buffer_budget,
                         },
-                        "state": s,
+                        "state": ship::status_view(&s),
                     }))?
                 );
             }

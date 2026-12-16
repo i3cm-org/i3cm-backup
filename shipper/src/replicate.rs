@@ -44,6 +44,11 @@ pub struct ReplSet {
     /// When the last pass renewing the retention on the replica ended.
     #[serde(default)]
     pub renewed_at: Option<DateTime<Utc>>,
+    /// Hash and number of the last head state copied: the next must follow it.
+    #[serde(default)]
+    pub heads_hash: Option<String>,
+    #[serde(default)]
+    pub heads_last_n: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -52,6 +57,9 @@ pub struct ReplState {
     pub sets: BTreeMap<String, ReplSet>,
     #[serde(default)]
     pub alerts: BTreeMap<String, Alert>,
+    /// Webhook events not yet delivered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbox: Vec<crate::alerts::Queued>,
 }
 
 pub struct Heads {
@@ -186,19 +194,36 @@ impl Replicator {
             }
             bail!("replica {} holds {} with other content", self.name, o.key);
         }
-        let data = src.get(&o.key).await?.with_context(|| format!("{} missing on {}", o.key, self.from_name))?;
-        anyhow::ensure!(data.len() as u64 == o.size, "{} on {} has another size than its manifest says", o.key, self.from_name);
+        let m = src.head(&o.key).await?.with_context(|| format!("{} missing on {}", o.key, self.from_name))?;
+        anyhow::ensure!(m.size == o.size, "{} on {} has another size than its manifest says", o.key, self.from_name);
         let up = dst.multipart_start(&o.key, self.policy.retain_until(now)).await?;
         let mut parts = vec![];
-        let mut off = 0usize;
+        let mut off = 0u64;
+        // one part at a time: a record in parts is never held whole
         for (i, p) in o.parts.iter().enumerate() {
-            let chunk = &data[off..off + p.size as usize];
-            off += p.size as usize;
-            if sha256_hex(chunk) != p.sha256 {
+            let chunk = match src.get_range(&o.key, off, p.size).await {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    let _ = dst.multipart_abort(&o.key, &up).await;
+                    bail!("{} vanished on {}", o.key, self.from_name);
+                }
+                Err(e) => {
+                    let _ = dst.multipart_abort(&o.key, &up).await;
+                    return Err(e);
+                }
+            };
+            off += p.size;
+            if chunk.len() as u64 != p.size || sha256_hex(&chunk) != p.sha256 {
                 let _ = dst.multipart_abort(&o.key, &up).await;
                 bail!("part {} of {} on {} does not match its checksum (bit rot or tampering)", i + 1, o.key, self.from_name);
             }
-            parts.push(dst.multipart_part(&o.key, &up, i as u32 + 1, chunk.to_vec()).await?);
+            match dst.multipart_part(&o.key, &up, i as u32 + 1, chunk).await {
+                Ok(u) => parts.push(u),
+                Err(e) => {
+                    let _ = dst.multipart_abort(&o.key, &up).await;
+                    return Err(e);
+                }
+            }
         }
         let r = dst.multipart_complete(&o.key, &up, &parts).await?;
         let m = dst.head(&o.key).await?.with_context(|| format!("{} not on the replica right after writing", o.key))?;
@@ -273,10 +298,9 @@ impl Replicator {
         // the descriptor is signed: copied as it is, after the check
         let dbytes = src.get(layout::DESCRIPTOR).await?.context("descriptor vanished")?;
         self.copy(&src, &dst, layout::DESCRIPTOR, &sha256_hex(&dbytes), Some(dbytes), now).await?;
-        // holder files and the tenant lists (sealed with the set's key, checked on restore)
-        let mut loose = src.list("holders/", None).await?;
-        loose.extend(src.list("tenants/", None).await?);
-        for k in loose {
+        // holder files (each a data key wrapped for one holder); tenant lists go with the head
+        // states that name them
+        for k in src.list("holders/", None).await? {
             if dst.head(&k).await?.is_none() {
                 let data = src.get(&k).await?.with_context(|| format!("{k} listed but not found"))?;
                 rep.objects += self.copy(&src, &dst, &k, &sha256_hex(&data), Some(data), now).await? as usize;
@@ -392,14 +416,70 @@ impl Replicator {
             }
             self.state.sets.insert(set.into(), st.clone());
         }
-        // the head state goes to the replica only once it holds everything it names
+        // the head states go to the replica only once it holds everything the newest names: every
+        // one not yet there, in order, each following the one before (number and hash), with the
+        // tenant list it names checked against it
         if errors == 0 && st.heads_key.as_deref() != Some(h.key.as_str()) {
-            self.copy(&src, &dst, &h.key, &sha256_hex(&h.bytes), Some(h.bytes.clone()), now).await?;
-            st.heads_key = Some(h.key.clone());
+            if let Err(e) = self.copy_heads(&src, &dst, set, &h.key, &mut st, now, alerts).await {
+                let msg = format!("set {set}: {e:#}");
+                alerts.push(alert("backup.replica_error", "alarm", &self.name, None, now, msg.clone()));
+                rep.errors.push(msg);
+            }
             self.state.sets.insert(set.into(), st);
             self.save()?;
         }
         Ok(Some(h.body))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn copy_heads(&self, src: &dyn ObjectStore, dst: &dyn ObjectStore, set: &str, newest: &str, st: &mut ReplSet, now: DateTime<Utc>, alerts: &mut Vec<Alert>) -> Result<()> {
+        for k in src.list("heads/", st.heads_key.as_deref()).await? {
+            if k.as_str() > newest {
+                break;
+            }
+            let bytes = src.get(&k).await?.with_context(|| format!("{k} listed but not found"))?;
+            let body = match Signed::open(&bytes, KIND_HEADS, &self.trusted).and_then(|b| Ok(serde_json::from_slice::<HeadsBody>(&b)?)) {
+                Ok(b) if b.set == set && layout::heads_key(b.at, b.n) == k => b,
+                // not a head state of this set: never copied (the newest valid one is reported)
+                Ok(_) | Err(_) => {
+                    alerts.push(alert(
+                        "backup.heads_invalid",
+                        "alarm",
+                        &self.from_name,
+                        None,
+                        now,
+                        format!("set {set}: {k} does not verify"),
+                    ));
+                    continue;
+                }
+            };
+            let follows = match (&st.heads_hash, st.heads_key.is_some()) {
+                (Some(prev), _) => body.prev == *prev && body.n == st.heads_last_n + 1,
+                // the first head state of the set
+                (None, false) => body.prev == layout::ZERO && body.n == 1,
+                // a state from before the chain was kept: taken as it is
+                (None, true) => true,
+            };
+            if !follows {
+                alerts.push(alert(
+                    "backup.heads_invalid",
+                    "alarm",
+                    &self.from_name,
+                    None,
+                    now,
+                    format!("set {set}: head state {k} (number {}) does not follow the one before (number {})", body.n, st.heads_last_n),
+                ));
+                return Ok(());
+            }
+            if let Some(t) = &body.tenants {
+                self.copy_obj(src, dst, t, now).await.with_context(|| format!("tenant list named by {k}"))?;
+            }
+            self.copy(src, dst, &k, &sha256_hex(&bytes), Some(bytes.clone()), now).await?;
+            st.heads_key = Some(k.clone());
+            st.heads_hash = Some(sha256_hex(&bytes));
+            st.heads_last_n = body.n;
+        }
+        Ok(())
     }
 
     pub async fn round(&mut self, now: DateTime<Utc>) -> Result<ReplReport> {
@@ -477,9 +557,9 @@ impl Replicator {
         }
         let name = self.name.clone();
         let (mine, theirs): (Vec<Alert>, Vec<Alert>) = alerts.into_iter().partition(|a| a.target == name);
-        self.alerter.sync(&mut self.state.alerts, &name, mine).await;
+        self.alerter.sync(&mut self.state.alerts, &name, mine, &mut self.state.outbox, now).await;
         let from = self.from_name.clone();
-        self.alerter.sync(&mut self.state.alerts, &from, theirs).await;
+        self.alerter.sync(&mut self.state.alerts, &from, theirs, &mut self.state.outbox, now).await;
         self.save()?;
         Ok(rep)
     }

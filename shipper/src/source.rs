@@ -85,7 +85,11 @@ impl Tenant {
         let id = v["id"].as_str().ok_or_else(|| SourceError::Other("tenant row without id".into()))?.to_string();
         Ok(Tenant {
             name: v["name"].as_str().unwrap_or_default().to_string(),
-            seq: v["seq"].as_i64().unwrap_or(0),
+            seq: match (v["seq"].as_i64(), v["purged"].as_bool()) {
+                (Some(s), _) => s,
+                (None, Some(true)) => 0,
+                _ => return Err(SourceError::Other(format!("tenant row {id} without a seq"))),
+            },
             last_seq_at: v["lastSeqAt"].as_str().and_then(crate::journal::parse_time),
             life_id: v["lifeId"].as_str().map(String::from),
             created_at: v["createdAt"].as_str().map(String::from),
@@ -98,14 +102,19 @@ impl Tenant {
     /// The row without what changes with every transaction (`seq`, `lastSeqAt`,
     /// `contentsPending`): a set's tenant list is written again only when this changes.
     pub fn identity(&self) -> Value {
-        let mut v = self.raw.clone();
-        if let Some(m) = v.as_object_mut() {
-            m.remove("seq");
-            m.remove("lastSeqAt");
-            m.remove("contentsPending");
-        }
-        v
+        identity_of(&self.raw)
     }
+}
+
+/// A tenant row without what changes with every transaction.
+pub fn identity_of(row: &Value) -> Value {
+    let mut v = row.clone();
+    if let Some(m) = v.as_object_mut() {
+        m.remove("seq");
+        m.remove("lastSeqAt");
+        m.remove("contentsPending");
+    }
+    v
 }
 
 /// The lines of one answer of `changes`, as they arrive.
@@ -153,8 +162,9 @@ pub fn parse_line(l: &str) -> Result<Line, SourceError> {
 pub trait Source: Send + Sync {
     async fn tenants(&self) -> Result<Vec<Tenant>, SourceError>;
     async fn changes(&self, tenant: &str, after: i64, max_rows: i64) -> Result<Box<dyn Lines>, SourceError>;
-    /// The bytes of a content by its link; `range` is `(offset, length)`.
-    async fn content(&self, link: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, SourceError>;
+    /// The bytes of a content by its link; `range` is `(offset, length)`. More than `max` bytes
+    /// are not read: the content differs from its row (`NotFound`).
+    async fn content(&self, link: &str, range: Option<(u64, u64)>, max: u64) -> Result<Vec<u8>, SourceError>;
 }
 
 /// A link of a content row: only paths of the content route are followed.
@@ -173,7 +183,14 @@ pub struct HttpSource {
 const TOKEN_REREAD: Duration = Duration::from_secs(60);
 
 impl HttpSource {
-    pub fn new(base: &str, token_file: &Path) -> Result<HttpSource> {
+    /// `base` must be `https://`; a plain `http://` address only with `insecure_http` (tests).
+    pub fn new(base: &str, token_file: &Path, insecure_http: bool) -> Result<HttpSource> {
+        let lower = base.to_ascii_lowercase();
+        if lower.starts_with("http://") {
+            anyhow::ensure!(insecure_http, "the kernel's address {base} is plain http: the token would cross the network unencrypted");
+        } else {
+            anyhow::ensure!(lower.starts_with("https://"), "the kernel's address {base} is neither https:// nor http://");
+        }
         Ok(HttpSource {
             base: base.trim_end_matches('/').to_string(),
             token_file: token_file.into(),
@@ -181,6 +198,8 @@ impl HttpSource {
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .read_timeout(Duration::from_secs(120))
+                // the token goes to the configured address only
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?,
         })
     }
@@ -235,10 +254,24 @@ fn retry_after(h: &reqwest::header::HeaderMap) -> Duration {
     )
 }
 
+/// The most bytes read of an error body, and of one line of `changes`.
+const ERROR_BODY_MAX: u64 = 64 << 10;
+pub const LINE_MAX: usize = 256 << 20;
+
 async fn error_of(resp: reqwest::Response) -> SourceError {
     let status = resp.status().as_u16();
     let retry = retry_after(resp.headers());
-    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    // an error body is small; a larger one is not read
+    let body: Value = match resp.content_length() {
+        Some(n) if n > ERROR_BODY_MAX => Value::Null,
+        _ => resp
+            .bytes()
+            .await
+            .ok()
+            .filter(|b| b.len() as u64 <= ERROR_BODY_MAX)
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null),
+    };
     let id = body["error_id"].as_str().unwrap_or_default().to_string();
     match (status, id.as_str()) {
         (401, _) => SourceError::Unauthorized,
@@ -282,11 +315,16 @@ impl Lines for HttpLines {
                 let line = std::mem::take(&mut self.buf);
                 return String::from_utf8(line).map(Some).map_err(|_| SourceError::Other("line of changes is not UTF-8".into()));
             }
+            if self.buf.len() > LINE_MAX {
+                return Err(SourceError::Other(format!("a line of changes is longer than {LINE_MAX} bytes")));
+            }
             match self.stream.next().await {
                 Some(Ok(b)) => self.buf.extend_from_slice(&b),
-                // a broken answer ends here; the caller finds no end line
+                // a broken answer ends here, a piece of a line with it; the caller finds no end
+                // line and asks again
                 Some(Err(e)) => {
                     tracing::warn!("answer of changes broke off: {}", e.without_url());
+                    self.buf.clear();
                     self.done = true;
                 }
                 None => self.done = true,
@@ -321,18 +359,29 @@ impl Source for HttpSource {
         }))
     }
 
-    async fn content(&self, link: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, SourceError> {
+    async fn content(&self, link: &str, range: Option<(u64, u64)>, max: u64) -> Result<Vec<u8>, SourceError> {
+        use futures_util::StreamExt;
         if !valid_link(link) {
             return Err(SourceError::Other("a content row names a link outside the content route".into()));
         }
         let resp = self.send(link, range).await?;
-        let partial = resp.status().as_u16() == 206;
-        let body = resp.bytes().await.map_err(|e| SourceError::Unreachable(e.without_url().to_string()))?.to_vec();
-        match range {
-            // a server that ignores the range sends everything
-            Some((off, len)) if !partial => Ok(body.into_iter().skip(off as usize).take(len as usize).collect()),
-            _ => Ok(body),
+        if range.is_some() && resp.status().as_u16() != 206 {
+            return Err(SourceError::Other("the kernel ignored the range of a content request".into()));
         }
+        // never more than the row names: a longer answer is cut off, not held
+        if resp.content_length().is_some_and(|n| n > max) {
+            return Err(SourceError::NotFound);
+        }
+        let mut body = Vec::with_capacity(max.min(1 << 20) as usize);
+        let mut stream = resp.bytes_stream();
+        while let Some(b) = stream.next().await {
+            let b = b.map_err(|e| SourceError::Unreachable(e.without_url().to_string()))?;
+            if body.len() as u64 + b.len() as u64 > max {
+                return Err(SourceError::NotFound);
+            }
+            body.extend_from_slice(&b);
+        }
+        Ok(body)
     }
 }
 
@@ -365,6 +414,23 @@ mod tests {
         assert!(!valid_link("https://elsewhere/v1/objects/x/content"));
         assert!(!valid_link("/v1/backup/tenants"));
         assert!(!valid_link("/v1/objects/../admin/content"));
+    }
+
+    #[test]
+    fn plain_http_only_when_allowed() {
+        let f = Path::new("/nonexistent");
+        assert!(HttpSource::new("http://erp.example.org", f, false).is_err());
+        assert!(HttpSource::new("ftp://erp.example.org", f, true).is_err());
+        assert!(HttpSource::new("http://127.0.0.1:1", f, true).is_ok());
+        assert!(HttpSource::new("https://erp.example.org", f, false).is_ok());
+    }
+
+    #[test]
+    fn tenant_row_without_seq_is_refused() {
+        assert!(Tenant::from_value(serde_json::json!({"id":"a","name":"acme"})).is_err());
+        assert!(Tenant::from_value(serde_json::json!({"id":"a","name":"acme","seq":"7"})).is_err());
+        let p = Tenant::from_value(serde_json::json!({"id":"a","name":"acme","purged":true,"purgedAt":"2026-12-07T10:00:00Z"})).unwrap();
+        assert!(p.purged);
     }
 
     #[test]

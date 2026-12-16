@@ -14,7 +14,7 @@
 //! every record and part, the hash chain of the entries, SHA-256 and size of every content.
 
 use crate::crypto::{Identity, SetKey};
-use crate::journal::{ZERO, sha256_hex, verify_run};
+use crate::journal::ZERO;
 use crate::keys::chain_of;
 use crate::layout::{self, HeadChain, HeadsBody, Manifest, ObjRef, TenantList};
 use crate::store::{ObjectStore, Sub};
@@ -254,18 +254,24 @@ async fn fetch_chain(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, tena
         }
         waived.extend(m.waived.iter().cloned());
         let Some(seg) = &m.segment else { continue };
-        let entries = crate::ship::read_segment(store, key, &hc.chain, m.first, m.last, seg).await?;
-        prev = verify_run(&entries, seq, &prev)?;
-        seq = m.last;
-        let mut text = Vec::new();
-        for e in &entries {
-            for l in &e.lines {
-                named_in(tenant, e.seq, l, &mut named);
-                text.extend_from_slice(l.as_bytes());
-                text.push(b'\n');
+        anyhow::ensure!(m.first == seq + 1, "gap after seq {seq} (next is {})", m.first);
+        // line by line into the file: a segment is never held whole
+        let path = dir.join(format!("{:020}.ndjson", m.first));
+        let tmp = path.with_extension("ndjson.part");
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        prev = crate::ship::scan_segment(store, key, &hc.chain, m.first, m.last, seg, &prev, &mut |it| {
+            if let crate::journal::SegItem::Line { seq, line } = it {
+                use std::io::Write;
+                named_in(tenant, seq, line, &mut named);
+                file.write_all(line.as_bytes())?;
+                file.write_all(b"\n")?;
             }
-        }
-        crate::state::write_atomic(&dir.join(format!("{:020}.ndjson", m.first)), &text)?;
+            Ok(())
+        })
+        .await?;
+        file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        seq = m.last;
     }
     anyhow::ensure!(prev == hc.last_entry, "the entries do not end at the signed hash");
     r.fetched_to = seq;
@@ -277,14 +283,30 @@ async fn fetch_chain(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, tena
         let state = if path.exists() {
             "present"
         } else if let Some(o) = listed.get(&name) {
-            let data = store.get(&o.key).await?.with_context(|| format!("content {} of object {} missing", name, n.object))?;
-            let plain = crate::ship::open_record(key, o, &data, &layout::blob_context(&hc.chain, &name))?;
-            anyhow::ensure!(
-                sha256_hex(&plain) == n.sha256 && plain.len() as u64 == n.size,
-                "content of object {} differs from its row",
-                n.object
-            );
-            crate::state::write_atomic(&path, &plain)?;
+            // piece by piece into the file, checked against the row before it is named
+            use sha2::Digest;
+            use std::io::Write;
+            if let Some(d) = path.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            let tmp = path.with_extension("part");
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            let mut sha = sha2::Sha256::new();
+            let mut size = 0u64;
+            crate::ship::read_record(store, key, o, &layout::blob_context(&hc.chain, &name), &mut |plain| {
+                sha.update(&plain);
+                size += plain.len() as u64;
+                file.write_all(&plain)?;
+                Ok(())
+            })
+            .await
+            .with_context(|| format!("content {} of object {}", name, n.object))?;
+            file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            if hex::encode(sha.finalize()) != n.sha256 || size != n.size {
+                let _ = std::fs::remove_file(&tmp);
+                anyhow::bail!("content of object {} differs from its row", n.object);
+            }
+            std::fs::rename(&tmp, &path)?;
             "present"
         } else if waived.contains(&name) {
             r.waived.push(n.object.clone());

@@ -196,6 +196,152 @@ pub fn parse_segment(plain: &[u8]) -> Result<(SegmentHeader, Vec<Entry>)> {
     Ok((h, out))
 }
 
+/// One item of a segment read as it comes.
+pub enum SegItem<'a> {
+    /// An entry begins.
+    Begin { seq: i64, txn: &'a Value, at: &'a str },
+    /// A line of the transaction, as the kernel delivered it.
+    Line { seq: i64, line: &'a str },
+    /// The entry is complete; its hash.
+    End { seq: i64, hash: &'a str },
+}
+
+struct Open {
+    seq: i64,
+    txn: Value,
+    at: String,
+    hasher: EntryHasher,
+    head_checked: bool,
+}
+
+/// A segment read as its compressed plaintext comes, without holding it: decompressed, split
+/// into lines, and checked like [`parse_segment`] and [`verify_run`] together (header, gapless
+/// seq from `first` to `last`, each `prev` the hash of the entry before, each head agreeing with
+/// its entry).
+pub struct SegmentScan {
+    first: i64,
+    last: i64,
+    expect: i64,
+    prev: String,
+    header_seen: bool,
+    cur: Option<Open>,
+    dec: zstd::stream::write::Decoder<'static, Vec<u8>>,
+}
+
+type Sink<'s> = dyn FnMut(SegItem<'_>) -> Result<()> + Send + 's;
+
+impl SegmentScan {
+    /// A segment from `first` to `last` whose first entry follows the entry with hash `prev`.
+    pub fn new(first: i64, last: i64, prev: &str) -> Result<SegmentScan> {
+        Ok(SegmentScan {
+            first,
+            last,
+            expect: first,
+            prev: prev.to_string(),
+            header_seen: false,
+            cur: None,
+            dec: zstd::stream::write::Decoder::new(Vec::new())?,
+        })
+    }
+
+    /// Compressed bytes, in order.
+    pub fn push(&mut self, packed: &[u8], f: &mut Sink<'_>) -> Result<()> {
+        use std::io::Write;
+        self.dec.write_all(packed).context("segment is not zstd")?;
+        self.dec.flush().context("segment is not zstd")?;
+        let buf = std::mem::take(self.dec.get_mut());
+        let mut start = 0;
+        for (i, b) in buf.iter().enumerate() {
+            if *b == b'\n' {
+                self.line(&buf[start..i], f)?;
+                start = i + 1;
+            }
+        }
+        self.dec.get_mut().extend_from_slice(&buf[start..]);
+        Ok(())
+    }
+
+    fn end_entry(&mut self, f: &mut Sink<'_>) -> Result<()> {
+        if let Some(o) = self.cur.take() {
+            ensure!(o.head_checked, "entry {}: no lines", o.seq);
+            let hash = o.hasher.finish();
+            f(SegItem::End { seq: o.seq, hash: &hash })?;
+            self.prev = hash;
+        }
+        Ok(())
+    }
+
+    fn line(&mut self, raw: &[u8], f: &mut Sink<'_>) -> Result<()> {
+        let l = std::str::from_utf8(raw).context("segment is not UTF-8")?;
+        if !self.header_seen {
+            let h: SegmentHeader = serde_json::from_str(l).context("segment header")?;
+            ensure!(h.v == 3, "unknown segment version {}", h.v);
+            ensure!(
+                h.first == self.first && h.last == self.last,
+                "segment header names {}..{}, the manifest {}..{}",
+                h.first,
+                h.last,
+                self.first,
+                self.last
+            );
+            self.header_seen = true;
+            return Ok(());
+        }
+        if l.is_empty() {
+            return Ok(());
+        }
+        if l.starts_with(ENTRY_PREFIX) {
+            self.end_entry(f)?;
+            let v: Value = serde_json::from_str(l).context("entry header")?;
+            let seq = v["seq"].as_i64().context("entry header without seq")?;
+            if seq != self.expect {
+                bail!("gap after seq {} (next is {seq})", self.expect - 1);
+            }
+            ensure!(seq <= self.last, "entry {seq} beyond the segment's last {}", self.last);
+            let prev = v["prev"].as_str().context("entry header without prev")?;
+            ensure!(prev == self.prev, "entry {seq}: prev does not match the hash of the previous entry");
+            let at = v["at"].as_str().context("entry header without at")?.to_string();
+            let txn = v["txn"].clone();
+            self.expect = seq + 1;
+            let o = Open {
+                seq,
+                hasher: EntryHasher::new(&entry_header(seq, &txn, &at, prev)),
+                txn,
+                at,
+                head_checked: false,
+            };
+            f(SegItem::Begin { seq, txn: &o.txn, at: &o.at })?;
+            self.cur = Some(o);
+            return Ok(());
+        }
+        let o = self.cur.as_mut().context("segment line before the first entry")?;
+        if !o.head_checked {
+            let id = format!("entry {}", o.seq);
+            let head: Value = serde_json::from_str(l).with_context(|| format!("{id}: head is not JSON"))?;
+            ensure!(head["seq"].as_i64() == Some(o.seq), "{id}: head names seq {}", head["seq"]);
+            ensure!(head["txn"]["id"] == o.txn, "{id}: head names another transaction");
+            ensure!(head["txn"]["at"].as_str() == Some(o.at.as_str()), "{id}: head names another time");
+            o.head_checked = true;
+        }
+        o.hasher.line(l);
+        f(SegItem::Line { seq: o.seq, line: l })
+    }
+
+    /// The end of the record: returns the hash of the last entry.
+    pub fn finish(mut self, f: &mut Sink<'_>) -> Result<String> {
+        use std::io::Write;
+        self.dec.flush().context("segment is not zstd")?;
+        let rest = std::mem::take(self.dec.get_mut());
+        if !rest.is_empty() {
+            self.line(&rest, f)?;
+        }
+        ensure!(self.header_seen, "segment without header");
+        self.end_entry(f)?;
+        ensure!(self.expect == self.last + 1, "segment ends at {}, its manifest names {}", self.expect - 1, self.last);
+        Ok(self.prev)
+    }
+}
+
 /// Verify consecutive entries of one chain starting after `after` (seq) and `prev` (hash).
 /// Returns the hash of the last entry.
 pub fn verify_run(entries: &[Entry], after: i64, prev: &str) -> Result<String> {
@@ -259,6 +405,38 @@ mod tests {
         let mut es = run(3);
         es[0].at = "2026-12-07T11:00:00+00:00".into();
         assert!(verify_run(&es, 0, ZERO).is_err(), "head and header disagree");
+    }
+
+    #[test]
+    fn segment_scanned_in_pieces_is_the_same() {
+        let es = run(5);
+        let packed = zstd::encode_all(&segment_plain("t-a", &es)[..], 3).unwrap();
+        for step in [1usize, 7, 100, packed.len()] {
+            let mut sc = SegmentScan::new(1, 5, ZERO).unwrap();
+            let mut lines = vec![];
+            let mut ends = vec![];
+            let mut sink = |it: SegItem<'_>| {
+                match it {
+                    SegItem::Line { line, .. } => lines.push(line.to_string()),
+                    SegItem::End { hash, .. } => ends.push(hash.to_string()),
+                    SegItem::Begin { .. } => {}
+                }
+                Ok(())
+            };
+            for c in packed.chunks(step) {
+                sc.push(c, &mut sink).unwrap();
+            }
+            let last = sc.finish(&mut sink).unwrap();
+            assert_eq!(last, es[4].hash());
+            assert_eq!(ends, es.iter().map(|e| e.hash()).collect::<Vec<_>>());
+            assert_eq!(lines, es.iter().flat_map(|e| e.lines.clone()).collect::<Vec<_>>());
+        }
+        // another predecessor, or a segment cut short, is refused
+        let mut sc = SegmentScan::new(1, 5, &"f".repeat(64)).unwrap();
+        assert!(sc.push(&packed, &mut |_| Ok(())).is_err());
+        let short = zstd::encode_all(&segment_plain("t-a", &es[..4])[..], 3).unwrap();
+        let mut sc = SegmentScan::new(1, 5, ZERO).unwrap();
+        assert!(sc.push(&short, &mut |_| Ok(())).is_err() || sc.finish(&mut |_| Ok(())).is_err());
     }
 
     #[test]
