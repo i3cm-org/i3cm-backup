@@ -59,6 +59,10 @@ pub struct Faults {
     pub refuse_count: u32,
     /// Answer every content request with 429 this many times.
     pub too_many: u32,
+    /// Answer `changes` with 429 this many times.
+    pub too_many_changes: u32,
+    /// Answer this many requests of `changes` (only) with the error of `refuse`.
+    pub refuse_changes: u32,
     /// Objects whose content answers `404 object.not_found`.
     pub missing: BTreeSet<String>,
     /// Objects whose content answers `404 content.lost`.
@@ -96,8 +100,10 @@ struct Inner {
     replaced: BTreeMap<(String, String), Vec<u8>>,
     /// Objects removed for good.
     purged: BTreeSet<(String, String)>,
-    /// Range numbers asked per object, for the counters.
+    /// Commit times from now on (`None`: the real clock).
     clock: Option<DateTime<Utc>>,
+    /// Last id of the purge log.
+    purge_ids: i64,
 }
 
 pub struct MockKernel {
@@ -310,13 +316,13 @@ impl MockKernel {
                 }
             }
         }
-        let id = self.lock().tenants.len() as i64;
+        let (id, txn) = (self.purge_id(), self.next_txn_id(tenant));
         self.txn(
             tenant,
             vec![Self::row(
                 "purge_log",
                 "redacted",
-                json!({"id": id, "at": time(Utc::now()), "kind": "redact", "target": obj, "who": "admin", "summary": {"values": values}}),
+                json!({"id": id, "at": time(Utc::now()), "kind": "redact", "target": obj, "who": "admin", "summary": {"values": values}, "txn": txn}),
             )],
         )
     }
@@ -331,14 +337,36 @@ impl MockKernel {
                 x.rows.retain(|r| r.row["objectId"] != obj && r.row["id"] != obj);
             }
         }
+        let (id, txn) = (self.purge_id(), self.next_txn_id(tenant));
         self.txn(
             tenant,
             vec![Self::row(
                 "purge_log",
                 "purged",
-                json!({"id": 1, "at": time(Utc::now()), "kind": "object", "target": obj, "who": "admin", "summary": {}}),
+                json!({"id": id, "at": time(Utc::now()), "kind": "object", "target": obj, "who": "admin", "summary": {"ids": [obj]}, "txn": txn}),
             )],
         )
+    }
+
+    /// The next id of the purge log (one sequence over the instance, as in the kernel).
+    fn purge_id(&self) -> i64 {
+        let mut g = self.lock();
+        g.purge_ids += 1;
+        g.purge_ids
+    }
+
+    /// A record of the tenant's modules as it is now (`op` `state`): it moves to the last
+    /// transaction that wrote it, so reading a range again may give it elsewhere or not at all.
+    pub fn module_state(&self, tenant: &str, name: &str, version: &str) -> i64 {
+        let v = self.next_txn_id(tenant);
+        {
+            let mut g = self.lock();
+            let t = g.tenants.iter_mut().find(|t| t.id == tenant).expect("tenant");
+            for x in &mut t.txns {
+                x.rows.retain(|r| !(r.table == "module_version" && r.row["name"] == name));
+            }
+        }
+        self.txn(tenant, vec![Self::row("module_version", "state", json!({"name": name, "txn": v, "version": version}))])
     }
 
     /// Remove a tenant for good.
@@ -428,7 +456,8 @@ impl MockKernel {
                 None => {
                     let mut v = json!({
                         "id": t.id, "name": t.name, "rootRoom": t.root_room, "createdAt": t.created_at, "development": false,
-                        "timeZone": null, "seq": t.txns.len(), "lastSeqAt": t.txns.last().map(|x| x.at.clone()), "lifeId": t.life_id,
+                        "developmentSince": null, "operator": false, "timeZone": null, "seq": t.txns.len(),
+                        "lastSeqAt": t.txns.last().map(|x| x.at.clone()), "lifeId": t.life_id,
                     });
                     if t.contents_pending {
                         v["contentsPending"] = json!(true);
@@ -480,8 +509,10 @@ impl MockKernel {
 }
 
 fn txn_lines(t: &MockTenant, seq: i64, x: &MockTxn) -> Vec<String> {
+    // every column of the transaction in camel case, keys in the order PostgreSQL gives jsonb
+    // (by length, then bytes)
     let mut out = vec![format!(
-        "{{\"seq\":{seq},\"txn\":{{\"at\":{},\"id\":{},\"seq\":{seq},\"tool\":null,\"audit\":[],\"module\":\"base\",\"account\":null,\"function\":\"write\"}}}}",
+        "{{\"seq\":{seq},\"txn\":{{\"at\":{},\"id\":{},\"seq\":{seq},\"tool\":null,\"audit\":[],\"module\":\"base\",\"account\":null,\"tokenId\":null,\"function\":\"write\",\"onBehalfOf\":null,\"tokenLabel\":null}}}}",
         Value::String(x.at.clone()),
         x.id
     )];
@@ -555,6 +586,19 @@ async fn h_changes(State(k): State<Arc<MockKernel>>, h: HeaderMap, Path(id): Pat
     k.counters.lock().unwrap_or_else(|e| e.into_inner()).changes += 1;
     if let Some(r) = k.check(&h, true) {
         return r;
+    }
+    {
+        let mut f = k.faults();
+        if f.too_many_changes > 0 {
+            f.too_many_changes -= 1;
+            return error(429, "backup.too_many", Some(0));
+        }
+        if f.refuse_changes > 0
+            && let Some((s, id)) = f.refuse.clone()
+        {
+            f.refuse_changes -= 1;
+            return error(s, &id, None);
+        }
     }
     match k.answer(&id, q.after.unwrap_or(0), q.max_rows.unwrap_or(10_000)) {
         Ok(mut lines) => {

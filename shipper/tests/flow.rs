@@ -141,9 +141,10 @@ async fn first_round_ships_every_tenant_from_seq_1() {
         w.k.put_object(&a, &format!("a{i}"), None);
         w.k.put_object(&b, &format!("b{i}"), None);
     }
+    w.k.module_state(&a, "f", "1.2.0");
     let r = w.round(later(60)).await;
     assert!(r[0].new_set.is_some() && r[0].heads && r[0].errors.is_empty(), "{r:?}");
-    assert_eq!(w.chain("inhouse", &a).shipped_seq, 5);
+    assert_eq!(w.chain("inhouse", &a).shipped_seq, 6);
     assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0));
     assert_eq!(w.fetched("inhouse", &b).await, w.k.lines(&b, 0));
 }
@@ -402,6 +403,41 @@ async fn refused_account_and_empty_scope_and_bad_token() {
     // a new token in the file is read at once
     std::fs::write(w.dir.path().join("token"), "other").unwrap();
     assert!(w.d().round(later(240)).await.is_ok());
+}
+
+#[tokio::test]
+async fn refusals_of_changes_alone() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    // too many answers at once: wait and ask again, no alert
+    w.k.faults().too_many_changes = 3;
+    let r = w.round(later(60)).await;
+    assert!(r[0].errors.is_empty(), "{r:?}");
+    assert_eq!(w.chain("inhouse", &a).shipped_seq, 1);
+    assert!(w.alerts("inhouse").is_empty());
+    // the right ends between the tenant list and the changes
+    w.k.put_object(&a, "y", None);
+    w.k.faults().refuse = Some((403, "backup.right_required".into()));
+    w.k.faults().refuse_changes = 1;
+    w.round(later(120)).await;
+    assert!(w.has_alert("inhouse", "backup.source_denied"));
+    assert_eq!(w.chain("inhouse", &a).shipped_seq, 1, "nothing written");
+    w.round(later(180)).await;
+    assert!(!w.has_alert("inhouse", "backup.source_denied"));
+    assert_eq!(w.chain("inhouse", &a).shipped_seq, 2);
+    // the token is refused at the changes, also after reading the file again: the drone ends,
+    // what it wrote before is kept
+    w.k.put_object(&a, "z", None);
+    w.k.faults().refuse = Some((401, "auth.token_invalid".into()));
+    w.k.faults().refuse_changes = 2;
+    let e = w.d().round(later(240)).await.unwrap_err();
+    assert!(
+        e.chain()
+            .any(|c| matches!(c.downcast_ref::<source::SourceError>(), Some(source::SourceError::Unauthorized)))
+    );
+    w.round(later(300)).await;
+    assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0));
 }
 
 #[tokio::test]
@@ -1146,7 +1182,15 @@ async fn snapshot_ends_at_its_point_and_seals() {
     let (h, _) = replicate::latest_heads(&sub, &set, &trusted, later(86400 * 4)).await.unwrap();
     let h = h.unwrap();
     assert!(h.body.sealed && h.body.snapshot.is_some());
-    assert!(w.shipper("inhouse").alerter.log.lock().unwrap().iter().any(|a| a["alert"]["id"] == "backup.snapshot_complete"));
+    assert!(
+        w.shipper("inhouse")
+            .alerter
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a["alert"]["id"] == "backup.snapshot_complete")
+    );
 }
 
 /// Only the tenants a target names; a tenant target holds its own chain only

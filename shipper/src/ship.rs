@@ -180,6 +180,20 @@ async fn fetch_content(source: &dyn Source, link: &str, range: Option<(u64, u64)
     }
 }
 
+/// Ask for an answer of `changes`; `backup.too_many` waits as told and asks again (no alert).
+async fn changes_waiting(source: &dyn Source, tenant: &str, after: i64, max_rows: i64) -> Result<Box<dyn crate::source::Lines>, SourceError> {
+    let mut tries = 0;
+    loop {
+        match source.changes(tenant, after, max_rows).await {
+            Err(SourceError::TooMany(d)) if tries < 30 => {
+                tries += 1;
+                tokio::time::sleep(d.min(Duration::from_secs(60)).max(Duration::from_millis(50))).await;
+            }
+            x => return x,
+        }
+    }
+}
+
 /// What a row means for the contents of a chain.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -190,8 +204,9 @@ pub enum Effect {
         object: String,
         replacement: Option<(String, u64, Option<String>)>,
     },
-    /// An object was purged: earlier contents are waived.
-    Purged { object: String },
+    /// Objects were removed for good (the target and every id the purge took with it): their
+    /// earlier contents are waived.
+    Purged { objects: Vec<String> },
 }
 
 /// The effect of one line of `changes`, if it has one (only content rows and the purge log).
@@ -219,9 +234,15 @@ pub fn effect_of(line: &str) -> Option<Effect> {
                 replacement,
             })
         }
-        ("purge_log", "purged") => Some(Effect::Purged {
-            object: row["target"].as_str()?.into(),
-        }),
+        ("purge_log", "purged") => {
+            let mut objects: Vec<String> = row["summary"]["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+            if let Some(t) = row["target"].as_str()
+                && !objects.iter().any(|o| o == t)
+            {
+                objects.push(t.into());
+            }
+            Some(Effect::Purged { objects })
+        }
         _ => None,
     }
 }
@@ -280,9 +301,11 @@ fn apply_effects(ch: &mut ChainState, links: &mut BTreeMap<(String, String), Str
                     });
                 }
             }
-            Effect::Purged { object } => {
+            Effect::Purged { objects } => {
                 ch.purged += 1;
-                waive(ch, &object, seq);
+                for object in objects {
+                    waive(ch, &object, seq);
+                }
             }
         }
     }
@@ -341,6 +364,8 @@ pub struct Live {
     pub contents: usize,
     /// A chain has more to read than this round's answer held.
     behind: bool,
+    /// The kernel refused the token (also after reading the file again): the drone ends.
+    unauthorized: bool,
 }
 
 impl Live {
@@ -358,6 +383,7 @@ impl Live {
             segments: 0,
             contents: 0,
             behind: false,
+            unauthorized: false,
         }
     }
 
@@ -474,7 +500,7 @@ impl Live {
         let mut after = (pos - 1).max(0);
         let mut expect = after + 1;
         loop {
-            let mut lines = source.changes(tenant, after, env.max_rows).await?;
+            let mut lines = changes_waiting(source, tenant, after, env.max_rows).await?;
             let mut cur: Option<Txn> = None;
             end = None;
             while let Some(l) = lines.next_line().await? {
@@ -859,6 +885,14 @@ impl Live {
                     }
                     Err(SourceError::Unreachable(m)) => {
                         self.event(&t, "backup.source_unreachable", "warn", format!("content: {m}"));
+                        stop = true;
+                    }
+                    Err(SourceError::Unauthorized) => {
+                        self.unauthorized = true;
+                        stop = true;
+                    }
+                    Err(SourceError::NoToken(m)) => {
+                        tracing::warn!("no token yet: {m}");
                         stop = true;
                     }
                     Err(e) => {
@@ -1552,6 +1586,11 @@ impl Shipper {
             ChainError::Source(SourceError::Unreachable(m)) => {
                 live.event(tenant, "backup.source_unreachable", "warn", m);
             }
+            ChainError::Source(SourceError::Denied(m)) => {
+                live.event(tenant, "backup.source_denied", "alarm", format!("the kernel refused the changes ({m}); nothing is written"));
+            }
+            ChainError::Source(SourceError::Unauthorized) => live.unauthorized = true,
+            ChainError::Source(SourceError::NoToken(m)) => tracing::warn!(tenant, "no token yet: {m}"),
             ChainError::Source(e) => live.event(tenant, "backup.ship_error", "warn", format!("{e}")),
             ChainError::Fork(m) => live.event(tenant, "backup.fork", "alarm", m),
             ChainError::Other(e) => live.event(tenant, "backup.ship_error", "warn", format!("{e:#}")),
@@ -2023,6 +2062,10 @@ impl Drone {
             s.send_contents(&*self.source, &mut cache, now).await;
         }
         drop(cache);
+        let mut unauthorized = false;
+        for l in self.shippers.iter_mut().flat_map(|s| s.cur.iter_mut().chain(s.next.iter_mut())) {
+            unauthorized |= std::mem::take(&mut l.unauthorized);
+        }
         let mut out = vec![];
         for s in &mut self.shippers {
             if s.failed.is_some() {
@@ -2031,6 +2074,10 @@ impl Drone {
             let mut r = s.finish(now, true).await;
             r.new_set = made.remove(&s.env.name);
             out.push(r);
+        }
+        if unauthorized {
+            // what was written is saved; the drone ends (exit 4)
+            return Err(anyhow::Error::new(SourceError::Unauthorized));
         }
         Ok(out)
     }
@@ -2070,5 +2117,53 @@ impl Drone {
                 live.collected.remove(&t);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lines as the kernel writes them (from its documentation and its tests).
+    #[test]
+    fn effects_of_kernel_rows() {
+        let content = r#"{"seq":7,"table":"content","op":"opened","row":{"objectId":"0b8f","sha256":"ab12","mediaType":"text/plain","size":19,"filename":"a.txt","validFrom":1042,"validTo":null},"download":"/v1/objects/0b8f/content?at=1042&tenant=7e5a"}"#;
+        assert_eq!(
+            effect_of(content),
+            Some(Effect::Content {
+                object: "0b8f".into(),
+                sha256: "ab12".into(),
+                size: 19,
+                link: "/v1/objects/0b8f/content?at=1042&tenant=7e5a".into()
+            })
+        );
+        let closed = r#"{"seq":7,"table":"content","op":"closed","row":{"objectId":"0b8f","validFrom":1017}}"#;
+        assert_eq!(effect_of(closed), None);
+        let purged = r#"{"seq":9,"table":"purge_log","op":"purged","row":{"id":3,"at":"2026-12-07T12:00:00+00:00","kind":"object","target":"0b8f","who":"op","summary":{"tenant":"acme","ids":["0b8f","11aa"],"rows":{}},"txn":1077}}"#;
+        assert_eq!(
+            effect_of(purged),
+            Some(Effect::Purged {
+                objects: vec!["0b8f".into(), "11aa".into()]
+            })
+        );
+        // a redaction names its replacement content without a link
+        let redacted = r#"{"seq":9,"table":"purge_log","op":"redacted","row":{"id":4,"at":"2026-12-07T12:00:00+00:00","kind":"redact","target":"0b8f","who":"op","summary":{"values":{"t_f_file":{"title":"xxx"},"content":{"sha256":"cd34","size":7,"mediaType":"text/plain","filename":"a.txt"}},"texts":{},"reason":"court order","frozen":[]},"txn":1078}}"#;
+        assert_eq!(
+            effect_of(redacted),
+            Some(Effect::Redacted {
+                object: "0b8f".into(),
+                replacement: Some(("cd34".into(), 7, None))
+            })
+        );
+        let values_only = r#"{"seq":9,"table":"purge_log","op":"redacted","row":{"kind":"redact","target":"0b8f","summary":{"values":{"t_f_file":{"title":"xxx"}}},"txn":1078}}"#;
+        assert_eq!(
+            effect_of(values_only),
+            Some(Effect::Redacted {
+                object: "0b8f".into(),
+                replacement: None
+            })
+        );
+        let state = r#"{"seq":7,"table":"module_version","op":"state","row":{"name":"f","version":"1.2.0","txn":1042}}"#;
+        assert_eq!(effect_of(state), None);
     }
 }
