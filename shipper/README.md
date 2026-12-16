@@ -37,24 +37,32 @@ One round:
    state (`backup.source_denied`); an unreachable kernel writes head states only and raises
    `backup.source_unreachable` after `alerts.warn` (warning) and `alerts.alarm` (alarm).
 2. Every target is prepared: Object Lock and conditional writes are probed once per start
-   (whole records and records in parts), uploads left open by a crash are aborted, the set is
+   (whole records and records in parts), uploads left open by a crash (older than an hour) are
+   aborted, the set is
    opened or begun, keys of replaced sets are removed from the volume, and a new set is begun
    if the policy asks for one (section 4).
 3. Every tenant of every target is read, the largest lag first, one answer of up to `max_rows`
    rows (head lines included) per tenant and round. The answer starts one `seq` before the
    position, so the transaction at the position can be compared with the stored anchor (its
    `txn` id and commit time); when that transaction alone fills the answer, a second answer
-   follows from the position. Only complete transactions are taken; an answer with a gap or
-   without its end line adds nothing. When a tenant has more to read, the next round follows at
-   once, without waiting for `poll_interval`. `429 backup.too_many` on `changes` waits as told
+   follows from the position. An answer also stops between two transactions once it holds half
+   of `buffer_budget`. Only complete transactions are taken; an answer with a gap or without its
+   end line (also one whose connection breaks off) adds nothing and is asked again next round.
+   A content row or purge log row that cannot be read keeps `complete` below it and raises
+   `backup.ship_error`. When a tenant has more to read and the answer brought something, the
+   next round follows after a second instead of `poll_interval`. `429 backup.too_many` on `changes` waits as told
    and asks again; `403` raises `backup.source_denied` for the target; `401` ends the drone
    after the round (exit 4).
 4. Collected entries are written by the flush rule of the target. When the collected entries of
    all targets together exceed `buffer_budget`, the largest collected chains are written at
    once, also in the middle of the round.
 5. Contents named by the written entries are fetched and written (section 5).
-6. A tenant list (when the tenants changed), the head state (after every write, otherwise when
-   due) and the alerts follow; the state is saved.
+6. A tenant list (when the tenants changed), the head state and the alerts follow; the state is
+   saved. The tenant list names every chain of the set, also of tenants that were purged or
+   left the scope since (with their last row). A head state follows a round that wrote
+   something; while a target catches up, at most one every `min(heads_interval, 30 s)`, and one
+   as soon as a round ends caught up; otherwise one every `heads_interval`. A sealing head state
+   that could not be written is written again, also after a restart.
 
 ## 3. Entries, segments, manifests
 
@@ -113,10 +121,12 @@ locked again for `lock.days` from now. The drone goes through the set in a slow 
 1000 records per round, a new pass every quarter of `lock.days`). A refused renewal raises
 `backup.retention_error`, a warning, and an alarm once the earliest affected record has less
 than a quarter of `lock.days` left. A replaced or sealed set is no longer renewed; `retire-set`
-deletes it once its retention has passed. `replicate` copies descriptor, holder files, tenant
-lists, segments, contents and manifests up to the newest signed head state, and renews running
-sets on the replica in the
-same way.
+deletes it once its retention has passed. `replicate` copies descriptor, holder files,
+segments, contents and manifests up to the newest signed head state, then every head state not
+yet on the replica in order, each only if it follows the one before (number and hash of its
+predecessor) and with the tenant list it names, checked against it; a head state that does not
+follow raises `backup.heads_invalid` and is not copied. Records in parts are read and copied
+part by part. `replicate` renews running sets on the replica in the same way.
 
 **Snapshot.** With `mode = "snapshot"` the drone fixes each tenant's highest `seq` in its first
 round, reads up to it, and seals the set: the last head state has `sealed: true` and the info
@@ -212,8 +222,11 @@ unknown, `downloads` lies outside 1 to 8, `part_size` outside 5 MiB to 1 GiB, `i
 for a tenant target, or a replica has no target of its `via` name.
 
 **Kernel.** `run`, `once` and `new-set` take `--server <url>` and `--token-file <file>` (or
-`I3CM_SHIPPER_SERVER`, `I3CM_SHIPPER_TOKEN_FILE`). The token file is read again every minute and
-after every `401`; an empty or missing file skips the round.
+`I3CM_SHIPPER_SERVER`, `I3CM_SHIPPER_TOKEN_FILE`). The address must be `https://`; a plain
+`http://` address is refused unless `--insecure-http` (`I3CM_SHIPPER_INSECURE_HTTP`) is given,
+meant for tests against `mock`. Redirects are not followed. The token file is read again every
+minute and after every `401`; an empty or missing file skips the round. A tenant row without
+`seq` makes the answer of `tenants` invalid.
 
 ## 7. What lies on a target
 
@@ -239,7 +252,9 @@ plain set (`encrypt = false`) the same objects are framed, not encrypted.
 
 ## 8. Alerts
 
-Alerts go to `alerts.webhook` when raised and when they end; ids:
+Alerts go to `alerts.webhook` when raised and when they end. An event the webhook does not take
+waits in the state and is sent again, in order, after 10 s, doubling up to 15 min; at most 1000
+wait. Ids:
 
 | Id | When |
 |---|---|
@@ -271,14 +286,15 @@ Alerts go to `alerts.webhook` when raised and when they end; ids:
 | `watch --config C --target T` | dead man's switch: exit 2 if the newest head state is too old |
 | `fetch --config C --target T --identities I --out DIR [--set S] [--tenant X,…]` | a set in the exchange format |
 | `verify-export DIR [--complete]` | check an exchange directory (`--complete`: pending contents are errors) |
-| `sets`, `status` | list the sets of a target; effective configuration and state |
+| `sets`, `status` | list the sets of a target; effective configuration and, per chain, positions and counts (never a content's hash) |
 | `holder-keygen`, `holder-add`, `set-key` | holders and data keys |
 | `signing-keygen`, `init-bucket`, `probe-lock`, `retire-set` | setup and retirement |
-| `mock --listen A --token-file F` | an in-memory stand-in for the kernel's backup routes |
+| `mock --listen A --token-file F` | an in-memory stand-in for the kernel's backup routes (a test tool) |
 
 **Exchange format** (`fetch`): `tenants.json`; `changes/<tenant>/<first seq>.ndjson` with the
 kernel's lines; `blobs/aa/bb/<sha256>`; `export.json`; `shipper/verify.json` (per chain: head,
-fetched to, hash, complete, pending and waived objects, problems) and `shipper/contents.ndjson`.
+fetched to, hash, complete, pending and waived objects, problems) and `shipper/contents.ndjson`. `fetch`
+writes segments line by line and contents part by part; neither is held whole.
 
 ## 10. Limits
 
@@ -286,4 +302,6 @@ fetched to, hash, complete, pending and waived objects, problems) and `shipper/c
   parallel fetches.
 - Content shared between targets is fetched once per round only up to `downloads` ×
   `part_size`; larger contents are fetched once per target.
-- Webhook deliveries that fail are logged, not retried.
+- A lost state is rebuilt by reading the set's segments again, part by part; this takes time
+  proportional to the set.
+- Every start leaves two small probe records under retention on each target.
