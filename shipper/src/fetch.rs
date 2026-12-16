@@ -259,7 +259,7 @@ async fn fetch_chain(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, tena
         let path = dir.join(format!("{:020}.ndjson", m.first));
         let tmp = path.with_extension("ndjson.part");
         let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-        prev = crate::ship::scan_segment(store, key, &hc.chain, m.first, m.last, seg, &prev, &mut |it| {
+        let res = crate::ship::scan_segment(store, key, &hc.chain, m.first, m.last, seg, &prev, &mut |it| {
             if let crate::journal::SegItem::Line { seq, line } = it {
                 use std::io::Write;
                 named_in(tenant, seq, line, &mut named);
@@ -268,9 +268,16 @@ async fn fetch_chain(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, tena
             }
             Ok(())
         })
-        .await?;
-        file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
+        .await;
+        let res = res.and_then(|h| {
+            file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(h)
+        });
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        prev = res?;
         seq = m.last;
     }
     anyhow::ensure!(prev == hc.last_entry, "the entries do not end at the signed hash");
@@ -293,15 +300,19 @@ async fn fetch_chain(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, tena
             let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
             let mut sha = sha2::Sha256::new();
             let mut size = 0u64;
-            crate::ship::read_record(store, key, o, &layout::blob_context(&hc.chain, &name), &mut |plain| {
+            let res = crate::ship::read_record(store, key, o, &layout::blob_context(&hc.chain, &name), &mut |plain| {
                 sha.update(&plain);
                 size += plain.len() as u64;
                 file.write_all(&plain)?;
                 Ok(())
             })
             .await
-            .with_context(|| format!("content {} of object {}", name, n.object))?;
-            file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            .with_context(|| format!("content {} of object {}", name, n.object))
+            .and_then(|()| Ok(file.into_inner().map_err(|e| e.into_error())?.sync_all()?));
+            if let Err(e) = res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
             if hex::encode(sha.finalize()) != n.sha256 || size != n.size {
                 let _ = std::fs::remove_file(&tmp);
                 anyhow::bail!("content of object {} differs from its row", n.object);
@@ -339,7 +350,11 @@ pub fn verify_export(dir: &Path, complete: bool) -> Result<Vec<String>> {
     tenants.sort();
     for t in tenants {
         let tenant = t.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
-        let mut files: Vec<_> = std::fs::read_dir(&t)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        let mut files: Vec<_> = std::fs::read_dir(&t)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "ndjson"))
+            .collect();
         files.sort();
         let mut seq = 0i64;
         for f in files {
