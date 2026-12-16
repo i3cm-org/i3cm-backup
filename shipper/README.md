@@ -290,17 +290,40 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 | `new-set --config C --server U --token-file F --target T [--force]` | begin a new set beside the current one |
 | `replicate --config C --from T --to R [--loop]` | copy a target's sets to a replica (pull, or push beside the in-house target) |
 | `watch --config C --target T` | dead man's switch: exit 2 if the newest head state is too old |
-| `fetch --config C --target T --identities I --out DIR [--set S] [--tenant X,…]` | a set in the exchange format |
-| `verify-export DIR [--complete]` | check an exchange directory (`--complete`: pending contents are errors) |
+| `fetch --config C --target T --identities I --out DIR [--set S] [--tenant X]… [--until SEQ \| --until-time T] [--phase rows\|contents\|all]` | a set in the exchange format, up to a state, in one run or in two phases |
+| `verify-export DIR [--complete]` | check an exchange directory as the restore reads it (`--complete`: pending contents are errors) |
 | `sets`, `status` | list the sets of a target; effective configuration and, per chain, positions and counts (never a content's hash) |
 | `holder-keygen`, `holder-add`, `set-key` | holders and data keys |
 | `signing-keygen`, `init-bucket`, `probe-lock`, `retire-set` | setup and retirement |
 | `mock --listen A --token-file F` | an in-memory stand-in for the kernel's backup routes (a test tool) |
 
-**Exchange format** (`fetch`): `tenants.json`; `changes/<tenant>/<first seq>.ndjson` with the
-kernel's lines; `blobs/aa/bb/<sha256>`; `export.json`; `shipper/verify.json` (per chain: head,
-fetched to, hash, complete, pending and waived objects, problems) and `shipper/contents.ndjson`. `fetch`
-writes segments line by line and contents part by part; neither is held whole.
+**Exchange format** (`fetch`), read by the kernel's `i3cm-server restore --from DIR`:
+`tenants.json` (the rows of the set's newest tenant list for the tenants fetched);
+`changes/<tenant>/<first seq, 20 digits>.ndjson` with the kernel's lines from seq 1 up to the
+state, without the end line; `blobs/aa/bb/<sha256>` (each content once, only whole and checked);
+`export.json` (`exportId`, a UUID, and `createdAt`). The shipper's own files lie under `shipper/`,
+which the restore does not read: `fetch.json` (instance, target, set, drone, filter, state per
+tenant, phases), `verify.json` (per chain: head, entries checked, state, hash, later redactions and
+purges, complete, pending and waived objects, problems; `ok`), `contents.ndjson` (per content:
+tenant, object, seq, SHA-256, size, current at the state, present / pending / waived),
+`later/<tenant>.ndjson` (the head and the redaction or purge rows of each transaction after the
+state) and `tmp/`. `fetch` writes segments line by line and contents part by part; neither is
+held whole.
+
+- **Tenants:** `--tenant` takes an id or a name of the tenant list, repeatable or comma
+  separated; an unknown name, or one that more than one tenant carries, is refused before
+  anything is written. Without it, every tenant of the set.
+- **State:** `--until SEQ` for exactly one tenant; `--until-time T` per tenant the largest seq
+  up to which every transaction is no later than T. All entries are checked to the signed head
+  state either way. A tenant without a transaction up to the state is left out.
+- **Phases:** `rows` writes everything but the contents and lists every content as pending; it
+  runs once per directory. `contents` fetches what is pending into a directory of phase rows,
+  current contents first, then the others from new to old; it can be cut short and run again,
+  takes neither `--tenant` nor a state, and a content it cannot fetch stays pending. `all`
+  (default) does both.
+- **Findings** that block a restore without a decision (`ok: false`): a descriptor or head state
+  that names another target or instance, a newer head state that does not verify, a chain that
+  does not check out.
 
 ## 10. Limits
 
