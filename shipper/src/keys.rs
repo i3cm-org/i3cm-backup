@@ -21,6 +21,33 @@ pub fn valid_tenant(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
 }
 
+/// A UUID in its canonical form (lower case, with hyphens), from the hyphenated or the plain
+/// form of 32 hex digits; `None` for anything else. Only this form becomes part of a path.
+pub fn canonical_uuid(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let hex: String = if b.len() == 36 && [8, 13, 18, 23].iter().all(|&i| b[i] == b'-') {
+        s.replace('-', "")
+    } else {
+        s.to_string()
+    };
+    if hex.len() != 32 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let h = hex.to_ascii_lowercase();
+    Some(format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]))
+}
+
+/// A random UUID (version 4).
+pub fn new_uuid() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = hex::encode(b);
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
 /// Files of a target on the volume are named after this: the first 32 hex characters of the
 /// SHA-256 of its full name.
 pub fn target_hash(name: &str) -> String {

@@ -129,12 +129,7 @@ pub struct MockKernel {
 }
 
 pub fn uuid() -> String {
-    let mut b = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut b);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h = hex::encode(b);
-    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+    crate::keys::new_uuid()
 }
 
 fn time(t: DateTime<Utc>) -> String {
@@ -171,7 +166,12 @@ impl MockKernel {
     }
 
     pub fn add_tenant(&self, name: &str) -> String {
-        let id = uuid();
+        self.add_tenant_with_id(&uuid(), name)
+    }
+
+    /// A tenant under an id of the caller's choosing (also one that is no UUID, to test readers).
+    pub fn add_tenant_with_id(&self, id: &str, name: &str) -> String {
+        let id = id.to_string();
         let now = self.lock().clock.unwrap_or_else(Utc::now);
         self.lock().tenants.push(MockTenant {
             id: id.clone(),
@@ -235,6 +235,12 @@ impl MockKernel {
                 json!({"roomId": uuid(), "objectId": obj, "deletedAt": null, "validFrom": v, "validTo": null}),
             ),
             Self::row("t_f_file", "opened", json!({"title": title, "objectId": obj, "validFrom": v, "validTo": null})),
+            // a text, whose column is also named content
+            Self::row(
+                "text_part",
+                "opened",
+                json!({"content": title, "objectId": obj, "textType": "note", "validFrom": v, "validTo": null}),
+            ),
         ];
         if let Some(c) = content {
             rows.push(self.content_row(tenant, &obj, v, c));
@@ -318,6 +324,9 @@ impl MockKernel {
                 for r in &mut x.rows {
                     if r.table == "t_f_file" && r.op == "opened" && r.row["objectId"] == obj {
                         r.row["title"] = json!("xxx");
+                    }
+                    if r.table == "text_part" && r.op == "opened" && r.row["objectId"] == obj {
+                        r.row["content"] = json!("xxx");
                     }
                     if let Some(c) = &replacement
                         && r.table == "content"
