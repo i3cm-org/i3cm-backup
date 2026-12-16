@@ -339,6 +339,8 @@ pub struct Live {
     /// What this round did.
     pub segments: usize,
     pub contents: usize,
+    /// A chain has more to read than this round's answer held.
+    behind: bool,
 }
 
 impl Live {
@@ -355,6 +357,7 @@ impl Live {
             sealing: false,
             segments: 0,
             contents: 0,
+            behind: false,
         }
     }
 
@@ -455,8 +458,6 @@ impl Live {
             self.chain(tenant).unread_at = None;
             return Ok(false);
         }
-        let after = (pos - 1).max(0);
-        let mut lines = source.changes(tenant, after, env.max_rows).await?;
         struct Txn {
             seq: i64,
             txn: Value,
@@ -464,66 +465,80 @@ impl Live {
             lines: Vec<String>,
             bytes: u64,
         }
-        let mut cur: Option<Txn> = None;
         let mut done: Vec<Txn> = vec![];
-        let mut expect = after + 1;
-        let mut end: Option<(i64, bool)> = None;
+        let mut end: Option<(i64, bool)>;
         let mut beyond = false;
-        while let Some(l) = lines.next_line().await? {
-            match parse_line(&l)? {
-                Line::Head { seq, txn, at } => {
-                    done.extend(cur.take());
-                    if seq != expect {
-                        return Err(ChainError::Gap(format!("the answer goes from seq {} to {seq}", expect - 1)));
-                    }
-                    expect = seq + 1;
-                    if seq == pos {
-                        // the transaction at the position: compared with the anchor, then dropped
-                        if let Some(a) = &anchor
-                            && (a.txn != txn || a.at != at)
-                        {
-                            return Err(ChainError::Rewound(format!(
-                                "the transaction at seq {pos} is {txn} of {at}, the chain holds {} of {}",
-                                a.txn, a.at
-                            )));
+        // the first answer begins one seq before the position, so its first transaction can be
+        // compared with the anchor; when that transaction alone fills the answer, a second one
+        // continues after the position (the anchor is checked by then)
+        let mut after = (pos - 1).max(0);
+        let mut expect = after + 1;
+        loop {
+            let mut lines = source.changes(tenant, after, env.max_rows).await?;
+            let mut cur: Option<Txn> = None;
+            end = None;
+            while let Some(l) = lines.next_line().await? {
+                match parse_line(&l)? {
+                    Line::Head { seq, txn, at } => {
+                        done.extend(cur.take());
+                        if seq != expect {
+                            return Err(ChainError::Gap(format!("the answer goes from seq {} to {seq}", expect - 1)));
                         }
-                        continue;
+                        expect = seq + 1;
+                        if seq == pos {
+                            // the transaction at the position: compared with the anchor, then dropped
+                            if let Some(a) = &anchor
+                                && (a.txn != txn || a.at != at)
+                            {
+                                return Err(ChainError::Rewound(format!(
+                                    "the transaction at seq {pos} is {txn} of {at}, the chain holds {} of {}",
+                                    a.txn, a.at
+                                )));
+                            }
+                            continue;
+                        }
+                        if limit.is_some_and(|x| seq > x) {
+                            beyond = true;
+                            break;
+                        }
+                        cur = Some(Txn {
+                            seq,
+                            txn,
+                            at,
+                            bytes: l.len() as u64 + 1,
+                            lines: vec![l],
+                        });
                     }
-                    if limit.is_some_and(|x| seq > x) {
-                        beyond = true;
+                    Line::Row { seq, .. } => {
+                        if seq == pos && cur.is_none() {
+                            continue;
+                        }
+                        let x = cur.as_mut().ok_or_else(|| ChainError::Other(anyhow::anyhow!("a row before the head of its transaction")))?;
+                        if seq != x.seq {
+                            return Err(ChainError::Gap(format!("a row of seq {seq} inside transaction {}", x.seq)));
+                        }
+                        x.bytes += l.len() as u64 + 1;
+                        x.lines.push(l);
+                    }
+                    Line::End { seq, more } => {
+                        end = Some((seq, more));
                         break;
                     }
-                    cur = Some(Txn {
-                        seq,
-                        txn,
-                        at,
-                        bytes: l.len() as u64 + 1,
-                        lines: vec![l],
-                    });
-                }
-                Line::Row { seq, .. } => {
-                    if seq == pos && cur.is_none() {
-                        continue;
-                    }
-                    let x = cur.as_mut().ok_or_else(|| ChainError::Other(anyhow::anyhow!("a row before the head of its transaction")))?;
-                    if seq != x.seq {
-                        return Err(ChainError::Gap(format!("a row of seq {seq} inside transaction {}", x.seq)));
-                    }
-                    x.bytes += l.len() as u64 + 1;
-                    x.lines.push(l);
-                }
-                Line::End { seq, more } => {
-                    end = Some((seq, more));
-                    break;
                 }
             }
-        }
-        if !beyond {
-            let Some((seq, _)) = end else { return Err(ChainError::Incomplete) };
+            if beyond {
+                break;
+            }
+            let Some((seq, more)) = end else { return Err(ChainError::Incomplete) };
             done.extend(cur.take());
             if seq != expect - 1 {
                 return Err(ChainError::Gap(format!("the end line names seq {seq}, the answer ends at {}", expect - 1)));
             }
+            if pos > 0 && after < pos && seq == pos && more && done.is_empty() {
+                after = pos;
+                continue;
+            }
+            break;
         }
         if pos > 0 && expect <= pos {
             return Err(ChainError::Rewound(format!("the answer does not reach the position {pos}")));
@@ -717,6 +732,8 @@ impl Live {
         ch.waived.clear();
         ch.late_n = k;
         ch.listed_complete = ch.complete_seq();
+        // the signed head state follows what was written in this round
+        self.heads_due = true;
         Ok(())
     }
 
@@ -1115,6 +1132,8 @@ pub struct RoundReport {
     pub segments: usize,
     pub contents: usize,
     pub heads: bool,
+    /// A tenant has more to read than one answer held: the next round may follow at once.
+    pub behind: bool,
     pub errors: Vec<String>,
 }
 
@@ -1442,23 +1461,24 @@ impl Shipper {
             let mut order: Vec<&Tenant> = mine.clone();
             order.sort_by_key(|t| std::cmp::Reverse(t.seq - live.st.chains.get(&t.id).map_or(0, |c| c.shipped_seq)));
             for t in order {
-                if let Err(e) = Self::collect_one(live, &env, source, t, now).await {
-                    Self::chain_failed(live, &t.id, e);
+                match Self::collect_one(live, &env, source, t, now).await {
+                    Ok(more) => live.behind |= more,
+                    Err(e) => Self::chain_failed(live, &t.id, e),
                 }
             }
         }
     }
 
-    async fn collect_one(live: &mut Live, env: &Env, source: &dyn Source, t: &Tenant, now: DateTime<Utc>) -> Result<(), ChainError> {
+    async fn collect_one(live: &mut Live, env: &Env, source: &dyn Source, t: &Tenant, now: DateTime<Utc>) -> Result<bool, ChainError> {
         let tenant = t.id.as_str();
         let known = live.st.chains.contains_key(tenant);
         if t.purged {
             if !known {
-                return Ok(());
+                return Ok(false);
             }
             let ch = live.st.chains.get(tenant).expect("known");
             if ch.closed {
-                return Ok(());
+                return Ok(false);
             }
             // read entries go at once; the chain closes at its last position
             live.flush(env, tenant, now).await?;
@@ -1469,7 +1489,7 @@ impl Shipper {
             ch.closed = true;
             ch.unread_at = None;
             live.heads_due = true;
-            return Ok(());
+            return Ok(false);
         }
         if !known {
             let ch = live.chain(tenant);
@@ -1484,10 +1504,10 @@ impl Shipper {
             if ch.rewound.is_none() {
                 ch.rewound = Some("a purged tenant came back under the same id".into());
             }
-            return Ok(());
+            return Ok(false);
         }
         if ch.rewound.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         ch.source_seq = t.seq;
         if ch.life_id.is_none() {
@@ -1507,8 +1527,7 @@ impl Shipper {
             return Err(ChainError::Rewound(format!("the tenant was created anew ({a} to {b})")));
         }
         let limit = live.st.snapshot.as_ref().map(|s| s.get(tenant).copied().unwrap_or(0));
-        live.read(env, source, t, limit).await?;
-        Ok(())
+        live.read(env, source, t, limit).await
     }
 
     fn chain_failed(live: &mut Live, tenant: &str, e: ChainError) {
@@ -1628,8 +1647,10 @@ impl Shipper {
         for live in self.cur.iter_mut().chain(self.next.iter_mut()) {
             rep.segments += live.segments;
             rep.contents += live.contents;
+            rep.behind |= live.behind;
             live.segments = 0;
             live.contents = 0;
+            live.behind = false;
             for (t, id, lvl, detail) in live.events.drain(..) {
                 let chain = (!t.is_empty()).then(|| chain_of(&t));
                 if lvl != "info" {

@@ -276,6 +276,10 @@ async fn main() -> Result<()> {
                         for r in reps.iter().filter(|r| !r.errors.is_empty()) {
                             tracing::error!(target = %r.target, "{}", r.errors.join("; "));
                         }
+                        // catching up: the next answer at once
+                        if reps.iter().any(|r| r.behind && r.errors.is_empty()) {
+                            continue;
+                        }
                     }
                     Err(e) if unauthorized(&e) => {
                         tracing::error!("{e:#}");

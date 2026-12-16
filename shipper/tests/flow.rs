@@ -1078,13 +1078,14 @@ async fn max_age_starts_a_new_set_and_without_it_none_comes() {
 async fn retention_of_the_running_set_is_renewed() {
     let mut w = World::new(&["inhouse"], false, |c| c.targets[0].policy.lock.days = 4).await;
     let a = w.k.add_tenant("acme");
+    let base = later(60);
     let set = {
         w.k.put_object(&a, "x", None);
-        w.round(later(60)).await;
+        w.round(base).await;
         w.shipper("inhouse").state.set().unwrap().to_string()
     };
     for d in 1..=12 {
-        let now = later(60) + Duration::days(d);
+        let now = base + Duration::days(d);
         w.k.put_object(&a, &format!("d{d}"), None);
         w.round(now).await;
         for (k, until) in w.store("inhouse").retention() {
@@ -1094,11 +1095,12 @@ async fn retention_of_the_running_set_is_renewed() {
             }
         }
     }
+    // a day later every record still has a quarter of its time: a warning; two days later less
     *w.store("inhouse").refuse_retention.lock().unwrap() = true;
-    w.round(later(60) + Duration::days(14)).await;
+    w.round(base + Duration::days(13)).await;
     let al = w.shipper("inhouse").state.alerts.values().find(|x| x.id == "backup.retention_error").cloned();
     assert_eq!(al.map(|a| a.level), Some("warn".to_string()));
-    w.round(later(60) + Duration::days(15)).await;
+    w.round(base + Duration::days(15)).await;
     let al = w.shipper("inhouse").state.alerts.values().find(|x| x.id == "backup.retention_error").cloned();
     assert_eq!(al.map(|a| a.level), Some("alarm".to_string()));
 }
@@ -1125,7 +1127,8 @@ async fn snapshot_ends_at_its_point_and_seals() {
     w.drone = None;
     std::fs::remove_file(w.dir.path().join("state").join(format!("t-{}.json", keys::target_hash("inhouse")))).unwrap();
     w.start();
-    for i in 0..6 {
+    // one answer per tenant and round: a transaction of five lines per round
+    for i in 0..14 {
         w.round(later(120 + i * 60)).await;
     }
     let st = w.shipper("inhouse").cur.as_ref().unwrap().st.clone();
@@ -1143,7 +1146,7 @@ async fn snapshot_ends_at_its_point_and_seals() {
     let (h, _) = replicate::latest_heads(&sub, &set, &trusted, later(86400 * 4)).await.unwrap();
     let h = h.unwrap();
     assert!(h.body.sealed && h.body.snapshot.is_some());
-    assert!(w.shipper("inhouse").alerter.log.lock().unwrap().iter().any(|a| a["id"] == "backup.snapshot_complete"));
+    assert!(w.shipper("inhouse").alerter.log.lock().unwrap().iter().any(|a| a["alert"]["id"] == "backup.snapshot_complete"));
 }
 
 /// Only the tenants a target names; a tenant target holds its own chain only
