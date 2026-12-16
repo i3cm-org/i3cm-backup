@@ -89,6 +89,17 @@ enum Cmd {
         /// Only these tenants (id or name); repeatable or comma separated.
         #[arg(long, value_delimiter = ',')]
         tenant: Vec<String>,
+        /// The state: the rows up to this seq (one tenant only).
+        #[arg(long, conflicts_with = "until_time")]
+        until: Option<i64>,
+        /// The state per tenant: the largest seq up to which every transaction is no later than
+        /// this time (RFC 3339).
+        #[arg(long)]
+        until_time: Option<chrono::DateTime<chrono::Utc>>,
+        /// rows (tenant list and rows, no contents), contents (the contents still pending, into
+        /// a directory of phase rows) or all.
+        #[arg(long, default_value = "all")]
+        phase: fetch::Phase,
     },
     /// Check a directory in the exchange format.
     VerifyExport {
@@ -382,6 +393,9 @@ async fn main() -> Result<()> {
             out,
             set,
             tenant,
+            until,
+            until_time,
+            phase,
         } => {
             let cfg = Config::load(&config)?;
             let store = store_of(&cfg, &target)?;
@@ -389,13 +403,19 @@ async fn main() -> Result<()> {
                 Some(p) => crypto::read_identities(&p)?,
                 None => vec![],
             };
-            if out.exists() && std::fs::read_dir(&out)?.next().is_some() {
+            if phase != fetch::Phase::Contents && out.exists() && std::fs::read_dir(&out)?.next().is_some() {
                 bail!("{} is not empty", out.display());
             }
-            let rep = fetch::fetch(store, &target, &cfg.trusted_heads_keys, &ids, &out, &tenant, set.as_deref(), chrono::Utc::now()).await?;
+            let mut r = fetch::Request::new(&target, &cfg.trusted_heads_keys, &ids, &out, chrono::Utc::now());
+            r.instance = Some(cfg.instance.clone());
+            r.tenants = tenant;
+            r.set = set;
+            r.phase = phase;
+            r.until = until.map(fetch::Until::Seq).or(until_time.map(fetch::Until::Time));
+            let rep = fetch::run(store, &r).await?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({"ok": rep.ok, "set": rep.set, "encrypted": rep.encrypted, "heads_ok": rep.heads_ok, "heads_invalid": rep.heads_invalid, "chains": rep.chains})).unwrap_or_default()
+                serde_json::to_string_pretty(&serde_json::json!({"ok": rep.ok, "set": rep.set, "encrypted": rep.encrypted, "heads_ok": rep.heads_ok, "heads_invalid": rep.heads_invalid, "findings": rep.findings, "chains": rep.chains})).unwrap_or_default()
             );
             if !rep.ok {
                 std::process::exit(1);
