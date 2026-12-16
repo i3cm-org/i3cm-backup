@@ -268,12 +268,30 @@ pub fn write_secret(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Copies a crash left beside a key file (`.<name>.<hex>.tmp`): removed before the name is written.
+fn remove_stray_copies(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let prefix = format!(".{name}.");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            if n.starts_with(&prefix) && n.ends_with(".tmp") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 fn write_secret_inner(path: &Path, data: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
     anyhow::ensure!(!path.exists(), "cannot create {}: it exists", path.display());
+    remove_stray_copies(path);
     // written in full beside it, then linked under its name (which fails if the name was taken
     // meanwhile): a crash never leaves half a key under the name
     let tmp = path.with_file_name(format!(
@@ -290,7 +308,15 @@ fn write_secret_inner(path: &Path, data: &[u8]) -> Result<()> {
             .with_context(|| format!("cannot create {}", tmp.display()))?;
         f.write_all(data)?;
         f.sync_all()?;
-        std::fs::hard_link(&tmp, path).with_context(|| format!("cannot create {}", path.display()))?;
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => {}
+            // a file system without hard links: a rename after the check above
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) || e.raw_os_error() == Some(95) => {
+                anyhow::ensure!(!path.exists(), "cannot create {}: it exists", path.display());
+                std::fs::rename(&tmp, path).with_context(|| format!("cannot create {}", path.display()))?;
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("cannot create {}", path.display()))),
+        }
         if let Some(d) = path.parent().and_then(|p| std::fs::File::open(p).ok()) {
             let _ = d.sync_all();
         }
