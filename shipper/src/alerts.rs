@@ -16,6 +16,9 @@ pub struct Queued {
 
 /// At most this many events wait; beyond it the oldest are dropped (and logged).
 const OUTBOX_MAX: usize = 1000;
+/// An event the webhook refused this many times is dropped (and logged): one the webhook never
+/// takes must not hold up the others.
+const TRIES_MAX: u32 = 20;
 
 /// Wait after the `n`th failed try: 10 s, doubling, at most 15 min.
 fn backoff(n: u32) -> chrono::Duration {
@@ -111,6 +114,10 @@ impl Alerter {
             }
             match self.client.post(url).json(&q.event).send().await.and_then(|r| r.error_for_status()) {
                 Ok(_) => {
+                    outbox.remove(0);
+                }
+                Err(err) if q.tries + 1 >= TRIES_MAX => {
+                    tracing::error!("webhook: {}; event dropped after {TRIES_MAX} tries: {}", err.without_url(), q.event);
                     outbox.remove(0);
                 }
                 Err(err) => {
