@@ -258,6 +258,8 @@ pub struct MemStore {
     pub fail_puts_matching: Mutex<Option<(String, u32)>>,
     /// The most bytes one read returned (tests of the memory bound).
     pub largest_read: Mutex<u64>,
+    /// Reads of keys that contain this text fail, this many times.
+    pub fail_gets_matching: Mutex<Option<(String, u32)>>,
 }
 
 impl MemStore {
@@ -300,6 +302,17 @@ impl MemStore {
         for (_, o) in self.objects.lock().unwrap().iter_mut().filter(|(k, _)| k.starts_with(prefix)) {
             o.until = None;
         }
+    }
+    fn get_fails(&self, key: &str) -> Result<()> {
+        let mut m = self.fail_gets_matching.lock().unwrap();
+        if let Some((text, n)) = m.as_mut()
+            && *n > 0
+            && key.contains(text.as_str())
+        {
+            *n -= 1;
+            bail!("simulated failure reading {key}");
+        }
+        Ok(())
     }
     fn read(&self, n: usize) {
         let mut l = self.largest_read.lock().unwrap();
@@ -364,12 +377,14 @@ impl ObjectStore for MemStore {
     }
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         self.up(key)?;
+        self.get_fails(key)?;
         let d = self.objects.lock().unwrap().get(key).map(|o| o.data.clone());
         self.read(d.as_ref().map_or(0, |d| d.len()));
         Ok(d)
     }
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
         self.up(key)?;
+        self.get_fails(key)?;
         let d = self.objects.lock().unwrap().get(key).map(|o| {
             let a = (offset as usize).min(o.data.len());
             let b = (offset.saturating_add(len) as usize).min(o.data.len());

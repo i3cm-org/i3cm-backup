@@ -1676,7 +1676,7 @@ async fn failed_webhook_deliveries_are_sent_again_in_order() {
 async fn catching_up_writes_few_head_states() {
     let mut w = World::new(&["inhouse"], false, |c| c.max_rows = 6).await;
     let a = w.k.add_tenant("acme");
-    for i in 0..12 {
+    for i in 0..40 {
         w.k.put_object(&a, &format!("x{i}"), None);
     }
     let base = later(60);
@@ -1684,11 +1684,12 @@ async fn catching_up_writes_few_head_states() {
     loop {
         let r = w.round(base + Duration::seconds(i)).await;
         i += 1;
-        if !r[0].behind || i > 30 {
+        if !r[0].behind || i > 100 {
             break;
         }
     }
-    assert_eq!(w.chain("inhouse", &a).shipped_seq, 12);
+    assert_eq!(w.chain("inhouse", &a).shipped_seq, 40);
+    assert!(i >= 20, "catching up took only {i} rounds");
     let n = heads_keys(&mut w, "inhouse").len();
     assert!(n <= 3, "{n} head states for {i} rounds of catching up");
     // the last one names the end of the catch-up
@@ -1783,4 +1784,107 @@ async fn answer_that_breaks_off_is_asked_again_without_an_error() {
     assert_eq!(w.chain("inhouse", &a).shipped_seq, 0);
     w.round(later(180)).await;
     assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0));
+}
+
+/// Drive `run` on a virtual clock until `secs` have passed; the answers of `changes` it asked.
+async fn run_for(w: &mut World, start: DateTime<Utc>, secs: i64) -> u32 {
+    let before = w.k.counters().changes;
+    let t = Arc::new(std::sync::Mutex::new(start));
+    let clock = {
+        let t = t.clone();
+        move || *t.lock().unwrap()
+    };
+    let sleep = {
+        let t = t.clone();
+        move |d: std::time::Duration| {
+            *t.lock().unwrap() += Duration::from_std(d).unwrap();
+            async {}
+        }
+    };
+    ship::run_rounds(w.d(), std::time::Duration::from_secs(10), clock, sleep, Some(start + Duration::seconds(secs)))
+        .await
+        .unwrap();
+    w.k.counters().changes - before
+}
+
+#[tokio::test]
+async fn run_backs_off_while_the_target_refuses_writes() {
+    let mut w = World::new(&["inhouse"], false, |c| {
+        c.max_rows = 6;
+        c.targets[0].policy.flush.max_age = Some(std::time::Duration::ZERO);
+    })
+    .await;
+    let a = w.k.add_tenant("acme");
+    for i in 0..30 {
+        w.k.put_object(&a, &format!("x{i}"), None);
+    }
+    let start = later(60);
+    w.round(start).await;
+    *w.store("inhouse").fail_puts_matching.lock().unwrap() = Some(("/s/".into(), u32::MAX));
+    let n = run_for(&mut w, start + Duration::seconds(10), 300).await;
+    assert!(n <= 12, "{n} answers read in five minutes while the target refuses every segment");
+    // the target takes writes again: the drone catches up quickly
+    *w.store("inhouse").fail_puts_matching.lock().unwrap() = None;
+    run_for(&mut w, start + Duration::seconds(1000), 120).await;
+    assert_eq!(w.chain("inhouse", &a).shipped_seq, 30);
+}
+
+#[tokio::test]
+async fn crash_between_head_state_and_state_file_does_not_fork_the_head_states() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    let base = later(60);
+    w.round(base).await;
+    let path = w.dir.path().join("state").join(format!("t-{}.json", keys::target_hash("inhouse")));
+    let saved = std::fs::read(&path).unwrap();
+    w.k.put_object(&a, "y", None);
+    w.round(base + Duration::minutes(1)).await;
+    // the head state of that round is on the target, the state file is the one before
+    w.drone = None;
+    std::fs::write(&path, &saved).unwrap();
+    w.start();
+    w.k.put_object(&a, "z", None);
+    w.round(base + Duration::minutes(2)).await;
+    let (mut rp, _) = replicator(&w, "inhouse", Arc::new(MemStore::new(true)), 4);
+    let rep = rp.round(base + Duration::minutes(3)).await.unwrap();
+    assert!(rep.errors.is_empty(), "{rep:?}");
+    assert!(!rp.state.alerts.values().any(|x| x.id == "backup.heads_invalid"), "{:?}", rp.state.alerts);
+    let src = heads_keys(&mut w, "inhouse");
+    let set = w.shipper("inhouse").state.set().unwrap().to_string();
+    assert_eq!(
+        rp.state.sets[&set].heads_key.as_deref(),
+        src.last().map(|k| k.strip_prefix(&layout::set_prefix(&set)).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn chain_not_reconciled_after_a_lost_state_is_not_named_empty() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let b = w.k.add_tenant("beta");
+    w.k.put_object(&a, "x", None);
+    w.k.put_object(&b, "y", None);
+    let base = later(60);
+    w.round(base).await;
+    let lines_b = w.k.lines(&b, 0);
+    w.k.purge_tenant(&b);
+    w.drone = None;
+    std::fs::remove_file(w.dir.path().join("state").join(format!("t-{}.json", keys::target_hash("inhouse")))).unwrap();
+    w.start();
+    // the manifests cannot be read while the drone starts again
+    *w.store("inhouse").fail_gets_matching.lock().unwrap() = Some(("/m/".into(), 1000));
+    w.round(base + Duration::minutes(1)).await;
+    *w.store("inhouse").fail_gets_matching.lock().unwrap() = None;
+    let set = w.shipper("inhouse").state.set().unwrap().to_string();
+    let trusted = vec![crypto::SigningKey::read(&w.cfg.signing_key_file).unwrap().public_hex()];
+    let sub = store::Sub::new(w.store("inhouse"), layout::set_prefix(&set));
+    let (h, _) = replicate::latest_heads(&sub, &set, &trusted, base + Duration::minutes(2)).await.unwrap();
+    let h = h.unwrap();
+    assert!(h.body.chains.iter().all(|c| c.last > 0), "a chain named at seq 0: {:?}", h.body.chains);
+    // once the target can be read, the chain comes back as it was
+    w.round(base + Duration::minutes(2)).await;
+    let (rep, by) = fetch_only(&w, "inhouse", &[&b]).await;
+    assert!(rep.ok, "{:?}", rep.chains);
+    assert_eq!(by.get(&b), Some(&lines_b));
 }

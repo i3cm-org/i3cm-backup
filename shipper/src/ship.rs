@@ -537,6 +537,10 @@ pub struct Live {
     pub contents: usize,
     /// A chain has more to read than this round's answer held.
     behind: bool,
+    /// Something was read in this round.
+    read_any: bool,
+    /// The newest head state on the target was looked at since start.
+    heads_checked: bool,
     /// The kernel refused the token (also after reading the file again): the drone ends.
     unauthorized: bool,
 }
@@ -555,6 +559,8 @@ impl Live {
             segments: 0,
             contents: 0,
             behind: false,
+            read_any: false,
+            heads_checked: false,
             unauthorized: false,
         }
     }
@@ -733,7 +739,7 @@ impl Live {
             .and_then(|e| e.time())
             .or_else(|| self.chain_time(tenant));
         self.chain(tenant).unread_at = if more { last_at } else { None };
-        // behind only if this answer brought something: otherwise the next round waits
+        self.read_any |= last_read.is_some();
         Ok(more && last_read.is_some())
     }
 
@@ -906,6 +912,24 @@ impl Live {
         }
         self.segments += 1;
         Ok(())
+    }
+
+    /// Chains taken back after a lost state: each is named again once its manifests were read
+    /// and checked; until then it stays out of the head states (never named at seq 0).
+    async fn retry_unreconciled(&mut self) {
+        for (t, ch) in std::mem::take(&mut self.st.unreconciled) {
+            if self.st.chains.contains_key(&t) {
+                continue;
+            }
+            self.st.chains.insert(t.clone(), ch.clone());
+            if let Err(e) = self.reconcile(&t).await {
+                self.st.chains.remove(&t);
+                self.st.unreconciled.insert(t.clone(), ch);
+                Shipper::chain_failed(self, &t, e);
+            } else {
+                self.heads_due = true;
+            }
+        }
     }
 
     /// Write the largest collected chain at once (the buffer budget is reached); `false` when
@@ -1130,13 +1154,18 @@ impl Live {
 
     /// A signed head state of all chains of the set.
     async fn write_heads(&mut self, env: &Env, now: DateTime<Utc>, successor: Option<String>, trusted: &[String]) -> Result<()> {
-        // a lost state: continue the numbering and the chain of the head states on the target
-        if self.st.heads_prev.is_none() {
+        // the first head state of this process, or after one whose write was not confirmed: the
+        // target may hold a newer one than the state knows (a crash between the head state and
+        // the state file, a lost state); its number and hash continue the chain
+        if self.st.heads_prev.is_none() || !self.heads_checked {
             let (h, _) = crate::replicate::latest_heads(&*self.store, &self.st.set, trusted, now).await?;
-            if let Some(h) = h {
+            if let Some(h) = h
+                && h.body.n >= self.st.heads_n
+            {
                 self.st.heads_n = h.body.n;
                 self.st.heads_prev = Some(sha256_hex(&h.bytes));
             }
+            self.heads_checked = true;
         }
         let n = self.st.heads_n + 1;
         let snapshot = self.st.snapshot.as_ref().map(|s| s.iter().map(|(t, q)| (self.key.pseudonym(&chain_of(t)), *q)).collect());
@@ -1174,7 +1203,11 @@ impl Live {
                 .collect(),
         };
         let bytes = Signed::sign(&env.signer, KIND_HEADS, &body)?;
-        env.put(&*self.store, &layout::heads_key(now, n), bytes.clone(), now).await?;
+        if let Err(e) = env.put(&*self.store, &layout::heads_key(now, n), bytes.clone(), now).await {
+            // it may be on the target all the same: look again before the next one
+            self.heads_checked = false;
+            return Err(e);
+        }
         self.st.heads_n = n;
         self.st.heads_prev = Some(sha256_hex(&bytes));
         self.st.heads_at = Some(now);
@@ -1583,20 +1616,68 @@ pub struct RoundReport {
     pub segments: usize,
     pub contents: usize,
     pub heads: bool,
-    /// A tenant has more to read than one answer held, and the answer brought something: the
+    /// A tenant has more to read than one answer held, and this round wrote something: the
     /// next round may follow at once.
     pub behind: bool,
+    /// Transactions were read in this round.
+    pub read: bool,
     pub errors: Vec<String>,
 }
 
-/// Pause of `run` after a round: short while a target catches up (an answer brought something
-/// and more waits, whatever failed elsewhere), otherwise `poll`.
-pub fn next_pause(reps: &[RoundReport], poll: Duration) -> Duration {
-    if reps.iter().any(|r| r.behind) { CATCH_UP_PAUSE.min(poll) } else { poll }
+/// Pause of `run` after a round. Short while a target catches up (it wrote something and more
+/// waits, whatever failed elsewhere). A round that read but wrote nothing and failed (the target
+/// refuses writes) counts in `stalled`, and the pause doubles from `poll` up to
+/// [`STALLED_PAUSE_MAX`]; otherwise `poll`.
+pub fn next_pause(reps: &[RoundReport], poll: Duration, stalled: &mut u32) -> Duration {
+    if reps.iter().any(|r| r.behind) {
+        *stalled = 0;
+        return CATCH_UP_PAUSE.min(poll);
+    }
+    if reps.iter().any(|r| r.read && r.segments == 0 && !r.errors.is_empty()) {
+        *stalled = stalled.saturating_add(1);
+        let p = poll.saturating_mul(1u32 << (*stalled - 1).min(10));
+        return p.min(STALLED_PAUSE_MAX.max(poll));
+    }
+    *stalled = 0;
+    poll
 }
+
+/// Longest pause while a target refuses writes.
+pub const STALLED_PAUSE_MAX: Duration = Duration::from_secs(900);
 
 /// Least pause between two rounds while catching up.
 pub const CATCH_UP_PAUSE: Duration = Duration::from_secs(1);
+
+/// Rounds of `run`: `clock` gives the time of each round, `sleep` waits between them, until
+/// `until` (if given) has passed. Ends with an error the drone cannot go on from (`401`).
+pub async fn run_rounds<C, S, F>(d: &mut Drone, poll: Duration, mut clock: C, mut sleep: S, until: Option<DateTime<Utc>>) -> Result<()>
+where
+    C: FnMut() -> DateTime<Utc>,
+    S: FnMut(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    let mut stalled = 0u32;
+    loop {
+        let now = clock();
+        if until.is_some_and(|u| now >= u) {
+            return Ok(());
+        }
+        let pause = match d.round(now).await {
+            Ok(reps) => {
+                for r in reps.iter().filter(|r| !r.errors.is_empty()) {
+                    tracing::error!(target = %r.target, "{}", r.errors.join("; "));
+                }
+                next_pause(&reps, poll, &mut stalled)
+            }
+            Err(e) if e.chain().any(|c| matches!(c.downcast_ref::<SourceError>(), Some(SourceError::Unauthorized))) => return Err(e),
+            Err(e) => {
+                tracing::error!("{e:#}");
+                poll
+            }
+        };
+        sleep(pause).await;
+    }
+}
 
 impl Shipper {
     pub fn new(cfg: &Config, target: &Target, root: Arc<dyn ObjectStore>, keys: Arc<Keys>, signer: Arc<SigningKey>) -> Result<Shipper> {
@@ -1814,11 +1895,9 @@ impl Shipper {
                 let recovered = self.recover_chains(&set, &k, now).await?;
                 let mut live = Live::new(st, k, &self.root);
                 for (t, ch) in recovered {
-                    live.st.chains.insert(t.clone(), ch);
-                    if let Err(e) = live.reconcile(&t).await {
-                        Self::chain_failed(&mut live, &t, e);
-                    }
+                    live.st.unreconciled.insert(t, ch);
                 }
+                live.retry_unreconciled().await;
                 self.cur = Some(live);
                 return Ok(None);
             }
@@ -1924,6 +2003,9 @@ impl Shipper {
             let Some(live) = (if which { self.next.as_mut() } else { self.cur.as_mut() }) else {
                 continue;
             };
+            if !live.st.unreconciled.is_empty() {
+                live.retry_unreconciled().await;
+            }
             if live.st.sealed {
                 continue;
             }
@@ -1989,8 +2071,14 @@ impl Shipper {
             ch.created_at = t.created_at.clone();
         }
         live.chain(tenant).row = Some(t.raw.clone());
-        if !live.reconciled.contains(tenant) {
-            live.reconcile(tenant).await?;
+        if !live.reconciled.contains(tenant)
+            && let Err(e) = live.reconcile(tenant).await
+        {
+            // a chain begun here that the target could not confirm is named nowhere yet
+            if !known {
+                live.st.chains.remove(tenant);
+            }
+            return Err(e);
         }
         let ch = live.chain(tenant);
         if ch.closed {
@@ -2154,7 +2242,10 @@ impl Shipper {
         for live in self.cur.iter_mut().chain(self.next.iter_mut()) {
             rep.segments += live.segments;
             rep.contents += live.contents;
-            rep.behind |= live.behind;
+            // behind counts only with something written: a target that refuses writes is not caught up by reading faster
+            rep.behind |= live.behind && live.segments > 0;
+            rep.read |= live.read_any;
+            live.read_any = false;
             live.segments = 0;
             live.contents = 0;
             live.behind = false;
@@ -2300,8 +2391,6 @@ impl Shipper {
         self.start_next(force, now).await
     }
 
-    /// The snapshot point (by tenant) and the seal of a set of this drone, from its head states
-    /// on the target (`mode = "snapshot"` after a lost state).
     /// The chains of the newest valid head state of a set, with the tenant row the set's tenant
     /// list holds for each (a lost state).
     async fn recover_chains(&self, set: &str, k: &SetKey, now: DateTime<Utc>) -> Result<Vec<(String, ChainState)>> {
@@ -2330,6 +2419,8 @@ impl Shipper {
         Ok(out)
     }
 
+    /// The snapshot point (by tenant) and the seal of a set of this drone, from its head states
+    /// on the target (`mode = "snapshot"` after a lost state).
     async fn first_heads_snapshot(&self, set: &str, k: &SetKey, now: DateTime<Utc>) -> Result<Option<(BTreeMap<String, i64>, bool)>> {
         if !self.env.snapshot {
             return Ok(None);
@@ -2645,15 +2736,27 @@ mod tests {
     #[test]
     fn run_pauses_unless_a_round_made_progress() {
         let poll = Duration::from_secs(10);
-        let r = |behind: bool, errors: usize| RoundReport {
+        let r = |behind: bool, read: bool, errors: usize| RoundReport {
             behind,
+            read,
             errors: vec!["x".into(); errors],
             ..Default::default()
         };
-        assert_eq!(next_pause(&[r(false, 0)], poll), poll);
-        assert_eq!(next_pause(&[r(true, 0)], poll), CATCH_UP_PAUSE);
-        assert_eq!(next_pause(&[r(true, 1), r(false, 0)], poll), CATCH_UP_PAUSE, "errors of one chain do not stop the others");
-        assert_eq!(next_pause(&[], poll), poll);
+        let mut n = 0;
+        assert_eq!(next_pause(&[r(false, false, 0)], poll, &mut n), poll);
+        assert_eq!(next_pause(&[r(true, true, 0)], poll, &mut n), CATCH_UP_PAUSE);
+        assert_eq!(
+            next_pause(&[r(true, true, 1), r(false, false, 0)], poll, &mut n),
+            CATCH_UP_PAUSE,
+            "errors of one chain do not stop the others"
+        );
+        assert_eq!(next_pause(&[], poll, &mut n), poll);
+        // read, nothing written, an error: the pause doubles, and ends with the first write
+        let stalled: Vec<Duration> = (0..8).map(|_| next_pause(&[r(false, true, 1)], poll, &mut n)).collect();
+        assert_eq!(stalled[..4], [poll, poll * 2, poll * 4, poll * 8]);
+        assert_eq!(*stalled.last().unwrap(), STALLED_PAUSE_MAX);
+        assert_eq!(next_pause(&[r(true, true, 0)], poll, &mut n), CATCH_UP_PAUSE);
+        assert_eq!(next_pause(&[r(false, true, 1)], poll, &mut n), poll);
     }
 
     #[test]

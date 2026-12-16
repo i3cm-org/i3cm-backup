@@ -177,6 +177,7 @@ pub struct HttpSource {
     token_file: PathBuf,
     token: std::sync::Mutex<Option<(String, std::time::Instant)>>,
     client: reqwest::Client,
+    line_max: usize,
 }
 
 /// The token is read again after this long, and at every `401`.
@@ -201,7 +202,14 @@ impl HttpSource {
                 // the token goes to the configured address only
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
+            line_max: LINE_MAX,
         })
+    }
+
+    /// The most bytes of one line of `changes` (the drone sets half its buffer budget).
+    pub fn with_line_max(mut self, n: u64) -> HttpSource {
+        self.line_max = usize::try_from(n).unwrap_or(usize::MAX).max(64 << 10);
+        self
     }
 
     fn token(&self, fresh: bool) -> Result<String, SourceError> {
@@ -254,23 +262,31 @@ fn retry_after(h: &reqwest::header::HeaderMap) -> Duration {
     )
 }
 
-/// The most bytes read of an error body, and of one line of `changes`.
+/// The most bytes read of an error body.
 const ERROR_BODY_MAX: u64 = 64 << 10;
-pub const LINE_MAX: usize = 256 << 20;
+/// The most bytes of one line of `changes` unless set otherwise (half the default buffer budget).
+pub const LINE_MAX: usize = 64 << 20;
 
 async fn error_of(resp: reqwest::Response) -> SourceError {
     let status = resp.status().as_u16();
     let retry = retry_after(resp.headers());
-    // an error body is small; a larger one is not read
+    // an error body is small: read up to the bound, also without a length, then given up
     let body: Value = match resp.content_length() {
         Some(n) if n > ERROR_BODY_MAX => Value::Null,
-        _ => resp
-            .bytes()
-            .await
-            .ok()
-            .filter(|b| b.len() as u64 <= ERROR_BODY_MAX)
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or(Value::Null),
+        _ => {
+            use futures_util::StreamExt;
+            let mut buf = Vec::new();
+            let mut stream = resp.bytes_stream();
+            let mut whole = true;
+            while let Some(Ok(b)) = stream.next().await {
+                if (buf.len() + b.len()) as u64 > ERROR_BODY_MAX {
+                    whole = false;
+                    break;
+                }
+                buf.extend_from_slice(&b);
+            }
+            if whole { serde_json::from_slice(&buf).unwrap_or(Value::Null) } else { Value::Null }
+        }
     };
     let id = body["error_id"].as_str().unwrap_or_default().to_string();
     match (status, id.as_str()) {
@@ -291,6 +307,7 @@ struct HttpLines {
     stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<bytes_alias::Bytes>> + Send>>,
     buf: Vec<u8>,
     done: bool,
+    line_max: usize,
 }
 
 mod bytes_alias {
@@ -315,8 +332,8 @@ impl Lines for HttpLines {
                 let line = std::mem::take(&mut self.buf);
                 return String::from_utf8(line).map(Some).map_err(|_| SourceError::Other("line of changes is not UTF-8".into()));
             }
-            if self.buf.len() > LINE_MAX {
-                return Err(SourceError::Other(format!("a line of changes is longer than {LINE_MAX} bytes")));
+            if self.buf.len() > self.line_max {
+                return Err(SourceError::Other(format!("a line of changes is longer than {} bytes", self.line_max)));
             }
             match self.stream.next().await {
                 Some(Ok(b)) => self.buf.extend_from_slice(&b),
@@ -356,6 +373,7 @@ impl Source for HttpSource {
             stream: Box::pin(resp.bytes_stream()),
             buf: vec![],
             done: false,
+            line_max: self.line_max,
         }))
     }
 

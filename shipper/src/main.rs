@@ -211,7 +211,7 @@ fn store_of(cfg: &Config, name: &str) -> Result<Arc<dyn ObjectStore>> {
 }
 
 fn drone(cfg: &Config, kernel: &Kernel) -> Result<ship::Drone> {
-    let source: Arc<dyn Source> = Arc::new(HttpSource::new(&kernel.server, &kernel.token_file, kernel.insecure_http)?);
+    let source: Arc<dyn Source> = Arc::new(HttpSource::new(&kernel.server, &kernel.token_file, kernel.insecure_http)?.with_line_max(cfg.buffer_budget / 2));
     ship::Drone::new(cfg, source, &|name| store_of(cfg, name))
 }
 
@@ -274,25 +274,12 @@ async fn main() -> Result<()> {
         Cmd::Run { config, kernel } => {
             let cfg = Config::load(&config)?;
             let mut d = drone(&cfg, &kernel)?;
-            loop {
-                let pause = match d.round(chrono::Utc::now()).await {
-                    Ok(reps) => {
-                        for r in reps.iter().filter(|r| !r.errors.is_empty()) {
-                            tracing::error!(target = %r.target, "{}", r.errors.join("; "));
-                        }
-                        // catching up: the next answer after a short pause, as long as rounds bring something
-                        ship::next_pause(&reps, cfg.poll())
-                    }
-                    Err(e) if unauthorized(&e) => {
-                        tracing::error!("{e:#}");
-                        std::process::exit(4);
-                    }
-                    Err(e) => {
-                        tracing::error!("{e:#}");
-                        cfg.poll()
-                    }
-                };
-                tokio::time::sleep(pause).await;
+            match ship::run_rounds(&mut d, cfg.poll(), chrono::Utc::now, tokio::time::sleep, None).await {
+                Err(e) if unauthorized(&e) => {
+                    tracing::error!("{e:#}");
+                    std::process::exit(4);
+                }
+                r => r?,
             }
         }
         Cmd::Once { config, kernel, advance } => {

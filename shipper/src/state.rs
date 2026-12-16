@@ -218,6 +218,10 @@ pub struct SetState {
     pub snapshot: Option<BTreeMap<String, i64>>,
     #[serde(default)]
     pub sealed: bool,
+    /// Chains taken back from the target after a lost state whose manifests could not be read
+    /// yet: named in no head state until they are (tried again every round).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unreconciled: BTreeMap<String, ChainState>,
     /// The head state that says `sealed` is on the target.
     #[serde(default)]
     pub sealed_heads: bool,
@@ -253,6 +257,7 @@ impl SetState {
             sealed: false,
             sealed_heads: false,
             written: false,
+            unreconciled: BTreeMap::new(),
             force_switch: false,
             renew_cursor: None,
             renew_done_at: None,
