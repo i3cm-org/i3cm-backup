@@ -91,6 +91,8 @@ pub struct Counters {
     pub content: BTreeMap<String, u32>,
     /// Range requests per object id, by range number.
     pub ranges: BTreeMap<String, Vec<u64>>,
+    /// Every content request: object id and the version asked for (`at`).
+    pub asked: Vec<(String, Option<i64>)>,
 }
 
 impl Counters {
@@ -121,15 +123,13 @@ pub struct MockKernel {
     pub counters: Mutex<Counters>,
     /// Size of the ranges the shipper asks for (to number them in the counters and faults).
     pub part_size: Mutex<u64>,
+    /// Redactions with a replacement content carry the path of its bytes (`download`), as newer
+    /// kernels write them; without, a reader takes the last link of the object.
+    pub redaction_links: Mutex<bool>,
 }
 
 pub fn uuid() -> String {
-    let mut b = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut b);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h = hex::encode(b);
-    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+    crate::keys::new_uuid()
 }
 
 fn time(t: DateTime<Utc>) -> String {
@@ -144,6 +144,7 @@ impl MockKernel {
             faults: Mutex::new(Faults::default()),
             counters: Mutex::new(Counters::default()),
             part_size: Mutex::new(16 << 20),
+            redaction_links: Mutex::new(false),
         })
     }
 
@@ -165,7 +166,12 @@ impl MockKernel {
     }
 
     pub fn add_tenant(&self, name: &str) -> String {
-        let id = uuid();
+        self.add_tenant_with_id(&uuid(), name)
+    }
+
+    /// A tenant under an id of the caller's choosing (also one that is no UUID, to test readers).
+    pub fn add_tenant_with_id(&self, id: &str, name: &str) -> String {
+        let id = id.to_string();
         let now = self.lock().clock.unwrap_or_else(Utc::now);
         self.lock().tenants.push(MockTenant {
             id: id.clone(),
@@ -229,6 +235,12 @@ impl MockKernel {
                 json!({"roomId": uuid(), "objectId": obj, "deletedAt": null, "validFrom": v, "validTo": null}),
             ),
             Self::row("t_f_file", "opened", json!({"title": title, "objectId": obj, "validFrom": v, "validTo": null})),
+            // a text, whose column is also named content
+            Self::row(
+                "text_part",
+                "opened",
+                json!({"content": title, "objectId": obj, "textType": "note", "validFrom": v, "validTo": null}),
+            ),
         ];
         if let Some(c) = content {
             rows.push(self.content_row(tenant, &obj, v, c));
@@ -313,6 +325,9 @@ impl MockKernel {
                     if r.table == "t_f_file" && r.op == "opened" && r.row["objectId"] == obj {
                         r.row["title"] = json!("xxx");
                     }
+                    if r.table == "text_part" && r.op == "opened" && r.row["objectId"] == obj {
+                        r.row["content"] = json!("xxx");
+                    }
                     if let Some(c) = &replacement
                         && r.table == "content"
                         && r.op == "opened"
@@ -325,14 +340,13 @@ impl MockKernel {
             }
         }
         let (id, txn) = (self.purge_id(), self.next_txn_id(tenant));
-        self.txn(
-            tenant,
-            vec![Self::row(
-                "purge_log",
-                "redacted",
-                json!({"id": id, "at": time(Utc::now()), "kind": "redact", "target": obj, "who": "admin", "summary": {"values": values}, "txn": txn}),
-            )],
-        )
+        let mut row = Self::row(
+            "purge_log",
+            "redacted",
+            json!({"id": id, "at": time(Utc::now()), "kind": "redact", "target": obj, "who": "admin", "summary": {"values": values}, "txn": txn}),
+        );
+        row.download = replacement.is_some() && *self.redaction_links.lock().unwrap_or_else(|e| e.into_inner());
+        self.txn(tenant, vec![row])
     }
 
     /// Remove an object for good: its rows are no longer served, its contents are gone.
@@ -458,6 +472,11 @@ impl MockKernel {
         out
     }
 
+    /// The rows of the tenant list as the route serves it now.
+    pub fn tenants_rows(&self) -> Vec<Value> {
+        self.tenants_json()["tenants"].as_array().cloned().unwrap_or_default()
+    }
+
     fn tenants_json(&self) -> Value {
         let g = self.lock();
         let mut out = vec![];
@@ -530,12 +549,12 @@ fn txn_lines(t: &MockTenant, seq: i64, x: &MockTxn) -> Vec<String> {
     for r in &x.rows {
         let mut l = format!("{{\"seq\":{seq},\"table\":{},\"op\":\"{}\",\"row\":{}", Value::String(r.table.clone()), r.op, r.row);
         if r.download {
-            let link = format!(
-                "/v1/objects/{}/content?at={}&tenant={}",
-                r.row["objectId"].as_str().unwrap_or_default(),
-                r.row["validFrom"],
-                t.id
-            );
+            // a content row names its version; a redaction its object and transaction
+            let (object, at) = match r.row.get("objectId") {
+                Some(o) => (o, &r.row["validFrom"]),
+                None => (&r.row["target"], &r.row["txn"]),
+            };
+            let link = format!("/v1/objects/{}/content?at={}&tenant={}", object.as_str().unwrap_or_default(), at, t.id);
             l.push_str(&format!(",\"download\":{}", Value::String(link)));
         }
         l.push('}');
@@ -674,6 +693,7 @@ async fn h_content(State(k): State<Arc<MockKernel>>, h: HeaderMap, Path(id): Pat
     {
         let mut c = k.counters.lock().unwrap_or_else(|e| e.into_inner());
         *c.content.entry(id.clone()).or_default() += 1;
+        c.asked.push((id.clone(), q.at));
         if let Some((a, _)) = range {
             c.ranges.entry(id.clone()).or_default().push(a / part_size.max(1));
         }

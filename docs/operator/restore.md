@@ -13,8 +13,11 @@ directory, up to a chosen point.
 ```sh
 # all tenants of the current set, with a holder's key
 i3cm-shipper fetch --config replica.toml --target offsite --identities holder.key --out export
-# one tenant, or several (comma-separated ids)
+# one tenant, or several (ids or names, repeatable)
 i3cm-shipper fetch --config replica.toml --target offsite --identities holder.key --tenant <id> --out export-one
+# up to a time, rows first, contents in the background
+i3cm-shipper fetch --config replica.toml --target offsite --identities holder.key --until-time 2026-12-01T00:00:00Z --phase rows --out export-early
+i3cm-shipper fetch --config replica.toml --target offsite --identities holder.key --phase contents --out export-early
 # a replaced set, e.g. to reach a point before the current set's start
 i3cm-shipper fetch --config replica.toml --target offsite --identities holder.key --set <set> --out export-old
 i3cm-shipper verify-export export
@@ -27,7 +30,17 @@ i3cm-shipper verify-export export
   chain up to it, checksums), then with it (record context, entry hash chain, contents). The
   findings are in `verify.json`. An export with `ok: false` must not be restored without a
   decision. `fetch` exits 1 in that case.
-- It works against any target: in house, a replica, or a tenant's own target.
+- It works against any target: in house, a replica (read under its own name), or a tenant's own
+  target.
+- The directory is plain text: `fetch` makes it readable by its owner only (directories 0700,
+  files 0600). Keep it like the database. Run the restore as the same user, or hand the
+  directory to the restore's user with `chown -R`; do not open it with `chmod -R a+r`.
+- To restore an earlier state, fetch with that state (`--until`, `--until-time`). `fetch` skips
+  contents of objects purged or replaced up to the state of the export, because the restore at
+  that state never loads them; a restore with `--until` below it would lack them and end with
+  exit 8. `verify-export` warns when an export has skipped contents.
+- Details of the format, the state, the phases and skipped contents:
+  [../../shipper/README.md](../../shipper/README.md).
 
 ## The kernel's restore (kernel 0.12, in progress)
 
@@ -38,6 +51,10 @@ transaction number of that tenant:
 i3cm-server restore --tenant NAME [--as NEW] --from DIR [--until SEQ]
 ```
 
+- Exit codes: 0 restored; 1 a tenant failed; 8 restored, but contents were missing and are lost
+  (they answer `content.lost`); 9 the `--report` file could not be written. Run
+  `i3cm-shipper verify-export --complete DIR` before it: exit 8 then means contents waived in the
+  backup.
 - It checks first that the modules the backup needs are installed in the same or a newer version,
   then writes the objects, applies erasures up to `--until`, recomputes what is derived and runs
   the module sync.

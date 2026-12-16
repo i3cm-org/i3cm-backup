@@ -89,6 +89,17 @@ enum Cmd {
         /// Only these tenants (id or name); repeatable or comma separated.
         #[arg(long, value_delimiter = ',')]
         tenant: Vec<String>,
+        /// The state: the rows up to this seq (one tenant only).
+        #[arg(long, conflicts_with = "until_time")]
+        until: Option<i64>,
+        /// The state per tenant: the largest seq up to which every transaction is no later than
+        /// this time (RFC 3339).
+        #[arg(long)]
+        until_time: Option<chrono::DateTime<chrono::Utc>>,
+        /// rows (tenant list and rows, no contents), contents (the contents still pending, into
+        /// a directory of phase rows) or all.
+        #[arg(long, default_value = "all")]
+        phase: fetch::Phase,
     },
     /// Check a directory in the exchange format.
     VerifyExport {
@@ -382,6 +393,9 @@ async fn main() -> Result<()> {
             out,
             set,
             tenant,
+            until,
+            until_time,
+            phase,
         } => {
             let cfg = Config::load(&config)?;
             let store = store_of(&cfg, &target)?;
@@ -389,20 +403,53 @@ async fn main() -> Result<()> {
                 Some(p) => crypto::read_identities(&p)?,
                 None => vec![],
             };
-            if out.exists() && std::fs::read_dir(&out)?.next().is_some() {
-                bail!("{} is not empty", out.display());
+            if phase != fetch::Phase::Contents && out.exists() && std::fs::read_dir(&out)?.next().is_some() {
+                if out.join("export.json").exists() {
+                    bail!("{} holds a finished fetch: use a new directory, or --phase contents to go on", out.display());
+                }
+                bail!("{} holds an unfinished fetch (no export.json): delete the directory and run again", out.display());
             }
-            let rep = fetch::fetch(store, &target, &cfg.trusted_heads_keys, &ids, &out, &tenant, set.as_deref(), chrono::Utc::now()).await?;
+            let mut r = fetch::Request::new(&target, &cfg.trusted_heads_keys, &ids, &out, chrono::Utc::now());
+            r.instance = Some(cfg.instance.clone());
+            // a replica's descriptors name the targets it is filled from
+            let mut at = target.clone();
+            while let Some(rp) = cfg.replicas.iter().find(|x| x.name == at) {
+                if r.via.contains(&rp.via) || rp.via == target {
+                    break;
+                }
+                r.via.push(rp.via.clone());
+                at = rp.via.clone();
+            }
+            r.tenants = tenant;
+            r.set = set;
+            r.phase = phase;
+            r.until = until.map(fetch::Until::Seq).or(until_time.map(fetch::Until::Time));
+            let rep = fetch::run(store, &r).await?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({"ok": rep.ok, "set": rep.set, "encrypted": rep.encrypted, "heads_ok": rep.heads_ok, "heads_invalid": rep.heads_invalid, "chains": rep.chains})).unwrap_or_default()
+                // counts only: object ids and problems are in shipper/verify.json and contents.ndjson
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": rep.ok, "set": rep.set, "encrypted": rep.encrypted, "heads_ok": rep.heads_ok,
+                    "heads_invalid": rep.heads_invalid.len(), "findings": rep.findings, "left_out": rep.left_out.len(),
+                    "chains": rep.chains.iter().map(|c| serde_json::json!({
+                        "tenant": c.tenant, "head_seq": c.head_seq, "verified_to": c.verified_to, "state": c.fetched_to,
+                        "later": c.later.len(), "pending": c.pending_count, "waived": c.waived_count, "skipped": c.skipped_count,
+                        "problems": c.problems.len() + c.content_problems.len(), "complete": c.complete,
+                    })).collect::<Vec<_>>(),
+                    "report": out.join("shipper/verify.json"),
+                }))
+                .unwrap_or_default()
             );
             if !rep.ok {
                 std::process::exit(1);
             }
         }
         Cmd::VerifyExport { dir, complete } => {
-            let problems = fetch::verify_export(&dir, complete)?;
+            let check = fetch::check_export(&dir, complete)?;
+            for w in &check.warnings {
+                eprintln!("warning: {w}");
+            }
+            let problems = check.problems;
             for p in &problems {
                 println!("{p}");
             }
