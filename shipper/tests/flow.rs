@@ -1267,3 +1267,151 @@ async fn one_target_down_does_not_hold_up_the_other() {
     assert_eq!(w.chain("second", &a).shipped_seq, w.k.seq(&a));
     assert_eq!(w.fetched("second", &a).await, w.k.lines(&a, 0));
 }
+
+/// A copier from the drone's target `from` to the in-memory replica `to`.
+fn replicator(w: &World, from: &str, to: Arc<MemStore>, days: u32) -> (replicate::Replicator, String) {
+    let signer = crypto::SigningKey::generate();
+    let public = signer.public_hex();
+    let mut policy = w.cfg.target(from).unwrap().policy.clone();
+    policy.lock.days = days;
+    let r = replicate::Replicator {
+        name: "offsite".into(),
+        from_name: from.into(),
+        src: w.store(from),
+        dst: to,
+        policy,
+        signer: Arc::new(signer),
+        trusted: vec![crypto::SigningKey::read(&w.cfg.signing_key_file).unwrap().public_hex()],
+        alerts: w.cfg.alerts.clone(),
+        alerter: alerts::Alerter::new(None),
+        state_path: w.dir.path().join("replica.json"),
+        state: Default::default(),
+    };
+    (r, public)
+}
+
+#[tokio::test]
+async fn replica_copies_records_in_parts_and_acknowledges() {
+    let mut w = World::new(&["inhouse"], true, small_parts).await;
+    *w.k.part_size.lock().unwrap() = 64 << 10;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "small", Some(bytes(1000, 1)));
+    w.k.put_object(&a, "large", Some(bytes(300 << 10, 2)));
+    w.k.big_txn(&a, 20_000, 40);
+    let base = later(60);
+    let r = w.round(base).await;
+    assert!(r[0].errors.is_empty(), "{r:?}");
+    let off = Arc::new(MemStore::new(true));
+    let (mut rp, signer) = replicator(&w, "inhouse", off.clone(), 4);
+    let rep = rp.round(base + Duration::seconds(10)).await.unwrap();
+    assert!(rep.errors.is_empty() && rep.manifests > 0, "{rep:?}");
+    // everything of the set lies on the replica, the records in parts with the same checksums
+    let src = w.store("inhouse");
+    for k in src.keys().into_iter().filter(|k| k.starts_with("sets/") && !k.contains("/acks/")) {
+        let (a, b) = (src.head(&k).await.unwrap().unwrap(), off.head(&k).await.unwrap());
+        let b = b.unwrap_or_else(|| panic!("{k} not on the replica"));
+        assert_eq!(a.checksum(), b.checksum(), "{k}");
+        assert!(b.retain_until.is_some(), "{k} has no retention on the replica");
+    }
+    // a signed acknowledgement per chain went back into the target
+    let acks: Vec<String> = src.keys().into_iter().filter(|k| k.contains("/acks/offsite/")).collect();
+    assert_eq!(acks.len(), 1, "{acks:?}");
+    let body = layout::Signed::open(&src.get(&acks[0]).await.unwrap().unwrap(), layout::KIND_ACK, &[signer]).unwrap();
+    let ack: layout::ReplicaAck = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ack.last, w.chain("inhouse", &a).shipped_seq);
+    // the replica alone restores the tenant
+    let out = tempfile::tempdir().unwrap();
+    let trusted = vec![crypto::SigningKey::read(&w.cfg.signing_key_file).unwrap().public_hex()];
+    let f = fetch::fetch(off.clone(), "inhouse", &trusted, &w.ids, out.path(), &[], None, base + Duration::hours(1))
+        .await
+        .unwrap();
+    assert!(f.ok && f.chains[0].pending.is_empty(), "{:?}", f.chains);
+    // a second pass copies nothing
+    let again = rp.round(base + Duration::seconds(20)).await.unwrap();
+    assert_eq!((again.manifests, again.objects), (0, 0), "{again:?}");
+    // a record that rots on the target is not copied
+    w.k.put_object(&a, "later", Some(bytes(2000, 3)));
+    w.round(base + Duration::seconds(30)).await;
+    let seg = src
+        .keys()
+        .into_iter()
+        .find(|k| k.contains("/s/") && off.keys().iter().all(|o| o != k))
+        .expect("a new segment");
+    src.tamper(&seg, |d| {
+        let i = d.len() / 2;
+        d[i] ^= 1;
+    });
+    let bad = rp.round(base + Duration::seconds(40)).await.unwrap();
+    assert!(!bad.errors.is_empty(), "{bad:?}");
+    assert!(!off.keys().contains(&seg));
+    assert!(rp.state.alerts.values().any(|x| x.id == "backup.replica_error"));
+}
+
+#[tokio::test]
+async fn replica_renews_retention_and_the_dead_mans_switch_watches_the_target() {
+    let mut w = World::new(&["inhouse"], false, |c| c.targets[0].policy.lock.days = 4).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    let base = later(60);
+    w.round(base).await;
+    let off = Arc::new(MemStore::new(true));
+    let (mut rp, _) = replicator(&w, "inhouse", off.clone(), 4);
+    rp.round(base).await.unwrap();
+    for d in 1..=8 {
+        let now = base + Duration::days(d);
+        w.k.put_object(&a, &format!("d{d}"), None);
+        w.round(now).await;
+        let rep = rp.round(now + Duration::seconds(5)).await.unwrap();
+        assert!(rep.errors.is_empty(), "{rep:?}");
+        for (k, until) in off.retention() {
+            let left = until.unwrap() - now;
+            assert!(left > Duration::days(1), "{k}: {left} left on the replica on day {d}");
+        }
+        assert!(!rp.state.alerts.values().any(|x| x.id == "backup.target_dead"));
+    }
+    // the drone stops: no newer head state, the replica's pass raises the alarm
+    rp.round(base + Duration::days(8) + Duration::minutes(20)).await.unwrap();
+    assert!(rp.state.alerts.values().any(|x| x.id == "backup.target_dead" && x.level == "alarm"));
+}
+
+#[tokio::test]
+async fn sealed_snapshot_set_is_at_rest_for_the_dead_mans_switch() {
+    let mut w = World::new(&["inhouse"], false, |c| c.mode = config::Mode::Snapshot).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    let base = later(60);
+    for i in 0..4 {
+        w.round(base + Duration::seconds(i)).await;
+    }
+    assert!(w.shipper("inhouse").cur.as_ref().unwrap().st.sealed);
+    let (mut rp, _) = replicator(&w, "inhouse", Arc::new(MemStore::new(true)), 0);
+    let rep = rp.round(base + Duration::days(3)).await.unwrap();
+    assert!(rep.errors.is_empty(), "{rep:?}");
+    assert!(!rp.state.alerts.values().any(|x| x.id == "backup.target_dead"), "{:?}", rp.state.alerts);
+}
+
+#[tokio::test]
+async fn second_drone_on_the_same_target_makes_the_target_invalid() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    let base = later(60);
+    w.round(base).await;
+    // a second deployment under the same name and key, with a state of its own, on the same bucket
+    let mut v = World::new(&["inhouse"], false, |_| {}).await;
+    v.stores.insert("inhouse".into(), w.store("inhouse"));
+    std::fs::copy(&w.cfg.signing_key_file, &v.cfg.signing_key_file).unwrap();
+    let b = v.k.add_tenant("other");
+    v.k.put_object(&b, "y", None);
+    v.start();
+    let r = v.round(base + Duration::seconds(5)).await;
+    w.k.put_object(&a, "z", None);
+    let r2 = w.round(base + Duration::seconds(10)).await;
+    let (mut rp, _) = replicator(&w, "inhouse", Arc::new(MemStore::new(true)), 0);
+    rp.round(base + Duration::seconds(20)).await.unwrap();
+    let sets = sets_on(&w, "inhouse").await;
+    // the second one started a set of its own; both get head states
+    assert_eq!(sets.len(), 2, "{sets:?} {r:?}");
+    assert!(r2[0].heads, "{r2:?}");
+    assert!(rp.state.alerts.values().any(|x| x.id == "backup.set_invalid"), "{:?}", rp.state.alerts);
+}

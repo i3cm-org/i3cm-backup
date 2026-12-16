@@ -1170,10 +1170,10 @@ impl Live {
                 i += 1;
             }
             let ch = self.chain(&t);
-            if !ch.unlisted.is_empty() || !ch.waived.is_empty() {
-                if let Err(e) = self.write_manifest(env, &t, None, now).await {
-                    self.event(&t, "backup.ship_error", "warn", format!("manifest of contents: {e:#}"));
-                }
+            if (!ch.unlisted.is_empty() || !ch.waived.is_empty())
+                && let Err(e) = self.write_manifest(env, &t, None, now).await
+            {
+                self.event(&t, "backup.ship_error", "warn", format!("manifest of contents: {e:#}"));
             }
         }
     }
@@ -1181,6 +1181,7 @@ impl Live {
     /// One content: there already (HEAD), or fetched and written, whole up to `inline_max`, else
     /// in parts. Size and SHA-256 are checked before the record is complete on the target;
     /// content that differs from its row counts as missing.
+    #[allow(clippy::too_many_arguments)]
     async fn send_content(
         &mut self,
         env: &Env,
@@ -1540,7 +1541,7 @@ impl Shipper {
             bail!("target {} has no Object Lock", env.name);
         }
         // put only new: the store must refuse a second, different object under the same name
-        let key = format!("probe/shipper-{}-{}.txt", crypto::random_key_hex()[..8].to_string(), now.format("%Y%m%dT%H%M%S%.6fZ"));
+        let key = format!("probe/shipper-{}-{}.txt", &crypto::random_key_hex()[..8], now.format("%Y%m%dT%H%M%S%.6fZ"));
         self.root.put(&key, b"i3cm-shipper start probe".to_vec(), env.lock(now)).await?;
         if self.root.put(&key, b"i3cm-shipper start probe, overwritten".to_vec(), None).await.is_ok() {
             self.note(
@@ -1917,10 +1918,11 @@ impl Shipper {
         let trusted = self.trusted_heads.clone();
         let tenants: Vec<Tenant> = self.source.values().cloned().collect();
         let mut alerts: Vec<Alert> = std::mem::take(&mut self.events);
-        if self.failed.is_none() && source_known {
-            if let Err(e) = self.switch_if_ready(now).await {
-                alerts.push(alert("backup.ship_error", "warn", &env.name, None, now, format!("switch to the new set: {e:#}")));
-            }
+        if self.failed.is_none()
+            && source_known
+            && let Err(e) = self.switch_if_ready(now).await
+        {
+            alerts.push(alert("backup.ship_error", "warn", &env.name, None, now, format!("switch to the new set: {e:#}")));
         }
         if self.failed.is_none() {
             for live in self.cur.iter_mut().chain(self.next.iter_mut()) {

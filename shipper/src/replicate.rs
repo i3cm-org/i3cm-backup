@@ -2,7 +2,7 @@
 //! covers, checks every object without keys (signed descriptor, manifest chain up to the signed
 //! tip, ciphertext checksums), writes it under its own retention, and writes a signed
 //! acknowledgement back into the in-house target. The production instance has no route to the
-//! replica. Holder files are copied as they are, also those added later.
+//! replica. Holder files and tenant lists are copied as they are, also those added later.
 //!
 //! The same pass is the dead man's switch at the target: no valid signed head state of the
 //! current set for `dead` (15 min) raises an alarm; so do invalid head states, a head state older
@@ -273,7 +273,10 @@ impl Replicator {
         // the descriptor is signed: copied as it is, after the check
         let dbytes = src.get(layout::DESCRIPTOR).await?.context("descriptor vanished")?;
         self.copy(&src, &dst, layout::DESCRIPTOR, &sha256_hex(&dbytes), Some(dbytes), now).await?;
-        for k in src.list("holders/", None).await? {
+        // holder files and the tenant lists (sealed with the set's key, checked on restore)
+        let mut loose = src.list("holders/", None).await?;
+        loose.extend(src.list("tenants/", None).await?);
+        for k in loose {
             if dst.head(&k).await?.is_none() {
                 let data = src.get(&k).await?.with_context(|| format!("{k} listed but not found"))?;
                 rep.objects += self.copy(&src, &dst, &k, &sha256_hex(&data), Some(data), now).await? as usize;
