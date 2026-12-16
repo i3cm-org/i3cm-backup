@@ -225,8 +225,16 @@ pub struct SegmentScan {
     prev: String,
     header_seen: bool,
     cur: Option<Open>,
-    dec: zstd::stream::write::Decoder<'static, Vec<u8>>,
+    dec: zstd::stream::raw::Decoder<'static>,
+    /// Decompressed bytes not yet ended by a line end (at most one line).
+    pending: Vec<u8>,
+    out: Vec<u8>,
+    /// The most bytes held at once (decoded and pending; tests of the memory bound).
+    pub max_held: usize,
 }
+
+/// Decompressed bytes produced per step: a part of any size is decoded in steps of this many.
+const SCAN_STEP: usize = 128 << 10;
 
 type Sink<'s> = dyn FnMut(SegItem<'_>) -> Result<()> + Send + 's;
 
@@ -240,24 +248,52 @@ impl SegmentScan {
             prev: prev.to_string(),
             header_seen: false,
             cur: None,
-            dec: zstd::stream::write::Decoder::new(Vec::new())?,
+            dec: zstd::stream::raw::Decoder::new()?,
+            pending: vec![],
+            out: vec![0; SCAN_STEP],
+            max_held: 0,
         })
     }
 
-    /// Compressed bytes, in order.
+    /// Compressed bytes, in order. They are decoded in steps of at most [`SCAN_STEP`] bytes,
+    /// each split into lines at once: however well a part compresses, no more than a step and
+    /// one line are held.
     pub fn push(&mut self, packed: &[u8], f: &mut Sink<'_>) -> Result<()> {
-        use std::io::Write;
-        self.dec.write_all(packed).context("segment is not zstd")?;
-        self.dec.flush().context("segment is not zstd")?;
-        let buf = std::mem::take(self.dec.get_mut());
+        use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+        let mut input = InBuffer::around(packed);
+        loop {
+            let mut out = std::mem::take(&mut self.out);
+            let n = {
+                let mut ob = OutBuffer::around(&mut out[..]);
+                self.dec.run(&mut input, &mut ob).context("segment is not zstd")?;
+                ob.pos()
+            };
+            let res = self.take_lines(&out[..n], f);
+            self.out = out;
+            res?;
+            // all input taken and the decoder had room left: nothing more comes from this piece
+            if input.pos == packed.len() && n < SCAN_STEP {
+                return Ok(());
+            }
+        }
+    }
+
+    fn take_lines(&mut self, decoded: &[u8], f: &mut Sink<'_>) -> Result<()> {
+        self.max_held = self.max_held.max(decoded.len() + self.pending.len());
         let mut start = 0;
-        for (i, b) in buf.iter().enumerate() {
+        for (i, b) in decoded.iter().enumerate() {
             if *b == b'\n' {
-                self.line(&buf[start..i], f)?;
+                if self.pending.is_empty() {
+                    self.line(&decoded[start..i], f)?;
+                } else {
+                    let mut l = std::mem::take(&mut self.pending);
+                    l.extend_from_slice(&decoded[start..i]);
+                    self.line(&l, f)?;
+                }
                 start = i + 1;
             }
         }
-        self.dec.get_mut().extend_from_slice(&buf[start..]);
+        self.pending.extend_from_slice(&decoded[start..]);
         Ok(())
     }
 
@@ -329,9 +365,8 @@ impl SegmentScan {
 
     /// The end of the record: returns the hash of the last entry.
     pub fn finish(mut self, f: &mut Sink<'_>) -> Result<String> {
-        use std::io::Write;
-        self.dec.flush().context("segment is not zstd")?;
-        let rest = std::mem::take(self.dec.get_mut());
+        self.push(&[], f)?;
+        let rest = std::mem::take(&mut self.pending);
         if !rest.is_empty() {
             self.line(&rest, f)?;
         }
@@ -431,6 +466,43 @@ mod tests {
             assert_eq!(ends, es.iter().map(|e| e.hash()).collect::<Vec<_>>());
             assert_eq!(lines, es.iter().flat_map(|e| e.lines.clone()).collect::<Vec<_>>());
         }
+        // a segment that compresses very well is never held whole
+        let big: Vec<Entry> = {
+            let mut prev = ZERO.to_string();
+            (1..=3)
+                .map(|i| {
+                    let at = format!("2026-12-07T10:00:{i:02}.000001+00:00");
+                    let mut lines = vec![format!("{{\"seq\":{i},\"txn\":{{\"at\":\"{at}\",\"id\":{}}}}}", 1000 + i)];
+                    let pad = "a".repeat(1000);
+                    lines.extend((0..4000).map(|_| format!("{{\"seq\":{i},\"table\":\"t\",\"op\":\"opened\",\"row\":{{\"x\":\"{pad}\"}}}}")));
+                    let e = Entry {
+                        seq: i,
+                        txn: Value::from(1000 + i),
+                        at,
+                        prev: prev.clone(),
+                        lines,
+                    };
+                    prev = e.hash();
+                    e
+                })
+                .collect()
+        };
+        let plain = segment_plain("t-a", &big);
+        let packed = zstd::encode_all(&plain[..], 3).unwrap();
+        assert!(plain.len() > 100 * packed.len(), "{} from {}", plain.len(), packed.len());
+        let mut sc = SegmentScan::new(1, 3, ZERO).unwrap();
+        let mut n = 0usize;
+        sc.push(&packed, &mut |it| {
+            if let SegItem::Line { .. } = it {
+                n += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(sc.max_held <= (128 << 10) + 2048, "held {} bytes at once", sc.max_held);
+        assert_eq!(sc.finish(&mut |_| Ok(())).unwrap(), big[2].hash());
+        assert!(n > 10_000);
+
         // another predecessor, or a segment cut short, is refused
         let mut sc = SegmentScan::new(1, 5, &"f".repeat(64)).unwrap();
         assert!(sc.push(&packed, &mut |_| Ok(())).is_err());
