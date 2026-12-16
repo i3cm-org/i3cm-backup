@@ -40,13 +40,21 @@ One round:
    (whole records and records in parts), uploads left open by a crash are aborted, the set is
    opened or begun, keys of replaced sets are removed from the volume, and a new set is begun
    if the policy asks for one (section 4).
-3. Every tenant of every target is read, the largest lag first, up to `max_rows` rows. Only
-   complete transactions are taken; an answer with a gap or without its end line adds nothing.
-4. Collected entries are written by the flush rule of the target. Above `buffer_budget` (all
-   targets together) the largest collected chains are written at once.
+3. Every tenant of every target is read, the largest lag first, one answer of up to `max_rows`
+   rows (head lines included) per tenant and round. The answer starts one `seq` before the
+   position, so the transaction at the position can be compared with the stored anchor (its
+   `txn` id and commit time); when that transaction alone fills the answer, a second answer
+   follows from the position. Only complete transactions are taken; an answer with a gap or
+   without its end line adds nothing. When a tenant has more to read, the next round follows at
+   once, without waiting for `poll_interval`. `429 backup.too_many` on `changes` waits as told
+   and asks again; `403` raises `backup.source_denied` for the target; `401` ends the drone
+   after the round (exit 4).
+4. Collected entries are written by the flush rule of the target. When the collected entries of
+   all targets together exceed `buffer_budget`, the largest collected chains are written at
+   once, also in the middle of the round.
 5. Contents named by the written entries are fetched and written (section 5).
-6. A tenant list (when the tenants changed), the head state (when due) and the alerts follow;
-   the state is saved.
+6. A tenant list (when the tenants changed), the head state (after every write, otherwise when
+   due) and the alerts follow; the state is saved.
 
 ## 3. Entries, segments, manifests
 
@@ -56,9 +64,12 @@ kernel's lines byte for byte. Its hash is the SHA-256 of these bytes; the first 
 chain has `prev` = 64 zeros.
 
 A **segment** is a header line and a run of entries, zstd-compressed and sealed with the set's
-data key under a context that binds the chain pseudonym and the range. A transaction larger
-than `policy.flush.max_bytes` goes in a segment of its own; a segment larger than `inline_max`
-is written as a record in parts.
+data key under a context that binds the chain pseudonym and the range. A segment larger than
+`inline_max` is written as a record in parts. A transaction larger than
+`policy.flush.max_bytes` is not collected: from the row that crosses the limit on, it is
+compressed, sealed part by part and uploaded as a segment of its own while the answer is read.
+The upload is completed (after the entries collected before it) only when the answer is
+complete; an answer that breaks off aborts it, and nothing is visible on the target.
 
 A **manifest** names the segment, the contents written since the previous manifest
 (`blobs`) and the contents waived since then (`waived`), and chains to the previous manifest
@@ -102,7 +113,9 @@ locked again for `lock.days` from now. The drone goes through the set in a slow 
 1000 records per round, a new pass every quarter of `lock.days`). A refused renewal raises
 `backup.retention_error`, a warning, and an alarm once the earliest affected record has less
 than a quarter of `lock.days` left. A replaced or sealed set is no longer renewed; `retire-set`
-deletes it once its retention has passed. `replicate` renews running sets on the replica in the
+deletes it once its retention has passed. `replicate` copies descriptor, holder files, tenant
+lists, segments, contents and manifests up to the newest signed head state, and renews running
+sets on the replica in the
 same way.
 
 **Snapshot.** With `mode = "snapshot"` the drone fixes each tenant's highest `seq` in its first
@@ -117,7 +130,7 @@ A content row `opened` names an object, the SHA-256 and size of its content, and
 link. When the entry is written the content becomes pending. It is written once per set and
 chain under an HMAC name of chain and SHA-256 (a HEAD first: nothing is fetched twice), whole
 up to `inline_max`, otherwise in parts. Two targets of one drone share a fetched content within
-a round (up to `buffer_budget`).
+a round (contents up to `downloads` × `part_size`).
 
 - `policy.binaries.when`: `immediately` and `with_flush` send pending contents in the round
   their entry is written; `window` only inside the daily UTC window `policy.binaries.window`
@@ -125,7 +138,8 @@ a round (up to `buffer_budget`).
 - `429 backup.too_many` waits as told and asks again; `503 content.not_restored` tries again
   after `Retry-After`.
 - A content that is gone or differs from its row is **missing**. It is waived once a later
-  entry of the chain for the same object carries a `purge_log` row `redacted` or `purged`; a
+  entry of the chain for the same object carries a `purge_log` row `redacted` or `purged` (a
+  `purged` row waives its `target` and every id in `summary.ids`); a
   redaction with replacement content makes the replacement pending (fetched through the row's
   link, or the last link seen for the object). Waived contents are listed in the next manifest.
 - A content missing longer than `alerts.alarm`, or answered with `404 content.lost`, raises
@@ -270,8 +284,6 @@ fetched to, hash, complete, pending and waived objects, problems) and `shipper/c
 
 - Contents are fetched one after the other; `downloads` is checked but not yet used for
   parallel fetches.
-- A transaction above `flush.max_bytes` is collected whole before it is written in parts; it
-  is not streamed while being read.
-- The buffer budget is enforced after each round's reading, not during it.
-- Content shared between targets is fetched once per round only for contents up to
-  `inline_max`.
+- Content shared between targets is fetched once per round only up to `downloads` ×
+  `part_size`; larger contents are fetched once per target.
+- Webhook deliveries that fail are logged, not retried.
