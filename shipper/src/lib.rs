@@ -1,5 +1,6 @@
-//! i3cm-shipper: ships the i3cm backup journal, encrypted per set, to S3-compatible targets
-//! with Object Lock; replicates out of house; fetches for a restore.
+//! i3cm-shipper: the backup drone. It reads the kernel's routes for backup readers and ships
+//! every tenant's transactions, sealed per set, to S3-compatible targets with Object Lock;
+//! replicates out of house; fetches for a restore.
 
 pub mod alerts;
 pub mod config;

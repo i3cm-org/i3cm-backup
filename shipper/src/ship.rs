@@ -1,129 +1,30 @@
-//! One target: read the journal, seal it with the data key of the target's current set, write
-//! bases, segments, contents, manifests and signed head states, report watermarks back, raise
-//! alerts; start a new set when told to, or when the target has none.
+//! The drone: one round reads the tenant list once, then for every target and tenant the
+//! transactions after the target's own position, forms entries, collects them in memory and
+//! writes them, sealed with the data key of the target's set, as segments with manifests; then
+//! the tenant list of the set and a signed head state. Every target has its own position per
+//! tenant; one that fails does not hold up the others.
 
 use crate::alerts::{Alerter, alert};
-use crate::config::{Alerts, BinariesWhen, Policy, Replica, Target};
+use crate::config::{Alerts, Config, Policy, Replica, Target};
 use crate::crypto::{self, SetKey, SigningKey};
-use crate::journal::{Base, Entry, sha256_hex, verify_run};
-use crate::keys::Keys;
-use crate::layout::{
-    self, BasePlain, BlobRef, HeadChain, HeadsBody, HolderRef, KIND_ACK, KIND_HEADS, KIND_SET, Manifest, ObjRef, ReplicaAck, Scope, SegmentPlain, SetDescriptor, Signed,
-};
-use crate::source::{Ack, Head, Source, TargetReport};
-use crate::state::{Alert, ChainState, OldSet, StateFile, TargetState};
-use crate::store::{ObjectStore, Receipt, Sub};
+use crate::journal::{Anchor, Entry, sha256_hex};
+use crate::keys::{Keys, chain_of};
+use crate::layout::{self, BlobRef, HeadChain, HeadsBody, HolderRef, KIND_HEADS, KIND_SET, Manifest, ObjRef, PartRef, Scope, SetDescriptor, Signed, TenantList};
+use crate::source::{Line, Source, SourceError, Tenant, parse_line};
+use crate::state::{Alert, ChainState, OldSet, PendingContent, SetState, StateFile, TargetState};
+use crate::store::{Lock, ObjectStore, Receipt, Sub};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-const READ_BATCH: i64 = 256;
 /// At most this many segment times are kept per chain (replica lag).
 const SEG_TIMES_MAX: usize = 20_000;
 
-struct SegInfo {
-    first: i64,
-    last: i64,
-    last_entry: String,
-    last_committed: DateTime<Utc>,
-    epoch: i64,
-    obj: ObjRef,
-}
-
-/// Why a chain does not ship. `Fork` stops its acknowledgements: the instance must not clean up
-/// a journal that the target does not hold.
-#[derive(Debug)]
-enum ChainError {
-    Fork(String),
-    Other(anyhow::Error),
-}
-
-impl From<anyhow::Error> for ChainError {
-    fn from(e: anyhow::Error) -> Self {
-        ChainError::Other(e)
-    }
-}
-
-pub struct Shipper {
-    pub name: String,
-    pub mandatory: bool,
-    pub location: String,
-    pub avv: String,
-    pub policy: Policy,
-    pub target: Target,
-    /// The whole bucket (sets, probes).
-    pub root: Arc<dyn ObjectStore>,
-    /// The current set (below `sets/<set>/`); the root until a set is open.
-    pub store: Arc<dyn ObjectStore>,
-    set_key: Option<SetKey>,
-    pub source: Arc<dyn Source>,
-    pub keys: Arc<Keys>,
-    pub signer: Arc<SigningKey>,
-    pub instance: String,
-    pub alerts: Alerts,
-    pub heads_interval: Duration,
-    pub replicas: Vec<Replica>,
-    /// Public keys of the replicas (acknowledgements).
-    pub trusted_acks: Vec<String>,
-    /// Keys of the instance's head states (own key and earlier ones), to continue after a lost state.
-    pub trusted_heads: Vec<String>,
-    pub config_hash: String,
-    pub state_file: StateFile,
-    pub state: TargetState,
-    pub alerter: Alerter,
-    /// Chains reconciled with the target since start (or since their last error).
-    reconciled: BTreeSet<String>,
-    /// The target is used by this process only (held for the shipper's life).
-    _lock: std::fs::File,
-    /// Chains with a gap after what the old set holds, while a new set is started for it.
-    gapped: BTreeMap<String, i64>,
-    /// The gaps behind `gapped`, settled once the new set is written.
-    gap_ids: Vec<String>,
-    /// A gap that made this round start a new set (raised as an alert once).
-    gap_note: Option<String>,
-    /// Chains forked in the last pass (acknowledged as holding nothing).
-    forked: BTreeSet<String>,
-    /// Heads of the source in the last round.
-    source_heads: BTreeMap<String, Head>,
-    lock_checked: bool,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RoundReport {
-    /// A new set was started in this round.
-    pub new_set: Option<String>,
-    /// Why a new set was started on its own: a gap the kernel recorded.
-    pub gap: Option<String>,
-    pub bases: usize,
-    pub segments: usize,
-    pub blobs: usize,
-    pub heads: bool,
-    pub errors: Vec<String>,
-}
-
-/// Whether a chain can be shipped from this first entry on, without a base: it is entry 0, and
-/// not a genesis that stands for rows the journal does not hold (the genesis of an existing
-/// instance, or of a new epoch after a restore). Only a genesis marked
-/// `"empty": true` (a chain that starts without rows) or an ordinary first entry qualifies.
-pub fn starts_whole(e: &Entry) -> bool {
-    if e.seq != 0 {
-        return false;
-    }
-    // an erased or unreadable payload could hide a genesis: take a base rather than lose rows
-    e.events.iter().all(|ev| {
-        let Some(p) = ev.payload.as_ref().filter(|_| !ev.erased) else { return false };
-        match serde_json::from_slice::<serde_json::Value>(p) {
-            Ok(v) if v["fact"] == "genesis" => v["empty"] == serde_json::Value::Bool(true) && v.get("from").is_none(),
-            Ok(_) => true,
-            Err(_) => false,
-        }
-    })
-}
-
-fn gap_id(g: &crate::source::Gap) -> String {
-    format!("{}:{}", g.chain, g.from_seq)
+fn age(now: DateTime<Utc>, t: DateTime<Utc>) -> Duration {
+    (now - t).to_std().unwrap_or_default()
 }
 
 fn level(lag: Duration, a: &Alerts) -> Option<(&'static str, &'static str)> {
@@ -136,78 +37,37 @@ fn level(lag: Duration, a: &Alerts) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn age(now: DateTime<Utc>, t: DateTime<Utc>) -> Duration {
-    (now - t).to_std().unwrap_or_default()
+/// What does not change while a target is written: its configuration and the drone's.
+pub struct Env {
+    pub name: String,
+    pub target: Target,
+    pub policy: Policy,
+    pub signer: Arc<SigningKey>,
+    pub instance: String,
+    pub drone: String,
+    pub heads_interval: Duration,
+    pub alerts: Alerts,
+    pub replicas: Vec<Replica>,
+    pub trusted_acks: Vec<String>,
+    pub max_rows: i64,
+    /// An answer of `changes` stops at the next transaction once it holds this many bytes
+    /// (half the buffer budget): `max_rows` counts rows, not bytes.
+    pub answer_max: u64,
+    pub inline_max: u64,
+    pub part_size: u64,
+    pub snapshot: bool,
 }
 
-impl Shipper {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        target: &crate::config::Target,
-        root: Arc<dyn ObjectStore>,
-        source: Arc<dyn Source>,
-        keys: Arc<Keys>,
-        signer: Arc<SigningKey>,
-        cfg: &crate::config::Config,
-        config_hash: String,
-    ) -> Result<Shipper> {
-        target.validate_shipping().with_context(|| format!("target {}", target.name))?;
-        std::fs::create_dir_all(&cfg.state_dir)?;
-        let lock_path = cfg.state_dir.join(format!("target-{}.lock", target.name));
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
-        lock.try_lock()
-            .map_err(|_| anyhow::anyhow!("another process works on target {} ({} is locked)", target.name, lock_path.display()))?;
-        let state_file = StateFile::new(&cfg.state_dir, &target.name);
-        let state = state_file.load()?;
-        let mut trusted_heads = cfg.trusted_heads_keys.clone();
-        anyhow::ensure!(
-            !cfg.trusted_ack_keys.contains(&signer.public_hex()),
-            "the instance's signing key is listed in trusted_ack_keys; acknowledgements need keys of their own"
-        );
-        trusted_heads.push(signer.public_hex());
-        Ok(Shipper {
-            name: target.name.clone(),
-            mandatory: target.mandatory,
-            location: target.location.clone(),
-            avv: target.avv.clone(),
-            policy: target.policy.clone(),
-            target: target.clone(),
-            store: root.clone(),
-            root,
-            set_key: None,
-            source,
-            keys,
-            signer,
-            instance: cfg.instance.clone(),
-            alerts: cfg.alerts.clone(),
-            heads_interval: cfg.heads_interval,
-            replicas: cfg.replicas.iter().filter(|r| r.via == target.name).cloned().collect(),
-            trusted_acks: cfg.trusted_ack_keys.clone(),
-            trusted_heads,
-            config_hash,
-            state_file,
-            state,
-            alerter: Alerter::new(cfg.alerts.webhook.clone()),
-            reconciled: BTreeSet::new(),
-            forked: BTreeSet::new(),
-            gap_note: None,
-            gapped: BTreeMap::new(),
-            gap_ids: vec![],
-            _lock: lock,
-            source_heads: BTreeMap::new(),
-            lock_checked: false,
-        })
+impl Env {
+    pub fn lock(&self, now: DateTime<Utc>) -> Lock {
+        self.policy.retain_until(now)
     }
 
     /// Confirm a write: the object is there with the expected checksum and, where the target
     /// requires it, under retention. This is the target's acknowledgement.
-    async fn confirm(&self, r: &Receipt) -> Result<()> {
-        self.confirm_on(&*self.store, r).await
-    }
-
-    async fn confirm_on(&self, store: &dyn ObjectStore, r: &Receipt) -> Result<()> {
+    pub async fn confirm(&self, store: &dyn ObjectStore, r: &Receipt) -> Result<()> {
         let m = store.head(&r.key).await?.with_context(|| format!("{} not found right after writing", r.key))?;
-        if m.sha256.as_deref() != Some(r.sha256.as_str()) {
+        if m.checksum().as_deref() != Some(r.sha256.as_str()) || m.size != r.size {
             bail!("{}: target holds other content than written", r.key);
         }
         if self.policy.lock.require && self.policy.lock.days > 0 && m.retain_until.is_none() {
@@ -216,53 +76,537 @@ impl Shipper {
         Ok(())
     }
 
-    async fn put(&self, key: &str, data: Vec<u8>, now: DateTime<Utc>) -> Result<Receipt> {
-        let r = self.store.put(key, data, self.policy.retain_until(now)).await?;
-        self.confirm(&r).await?;
+    pub async fn put(&self, store: &dyn ObjectStore, key: &str, data: Vec<u8>, now: DateTime<Utc>) -> Result<Receipt> {
+        let r = store.put(key, data, self.lock(now)).await?;
+        self.confirm(store, &r).await?;
         Ok(r)
     }
 
-    /// The source's entry at `seq`, if it still holds it.
-    async fn source_entry(&self, chain: &str, seq: i64) -> Result<Option<Entry>> {
-        Ok(self.source.read(chain, seq - 1, 1).await?.into_iter().next().filter(|e| e.seq == seq))
+    /// Write sealed parts as one record in parts; the record is only completed when `check`
+    /// passes, else the upload is aborted and nothing is visible.
+    pub async fn put_parts(&self, store: &dyn ObjectStore, key: &str, parts: Vec<Vec<u8>>, now: DateTime<Utc>) -> Result<Receipt> {
+        let upload = store.multipart_start(key, self.lock(now)).await?;
+        let mut done = vec![];
+        for (i, p) in parts.into_iter().enumerate() {
+            match store.multipart_part(key, &upload, i as u32 + 1, p).await {
+                Ok(u) => done.push(u),
+                Err(e) => {
+                    let _ = store.multipart_abort(key, &upload).await;
+                    return Err(e);
+                }
+            }
+        }
+        let r = match store.multipart_complete(key, &upload, &done).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = store.multipart_abort(key, &upload).await;
+                return Err(e);
+            }
+        };
+        self.confirm(store, &r).await?;
+        Ok(r)
+    }
+
+    fn time(&self, t: DateTime<Utc>) -> DateTime<Utc> {
+        if self.policy.round_times { layout::round_minute(t) } else { t }
+    }
+}
+
+/// Why a chain did not move on in this round.
+#[derive(Debug)]
+pub enum ChainError {
+    /// The answer left out a seq (`backup.source_gap`); nothing of it was written.
+    Gap(String),
+    /// The source was rolled back or numbered anew (`backup.source_rewound`).
+    Rewound(String),
+    /// The answer ended without its end line; asked again next round.
+    Incomplete,
+    /// `backup.tenant_unknown`: purged or out of the scope; the tenant list decides.
+    Unknown,
+    Source(SourceError),
+    /// The target holds what does not follow the known state.
+    Fork(String),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for ChainError {
+    fn from(e: anyhow::Error) -> Self {
+        ChainError::Other(e)
+    }
+}
+
+impl From<SourceError> for ChainError {
+    fn from(e: SourceError) -> Self {
+        match e {
+            SourceError::TenantUnknown => ChainError::Unknown,
+            SourceError::AfterInvalid => ChainError::Rewound("the position lies beyond the tenant's highest seq (backup.after_invalid)".into()),
+            e => ChainError::Source(e),
+        }
+    }
+}
+
+/// Contents fetched in this round, by SHA-256, so a second target does not fetch them again
+/// (records up to `inline_max`; at most `cap` bytes).
+#[derive(Default)]
+pub struct ContentCache {
+    data: BTreeMap<String, Arc<Vec<u8>>>,
+    bytes: u64,
+    cap: u64,
+}
+
+impl ContentCache {
+    pub fn new(cap: u64) -> ContentCache {
+        ContentCache { cap, ..Default::default() }
+    }
+    fn get(&self, sha: &str) -> Option<Arc<Vec<u8>>> {
+        self.data.get(sha).cloned()
+    }
+    fn put(&mut self, sha: &str, d: &Arc<Vec<u8>>) {
+        if self.bytes + d.len() as u64 <= self.cap && !self.data.contains_key(sha) {
+            self.bytes += d.len() as u64;
+            self.data.insert(sha.into(), d.clone());
+        }
+    }
+}
+
+/// Fetch a content (or a range of it); `backup.too_many` waits as told and asks again.
+async fn fetch_content(source: &dyn Source, link: &str, range: Option<(u64, u64)>, max: u64) -> Result<Vec<u8>, SourceError> {
+    let mut tries = 0;
+    loop {
+        match source.content(link, range, max).await {
+            Err(SourceError::TooMany(d)) if tries < 30 => {
+                tries += 1;
+                tokio::time::sleep(d.min(Duration::from_secs(60)).max(Duration::from_millis(50))).await;
+            }
+            x => return x,
+        }
+    }
+}
+
+/// Ask for an answer of `changes`; `backup.too_many` waits as told and asks again (no alert).
+async fn changes_waiting(source: &dyn Source, tenant: &str, after: i64, max_rows: i64) -> Result<Box<dyn crate::source::Lines>, SourceError> {
+    let mut tries = 0;
+    loop {
+        match source.changes(tenant, after, max_rows).await {
+            Err(SourceError::TooMany(d)) if tries < 30 => {
+                tries += 1;
+                tokio::time::sleep(d.min(Duration::from_secs(60)).max(Duration::from_millis(50))).await;
+            }
+            x => return x,
+        }
+    }
+}
+
+/// What a row means for the contents of a chain.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    /// A content row that opens: its bytes are to be fetched.
+    Content { object: String, sha256: String, size: u64, link: String },
+    /// An object was redacted: earlier contents are waived; a replacement may come.
+    Redacted {
+        object: String,
+        replacement: Option<(String, u64, Option<String>)>,
+    },
+    /// Objects were removed for good (the target and every id the purge took with it): their
+    /// earlier contents are waived.
+    Purged { objects: Vec<String> },
+    /// A content row or purge log row that cannot be read: `complete` stops before it.
+    Unreadable(String),
+}
+
+/// The effect of one line of `changes`, if it has one (only content rows and the purge log).
+/// A row of these tables that cannot be read is [`Effect::Unreadable`], never passed over.
+pub fn effect_of(line: &str) -> Option<Effect> {
+    // a cheap test first that does not depend on how the line is written
+    if !line.contains("content") && !line.contains("purge_log") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let row = &v["row"];
+    let (table, op) = (v["table"].as_str()?, v["op"].as_str().unwrap_or_default());
+    let bad = |what: &str| Some(Effect::Unreadable(format!("a {table} row ({op}) without {what}")));
+    match (table, op) {
+        ("content", "opened") => {
+            let (Some(object), Some(sha256)) = (row["objectId"].as_str(), row["sha256"].as_str()) else {
+                return bad("objectId or sha256");
+            };
+            let Some(size) = row["size"].as_u64() else { return bad("a size") };
+            Some(Effect::Content {
+                object: object.into(),
+                sha256: sha256.into(),
+                size,
+                link: v["download"].as_str().unwrap_or_default().into(),
+            })
+        }
+        ("purge_log", "redacted") => {
+            let Some(target) = row["target"].as_str() else { return bad("a target") };
+            let c = &row["summary"]["values"]["content"];
+            let replacement = match (c["sha256"].as_str(), c["size"].as_u64()) {
+                (Some(s), Some(n)) => Some((s.to_string(), n, v["download"].as_str().map(String::from))),
+                (None, None) => None,
+                _ => return bad("a whole replacement content"),
+            };
+            Some(Effect::Redacted {
+                object: target.into(),
+                replacement,
+            })
+        }
+        ("purge_log", "purged") => {
+            let mut objects: Vec<String> = row["summary"]["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+            if let Some(t) = row["target"].as_str()
+                && !objects.iter().any(|o| o == t)
+            {
+                objects.push(t.into());
+            }
+            if objects.is_empty() {
+                return bad("a target");
+            }
+            Some(Effect::Purged { objects })
+        }
+        ("content", _) | ("purge_log", _) => None,
+        _ => None,
+    }
+}
+
+/// Register the effects of entries that are now on the target: contents to fetch, waivers,
+/// replacements, the last link per object.
+fn apply_effects(ch: &mut ChainState, links: &mut BTreeMap<(String, String), String>, key: &SetKey, tenant: &str, effects: Vec<(i64, DateTime<Utc>, Effect)>) {
+    let chain = chain_of(tenant);
+    let waive = |ch: &mut ChainState, object: &str, before: i64| {
+        let (gone, keep): (Vec<PendingContent>, Vec<PendingContent>) = std::mem::take(&mut ch.contents).into_iter().partition(|c| c.object == object && c.seq < before);
+        ch.contents = keep;
+        for c in gone {
+            let name = key.blob_name(&chain, &c.sha256);
+            if !ch.unlisted.contains_key(&name) {
+                ch.waived.insert(name);
+            }
+        }
+    };
+    for (seq, at, e) in effects {
+        match e {
+            Effect::Content { object, sha256, size, link } => {
+                if !link.is_empty() {
+                    links.insert((tenant.into(), object.clone()), link.clone());
+                }
+                if ch.unlisted.contains_key(&key.blob_name(&chain, &sha256)) || ch.contents.iter().any(|c| c.object == object && c.sha256 == sha256) {
+                    continue;
+                }
+                ch.contents.push(PendingContent {
+                    object,
+                    sha256,
+                    size,
+                    link,
+                    seq,
+                    at,
+                    missing_since: None,
+                    lost: false,
+                    retry_at: None,
+                });
+            }
+            Effect::Redacted { object, replacement } => {
+                ch.redacted += 1;
+                waive(ch, &object, seq);
+                if let Some((sha256, size, link)) = replacement {
+                    // the row names no address: the last link seen of the object leads to the new bytes
+                    let link = link.or_else(|| links.get(&(tenant.to_string(), object.clone())).cloned()).unwrap_or_default();
+                    ch.contents.push(PendingContent {
+                        object,
+                        sha256,
+                        size,
+                        link,
+                        seq,
+                        at,
+                        missing_since: None,
+                        lost: false,
+                        retry_at: None,
+                    });
+                }
+            }
+            Effect::Purged { objects } => {
+                ch.purged += 1;
+                for object in objects {
+                    waive(ch, &object, seq);
+                }
+            }
+            Effect::Unreadable(detail) => {
+                ch.unreadable.insert(seq, detail);
+            }
+        }
+    }
+}
+
+fn effects_of(entries: &[Entry], now: DateTime<Utc>) -> Vec<(i64, DateTime<Utc>, Effect)> {
+    let mut out = vec![];
+    for e in entries {
+        let at = e.time().unwrap_or(now);
+        for l in &e.lines {
+            if let Some(x) = effect_of(l) {
+                out.push((e.seq, at, x));
+            }
+        }
+    }
+    out
+}
+
+/// A transaction above `policy.flush.max_bytes`, written while it is read: one entry in a
+/// segment of its own, a record in parts. The plaintext is compressed as it comes, each part is
+/// sealed alone (its context names the part and whether it is the last) and uploaded; one part
+/// is held back until it is known whether another follows. The upload is completed only when the
+/// answer is complete; otherwise it is aborted and nothing is visible on the target.
+struct Streaming {
+    seq: i64,
+    txn: Value,
+    at: String,
+    store: Arc<dyn ObjectStore>,
+    key: SetKey,
+    seg: String,
+    part_size: usize,
+    lock: Lock,
+    upload: Option<String>,
+    enc: Option<zstd::stream::write::Encoder<'static, Vec<u8>>>,
+    held: Option<Vec<u8>>,
+    done: Vec<crate::store::Uploaded>,
+    hasher: Option<crate::journal::EntryHasher>,
+    hash: String,
+    effects: Vec<Effect>,
+}
+
+impl Streaming {
+    #[allow(clippy::too_many_arguments)]
+    fn new(live: &Live, env: &Env, tenant: &str, seq: i64, txn: Value, at: String, prev: &str, now: DateTime<Utc>) -> Result<Streaming> {
+        use std::io::Write;
+        let header = crate::journal::entry_header(seq, &txn, &at, prev);
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 3)?;
+        enc.write_all(crate::journal::segment_header(&chain_of(tenant), seq, seq).as_bytes())?;
+        enc.write_all(b"\n")?;
+        enc.write_all(header.as_bytes())?;
+        enc.write_all(b"\n")?;
+        Ok(Streaming {
+            seq,
+            txn,
+            at,
+            store: live.store.clone(),
+            key: live.key.clone(),
+            seg: layout::seg_key(&live.key.pseudonym(&chain_of(tenant)), seq, seq, &crypto::random_key_hex()[..8]),
+            part_size: env.part_size.max(1) as usize,
+            lock: env.lock(now),
+            upload: None,
+            enc: Some(enc),
+            held: None,
+            done: vec![],
+            hasher: Some(crate::journal::EntryHasher::new(&header)),
+            hash: String::new(),
+            effects: vec![],
+        })
+    }
+
+    async fn line(&mut self, l: &str) -> Result<()> {
+        use std::io::Write;
+        if let Some(h) = self.hasher.as_mut() {
+            h.line(l);
+        }
+        if let Some(e) = effect_of(l) {
+            self.effects.push(e);
+        }
+        let enc = self.enc.as_mut().context("segment already finished")?;
+        enc.write_all(l.as_bytes())?;
+        enc.write_all(b"\n")?;
+        let mut full = vec![];
+        while enc.get_ref().len() >= self.part_size {
+            let rest = enc.get_mut().split_off(self.part_size);
+            full.push(std::mem::replace(enc.get_mut(), rest));
+        }
+        for chunk in full {
+            self.push(chunk).await?;
+        }
+        Ok(())
+    }
+
+    /// Hold `chunk`; the one held before goes as a part that is not the last.
+    async fn push(&mut self, chunk: Vec<u8>) -> Result<()> {
+        if let Some(prev) = self.held.replace(chunk) {
+            self.upload_part(prev, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn upload_part(&mut self, plain: Vec<u8>, last: bool) -> Result<()> {
+        if self.upload.is_none() {
+            self.upload = Some(self.store.multipart_start(&self.seg, self.lock).await?);
+        }
+        let n = self.done.len() as u32 + 1;
+        let sealed = self.key.seal(&layout::part_context(&self.seg, n, last), &plain)?;
+        drop(plain);
+        let up = self.upload.clone().expect("started");
+        let u = self.store.multipart_part(&self.seg, &up, n, sealed).await?;
+        self.done.push(u);
+        Ok(())
+    }
+
+    /// The transaction is complete: the last parts go; the upload stays open until `commit`.
+    async fn finish(&mut self) -> Result<()> {
+        let enc = self.enc.take().context("segment already finished")?;
+        let mut rest = enc.finish()?;
+        while rest.len() > self.part_size {
+            let tail = rest.split_off(self.part_size);
+            self.push(std::mem::replace(&mut rest, tail)).await?;
+        }
+        self.push(rest).await?;
+        if let Some(last) = self.held.take() {
+            self.upload_part(last, true).await?;
+        }
+        self.hash = self.hasher.take().context("segment already finished")?.finish();
+        Ok(())
+    }
+
+    /// Complete the record (put only new) and confirm it.
+    async fn commit(&mut self, env: &Env) -> Result<ObjRef> {
+        let up = self.upload.take().context("no upload")?;
+        let r = match self.store.multipart_complete(&self.seg, &up, &self.done).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self.store.multipart_abort(&self.seg, &up).await;
+                return Err(e);
+            }
+        };
+        env.confirm(&*self.store, &r).await?;
+        Ok(ObjRef {
+            key: self.seg.clone(),
+            size: r.size,
+            sha256: None,
+            parts: self.done.iter().map(|u| u.part.clone()).collect(),
+        })
+    }
+
+    async fn abort(&mut self) {
+        if let Some(up) = self.upload.take() {
+            let _ = self.store.multipart_abort(&self.seg, &up).await;
+        }
+    }
+
+    fn anchor(&self) -> Anchor {
+        Anchor {
+            txn: self.txn.clone(),
+            at: self.at.clone(),
+        }
+    }
+}
+
+/// What one answer of `changes` gave, in order: entries to collect, and transactions already
+/// written in parts that wait for their manifest.
+enum Item {
+    Small(Entry, u64),
+    Big(Box<Streaming>),
+}
+
+/// Entries read but not yet written, of one chain.
+#[derive(Debug, Default)]
+struct Collected {
+    entries: Vec<Entry>,
+    /// Bytes of each entry, and in all.
+    sizes: Vec<u64>,
+    bytes: u64,
+    /// Last seq read, its head and its entry's hash.
+    read_to: i64,
+    anchor: Option<Anchor>,
+    hash: String,
+}
+
+impl Collected {
+    fn first_at(&self) -> Option<DateTime<Utc>> {
+        self.entries.first().and_then(|e| e.time())
+    }
+}
+
+/// A set being written: its state, key and store, and what is collected for it.
+pub struct Live {
+    pub st: SetState,
+    pub key: SetKey,
+    pub store: Arc<dyn ObjectStore>,
+    collected: BTreeMap<String, Collected>,
+    /// Chains whose manifests were checked against the target since start.
+    reconciled: BTreeSet<String>,
+    /// A head state is due in this round (a chain closed, the tenant list changed, the set began).
+    heads_due: bool,
+    /// Alerts of this round, by chain.
+    events: Vec<(String, &'static str, &'static str, String)>,
+    /// The last link seen per tenant and object.
+    pub links: BTreeMap<(String, String), String>,
+    /// What this round did.
+    pub segments: usize,
+    pub contents: usize,
+    /// A chain has more to read than this round's answer held.
+    behind: bool,
+    /// Something was read in this round.
+    read_any: bool,
+    /// The newest head state on the target was looked at since start.
+    heads_checked: bool,
+    /// The kernel refused the token (also after reading the file again): the drone ends.
+    unauthorized: bool,
+}
+
+impl Live {
+    fn new(st: SetState, key: SetKey, root: &Arc<dyn ObjectStore>) -> Live {
+        Live {
+            store: Arc::new(Sub::new(root.clone(), layout::set_prefix(&st.set))),
+            st,
+            key,
+            collected: BTreeMap::new(),
+            reconciled: BTreeSet::new(),
+            heads_due: false,
+            events: vec![],
+            links: BTreeMap::new(),
+            segments: 0,
+            contents: 0,
+            behind: false,
+            read_any: false,
+            heads_checked: false,
+            unauthorized: false,
+        }
+    }
+
+    pub fn collected_bytes(&self) -> u64 {
+        self.collected.values().map(|c| c.bytes).sum()
+    }
+
+    fn chain(&mut self, tenant: &str) -> &mut ChainState {
+        let p = self.key.pseudonym(&chain_of(tenant));
+        self.st.chains.entry(tenant.into()).or_insert_with(|| ChainState::new(p))
+    }
+
+    fn event(&mut self, tenant: &str, id: &'static str, lvl: &'static str, detail: String) {
+        self.events.push((tenant.into(), id, lvl, detail));
     }
 
     /// Adopt manifests on the target the state does not know yet (a crash after writing, a lost
-    /// state), so the shipper never writes a second manifest for the same position. A manifest is
-    /// adopted only if it agrees with the source: within its head, and with the source's hash of
-    /// its last entry where the source still holds it.
-    async fn reconcile(&mut self, h: &Head) -> Result<(), ChainError> {
-        let chain = h.chain.as_str();
-        let p = self.sk()?.pseudonym(chain);
-        let st = self.state.chains.entry(chain.into()).or_insert_with(|| ChainState::new(p.clone())).clone();
-        let mut st = st;
+    /// state), so the shipper never writes a second manifest for the same position; and take the
+    /// anchor from the last entry of the last segment.
+    async fn reconcile(&mut self, tenant: &str) -> Result<(), ChainError> {
+        let mut st = self.chain(tenant).clone();
+        let p = st.pseudonym.clone();
         let keys = self.store.list(&layout::manifest_prefix(&p), st.last_manifest_key.as_deref()).await?;
-        let mut adopted = vec![];
+        // segments with the hash of the entry before each
+        let mut segs: Vec<(i64, i64, ObjRef, String)> = vec![];
         let mut listed: BTreeSet<String> = BTreeSet::new();
+        let mut adopted = 0;
         for k in keys {
             let bytes = self.store.get(&k).await?.with_context(|| format!("{k} listed but not found"))?;
             let m = Manifest::parse(&bytes).with_context(|| k.clone())?;
             m.follows(&st.last_manifest, st.shipped_seq, &st.shipped_hash)
-                .map_err(|e| ChainError::Fork(format!("target {} holds {k}, which does not follow the known state: {e:#}", self.name)))?;
-            if m.last > h.seq {
-                return Err(ChainError::Fork(format!(
-                    "target {} holds {k} beyond the source's head {} (restored source?)",
-                    self.name, h.seq
-                )));
-            }
-            if m.count > 0
-                && let Some(e) = self.source_entry(chain, m.last).await?
-                && e.hash != m.last_entry
-            {
-                return Err(ChainError::Fork(format!("target {} holds {k}, whose last entry differs from the source", self.name)));
-            }
+                .map_err(|e| ChainError::Fork(format!("the target holds {k}, which does not follow the known state: {e:#}")))?;
             for b in &m.blobs {
                 st.unlisted.remove(&b.name);
                 listed.insert(b.name.clone());
             }
+            for w in &m.waived {
+                st.waived.remove(w);
+                listed.insert(w.clone());
+            }
             if m.count > 0 {
-                adopted.push((m.first, m.last));
                 st.late_n = 0;
+                if let Some(o) = m.segment.clone() {
+                    segs.push((m.first, m.last, o, st.shipped_hash.clone()));
+                }
             } else {
                 st.late_n = layout::manifest_k(&k);
             }
@@ -270,387 +614,471 @@ impl Shipper {
             st.shipped_hash = m.last_entry.clone();
             st.last_manifest = layout::manifest_hash(&bytes);
             st.last_manifest_key = Some(k.clone());
-            st.epoch = m.epoch;
+            adopted += 1;
         }
-        self.state.chains.insert(chain.into(), st);
-        if !adopted.is_empty() {
-            tracing::info!(target = %self.name, chain, "adopted {} manifests from the target", adopted.len());
-            // contents of adopted entries the source still holds: check they are there
-            let (first, last) = (adopted[0].0, adopted.last().expect("one").1);
-            let sk = self.sk()?.clone();
-            let mut after = first - 1;
-            loop {
-                let batch = self.source.read(chain, after, READ_BATCH).await?;
-                let Some(l) = batch.last().map(|e| e.seq) else { break };
-                for e in batch.iter().filter(|e| e.seq <= last) {
-                    let erased = e.events.iter().any(|x| x.erased);
-                    for r in e.verify(&e.prev)?.refs {
-                        let name = sk.blob_name(chain, &r);
-                        match self.store.head(&layout::blob_key(&p, &name)).await? {
-                            None if !erased => {
-                                let st = self.state.chains.get_mut(chain).expect("present");
-                                st.pending_blobs.entry(e.seq).or_insert_with(|| (e.committed_at, vec![])).1.push(r);
-                            }
-                            // written but listed in no manifest seen (sent late before the state
-                            // was lost): list it again, so replicas copy it
-                            Some(meta) if !listed.contains(&name) => {
-                                let st = self.state.chains.get_mut(chain).expect("present");
-                                let sha256 = meta.sha256.context("content without sha256 mark")?;
-                                st.unlisted.insert(
-                                    name.clone(),
-                                    BlobRef {
-                                        name: name.clone(),
-                                        size: meta.size,
-                                        sha256,
-                                    },
-                                );
-                                st.late = true;
-                            }
-                            _ => {}
+        // what the adopted segments mean for contents (the state that knew it was lost), read
+        // line by line; the last one gives the anchor
+        let chain = chain_of(tenant);
+        let now = Utc::now();
+        let n = segs.len();
+        for (i, (first, last, seg, prev)) in segs.iter().enumerate() {
+            let mut effects: Vec<(i64, DateTime<Utc>, Effect)> = vec![];
+            let mut cur_at = now;
+            let mut anchor: Option<Anchor> = None;
+            let hash = scan_segment(&*self.store, &self.key, &p, *first, *last, seg, prev, &mut |it| {
+                match it {
+                    crate::journal::SegItem::Begin { txn, at, .. } => {
+                        cur_at = crate::journal::parse_time(at).unwrap_or(now);
+                        anchor = Some(Anchor {
+                            txn: txn.clone(),
+                            at: at.to_string(),
+                        });
+                    }
+                    crate::journal::SegItem::Line { seq, line } => {
+                        if let Some(e) = effect_of(line) {
+                            effects.push((seq, cur_at, e));
                         }
                     }
+                    crate::journal::SegItem::End { .. } => {}
                 }
-                if l >= last {
-                    break;
+                Ok(())
+            })
+            .await?;
+            let mut links = std::mem::take(&mut self.links);
+            apply_effects(&mut st, &mut links, &self.key, tenant, effects);
+            self.links = links;
+            if i + 1 == n {
+                if *last != st.shipped_seq || hash != st.shipped_hash {
+                    return Err(ChainError::Fork("the last segment does not end at its manifest".into()));
                 }
-                after = l;
+                st.anchor = anchor;
+                tracing::info!(set = %self.st.set, tenant, "adopted {adopted} manifests from the target");
             }
         }
-        let st = self.state.chains.get_mut(chain).expect("present");
-        st.listed_complete = st.listed_complete.max(if st.unlisted.is_empty() { st.complete_seq() } else { -1 });
-        self.reconciled.insert(chain.into());
+        if !listed.is_empty() {
+            let key = self.key.clone();
+            st.contents.retain(|c| !listed.contains(&key.blob_name(&chain, &c.sha256)));
+            st.waived.retain(|w| !listed.contains(w));
+        }
+        st.listed_complete = st.listed_complete.max(if st.unlisted.is_empty() { st.complete_seq() } else { 0 });
+        self.st.chains.insert(tenant.into(), st);
+        self.reconciled.insert(tenant.into());
         Ok(())
     }
 
-    /// Write one content if it is not on the target yet. `Ok(false)`: the source does not have it.
-    async fn ship_blob(&mut self, chain: &str, keys: &SetKey, sha: &str, now: DateTime<Utc>) -> Result<bool> {
-        let st = self.state.chains.get(chain).expect("present");
-        let p = st.pseudonym.clone();
-        let name = keys.blob_name(chain, sha);
-        if st.unlisted.contains_key(&name) {
-            return Ok(true);
+    /// Read what is new of one tenant: after the position, starting one seq before it so the
+    /// first transaction can be compared with the anchor. Complete transactions only; an answer
+    /// without its end line or with a gap adds nothing. A transaction above `flush.max_bytes`
+    /// is written in parts while it is read, and gets its manifest once the answer is complete.
+    async fn read(&mut self, env: &Env, source: &dyn Source, t: &Tenant, limit: Option<i64>, now: DateTime<Utc>) -> Result<bool, ChainError> {
+        let tenant = t.id.as_str();
+        let ch = self.st.chains.get(tenant).expect("chain exists").clone();
+        let (pos, anchor, prev) = match self.collected.get(tenant) {
+            Some(c) => (c.read_to, c.anchor.clone(), c.hash.clone()),
+            None => (ch.shipped_seq, ch.anchor.clone(), ch.shipped_hash.clone()),
+        };
+        if t.seq < pos {
+            return Err(ChainError::Rewound(format!("the tenant's highest seq {} lies below the position {pos}", t.seq)));
         }
-        let key = layout::blob_key(&p, &name);
-        let bref = if let Some(m) = self.store.head(&key).await? {
-            BlobRef {
-                name: name.clone(),
-                size: m.size,
-                sha256: m.sha256.context("content without sha256 mark")?,
-            }
-        } else {
-            let Some(data) = self.source.blob(sha).await? else { return Ok(false) };
-            if sha256_hex(&data) != sha {
-                bail!("content {sha} in the source does not match its name");
-            }
-            let ct = keys.seal(&layout::blob_context(&p, &name), &data)?;
-            let r = self.put(&key, ct, now).await?;
-            BlobRef {
-                name: name.clone(),
-                size: r.size,
-                sha256: r.sha256,
+        let highest = limit.map_or(t.seq, |l| l.min(t.seq));
+        if pos >= highest {
+            self.chain(tenant).unread_at = None;
+            return Ok(false);
+        }
+        let mut items: Vec<Item> = vec![];
+        let mut big: Option<Box<Streaming>> = None;
+        let read = self.read_answers(env, source, tenant, (pos, &anchor, prev), limit, now, &mut items, &mut big).await;
+        let end = match read {
+            Ok(end) => end,
+            Err(e) => {
+                if let Some(b) = big.as_mut() {
+                    b.abort().await;
+                }
+                for i in items.iter_mut() {
+                    if let Item::Big(b) = i {
+                        b.abort().await;
+                    }
+                }
+                return Err(e);
             }
         };
-        self.state.chains.get_mut(chain).expect("present").unlisted.insert(name, bref);
-        Ok(true)
+        let last_read = items.last().map(|i| match i {
+            Item::Small(e, _) => e.seq,
+            Item::Big(b) => b.seq,
+        });
+        let more = end.is_some_and(|e| e.1) || last_read.unwrap_or(pos) < highest;
+        let mut rest = items.into_iter();
+        while let Some(item) = rest.next() {
+            match item {
+                Item::Small(e, n) => {
+                    let c = self.collected.entry(tenant.into()).or_default();
+                    c.bytes += n;
+                    c.sizes.push(n);
+                    c.read_to = e.seq;
+                    c.anchor = Some(e.anchor());
+                    c.hash = e.hash();
+                    c.entries.push(e);
+                }
+                Item::Big(mut b) => {
+                    if let Err(e) = self.write_big(env, tenant, &mut b, now).await {
+                        b.abort().await;
+                        for i in rest.by_ref() {
+                            if let Item::Big(mut b) = i {
+                                b.abort().await;
+                            }
+                        }
+                        return Err(ChainError::Other(e));
+                    }
+                }
+            }
+        }
+        let last_at = self
+            .collected
+            .get(tenant)
+            .and_then(|c| c.entries.last())
+            .and_then(|e| e.time())
+            .or_else(|| self.chain_time(tenant));
+        self.chain(tenant).unread_at = if more { last_at } else { None };
+        self.read_any |= last_read.is_some();
+        Ok(more && last_read.is_some())
     }
 
-    /// Ship the contents an entry refers to now, or note them as pending. Content missing in the
-    /// source of an entry with erased events is gone on purpose and waived (the format binds refs
-    /// to the entry, not to a single event).
-    async fn contents_of(&mut self, chain: &str, keys: &SetKey, e: &Entry, send: bool, now: DateTime<Utc>) -> Result<usize> {
-        let refs = e.body()?.refs;
-        let erased = e.events.iter().any(|x| x.erased);
-        let mut sent = 0;
-        let mut pending = vec![];
-        for r in refs {
-            if send {
-                if self.ship_blob(chain, keys, &r, now).await? {
-                    sent += 1;
-                    continue;
-                }
-                if erased {
-                    continue;
-                }
-            }
-            pending.push(r);
-        }
-        let st = self.state.chains.get_mut(chain).expect("present");
-        if pending.is_empty() {
-            st.pending_blobs.remove(&e.seq);
-        } else {
-            st.pending_blobs.insert(e.seq, (e.committed_at, pending));
-        }
-        Ok(sent)
+    /// Commit time of the transaction at the position of a chain, if known.
+    fn chain_time(&self, tenant: &str) -> Option<DateTime<Utc>> {
+        self.st.chains.get(tenant)?.anchor.as_ref().and_then(|a| crate::journal::parse_time(&a.at))
     }
 
-    async fn ship_chain(&mut self, h: &Head, now: DateTime<Utc>, force: bool, rep: &mut RoundReport) -> Result<(), ChainError> {
-        let keys = self.sk()?.clone();
-        if !self.reconciled.contains(&h.chain) {
-            self.reconcile(h).await?;
+    /// The answers of one read: the first from one seq before the position (anchor), a second
+    /// after the position when the transaction at the position alone filled the first. Returns
+    /// the end line, or `None` when the snapshot point was passed.
+    #[allow(clippy::too_many_arguments, unused_assignments)]
+    async fn read_answers(
+        &mut self,
+        env: &Env,
+        source: &dyn Source,
+        tenant: &str,
+        (pos, anchor, mut prev): (i64, &Option<Anchor>, String),
+        limit: Option<i64>,
+        now: DateTime<Utc>,
+        items: &mut Vec<Item>,
+        big: &mut Option<Box<Streaming>>,
+    ) -> Result<Option<(i64, bool)>, ChainError> {
+        struct Txn {
+            seq: i64,
+            txn: Value,
+            at: String,
+            lines: Vec<String>,
+            bytes: u64,
         }
-        // a chain new in this set starts from genesis if the source still holds it from there,
-        // else from a base
-        {
-            let st = &self.state.chains[&h.chain];
-            if st.shipped_seq < 0 && st.last_manifest == layout::ZERO {
-                let first = self.source.read(&h.chain, -1, 1).await?.into_iter().next();
-                let from_genesis = first.as_ref().is_some_and(starts_whole);
-                let first = first.map(|e| e.seq);
-                if !from_genesis {
-                    let Some(mut bs) = self.source.base_cut(std::slice::from_ref(&h.chain)).await? else {
-                        return Err(anyhow::anyhow!("the journal of {} starts at {first:?} and the source makes no base", h.chain).into());
-                    };
-                    let b = bs.pop().with_context(|| format!("the source made no base of {}", h.chain))?;
-                    self.write_base(&b, now).await?;
-                    rep.bases += 1;
-                }
-            }
-        }
-        // the source must still be the one the target holds: a restored or rewritten source is a
-        // fork, which ships nothing and acknowledges nothing until an operator decides
-        {
-            let st = &self.state.chains[&h.chain];
-            if st.shipped_seq > h.seq {
-                return Err(ChainError::Fork(format!(
-                    "source head {} of {} is behind the target ({}): restored source?",
-                    h.seq, h.chain, st.shipped_seq
-                )));
-            }
-            if st.shipped_seq >= 0
-                && let Some(e) = self.source_entry(&h.chain, st.shipped_seq).await?
-                && e.hash != st.shipped_hash
-            {
-                return Err(ChainError::Fork(format!(
-                    "entry {}#{} in the source differs from the one on the target",
-                    h.chain, st.shipped_seq
-                )));
-            }
-        }
-        let max = self.policy.flush.max_bytes;
+        let max = env.policy.flush.max_bytes();
+        let mut after = (pos - 1).max(0);
+        let mut expect = after + 1;
+        let mut held = 0u64;
         loop {
-            let st = self.state.chains.get(&h.chain).expect("reconciled");
-            if st.shipped_seq >= h.seq {
-                self.state.chains.get_mut(&h.chain).expect("present").first_unshipped_at = None;
-                break;
-            }
-            let (start, prev) = (st.shipped_seq, st.shipped_hash.clone());
-            let mut pending: Vec<Entry> = vec![];
-            let mut bytes = 0u64;
-            let mut after = start;
-            'read: loop {
-                let batch = self.source.read(&h.chain, after, READ_BATCH).await?;
-                if batch.is_empty() {
-                    break;
-                }
-                for e in batch {
-                    // not beyond the head this pass works to
-                    if e.seq > h.seq {
-                        break 'read;
+            let mut lines = changes_waiting(source, tenant, after, env.max_rows).await?;
+            let mut cur: Option<Txn> = None;
+            let mut end = None;
+            let mut beyond = false;
+            // the transaction before a head or the end line is complete
+            macro_rules! close {
+                () => {
+                    if let Some(x) = cur.take() {
+                        let e = Entry {
+                            seq: x.seq,
+                            txn: x.txn,
+                            at: x.at,
+                            prev: prev.clone(),
+                            lines: x.lines,
+                        };
+                        prev = e.hash();
+                        held += x.bytes + 96;
+                        items.push(Item::Small(e, x.bytes + 96));
                     }
-                    after = e.seq;
-                    bytes += e.size();
-                    pending.push(e);
-                    if bytes >= max {
-                        break 'read;
+                    if let Some(mut b) = big.take() {
+                        if let Err(e) = b.finish().await {
+                            b.abort().await;
+                            return Err(ChainError::Other(e));
+                        }
+                        prev = b.hash.clone();
+                        items.push(Item::Big(b));
+                    }
+                };
+            }
+            while let Some(l) = lines.next_line().await? {
+                match parse_line(&l)? {
+                    Line::Head { seq, txn, at } => {
+                        if seq != expect {
+                            return Err(ChainError::Gap(format!("the answer goes from seq {} to {seq}", expect - 1)));
+                        }
+                        // enough held: stop between two transactions; the rest comes next round
+                        if seq > pos + 1 && held + cur.as_ref().map_or(0, |x| x.bytes) >= env.answer_max {
+                            close!();
+                            return Ok(Some((seq - 1, true)));
+                        }
+                        close!();
+                        expect = seq + 1;
+                        if seq == pos {
+                            // the transaction at the position: compared with the anchor, then dropped
+                            if let Some(a) = anchor
+                                && (a.txn != txn || a.at != at)
+                            {
+                                return Err(ChainError::Rewound(format!(
+                                    "the transaction at seq {pos} is {txn} of {at}, the chain holds {} of {}",
+                                    a.txn, a.at
+                                )));
+                            }
+                            continue;
+                        }
+                        if limit.is_some_and(|x| seq > x) {
+                            beyond = true;
+                            break;
+                        }
+                        cur = Some(Txn {
+                            seq,
+                            txn,
+                            at,
+                            bytes: l.len() as u64 + 1,
+                            lines: vec![l],
+                        });
+                    }
+                    Line::Row { seq, .. } => {
+                        if seq == pos && cur.is_none() && big.is_none() {
+                            continue;
+                        }
+                        if let Some(b) = big.as_mut() {
+                            if seq != b.seq {
+                                return Err(ChainError::Gap(format!("a row of seq {seq} inside transaction {}", b.seq)));
+                            }
+                            b.line(&l).await?;
+                            continue;
+                        }
+                        let x = cur.as_mut().ok_or_else(|| ChainError::Other(anyhow::anyhow!("a row before the head of its transaction")))?;
+                        if seq != x.seq {
+                            return Err(ChainError::Gap(format!("a row of seq {seq} inside transaction {}", x.seq)));
+                        }
+                        x.bytes += l.len() as u64 + 1;
+                        x.lines.push(l);
+                        if x.bytes > max {
+                            // too large to collect: from here on it is written while it is read
+                            let x = cur.take().expect("present");
+                            let b = Box::new(Streaming::new(self, env, tenant, x.seq, x.txn, x.at, &prev, now)?);
+                            *big = Some(b);
+                            let b = big.as_mut().expect("just set");
+                            for l in &x.lines {
+                                // on failure the caller aborts the upload of `big`
+                                b.line(l).await?;
+                            }
+                        }
+                    }
+                    Line::End { seq, more } => {
+                        end = Some((seq, more));
+                        break;
                     }
                 }
             }
-            if pending.is_empty() {
-                break;
+            if beyond {
+                close!();
+                return Ok(None);
             }
-            self.state.chains.get_mut(&h.chain).expect("present").first_unshipped_at = Some(pending[0].committed_at);
-            verify_run(&pending, start, &prev).map_err(|e| ChainError::Fork(format!("the source's chain {} is broken, nothing shipped: {e:#}", h.chain)))?;
-            if self.policy.binaries.when == BinariesWhen::Immediately {
-                for e in &pending {
-                    rep.blobs += self.contents_of(&h.chain, &keys, e, true, now).await?;
-                }
+            let Some((seq, more)) = end else { return Err(ChainError::Incomplete) };
+            if seq != expect - 1 {
+                return Err(ChainError::Gap(format!("the end line names seq {seq}, the answer ends at {}", expect - 1)));
             }
-            let last = pending.last().expect("one").seq;
-            let closing = force || h.closed && last == h.seq;
-            if !self.policy.should_flush(bytes, Some(pending[0].committed_at), now, closing) {
-                break;
+            close!();
+            if pos > 0 && expect <= pos {
+                return Err(ChainError::Rewound(format!("the answer does not reach the position {pos}")));
             }
-            let send = self.policy.binaries_now(now, true);
-            if self.policy.binaries.when != BinariesWhen::Immediately {
-                for e in &pending {
-                    rep.blobs += self.contents_of(&h.chain, &keys, e, send, now).await?;
-                }
+            if pos > 0 && after < pos && seq == pos && more && items.is_empty() {
+                after = pos;
+                continue;
             }
-            self.write_segment(&h.chain, &keys, pending, now).await?;
-            rep.segments += 1;
+            return Ok(Some((seq, more)));
         }
-        // contents still pending (a window, or missing in the source before)
-        let may = match self.policy.binaries.when {
-            BinariesWhen::Immediately | BinariesWhen::WithFlush => true,
-            BinariesWhen::Window => self.policy.binaries_now(now, false),
-        };
-        if may {
-            let shipped = self.state.chains[&h.chain].shipped_seq;
-            let todo: Vec<(i64, DateTime<Utc>, Vec<String>)> = self.state.chains[&h.chain]
-                .pending_blobs
-                .iter()
-                .filter(|(s, _)| **s <= shipped)
-                .map(|(s, (t, v))| (*s, *t, v.clone()))
-                .collect();
-            for (seq, at, shas) in todo {
-                let mut left = vec![];
-                for sha in shas {
-                    if self.ship_blob(&h.chain, &keys, &sha, now).await? {
-                        rep.blobs += 1;
-                        self.state.chains.get_mut(&h.chain).expect("present").late = true;
-                    } else {
-                        left.push(sha);
-                    }
-                }
-                // erased since the entry was shipped: waived like in `contents_of`
-                if !left.is_empty() && self.source_entry(&h.chain, seq).await?.is_some_and(|e| e.events.iter().any(|x| x.erased)) {
-                    left.clear();
-                }
-                let st = self.state.chains.get_mut(&h.chain).expect("present");
-                if left.is_empty() {
-                    st.pending_blobs.remove(&seq);
-                } else {
-                    st.pending_blobs.insert(seq, (at, left));
-                }
-            }
+    }
+
+    /// A transaction written in parts while it was read: the entries collected before it go
+    /// first, then its record is completed and its manifest written.
+    async fn write_big(&mut self, env: &Env, tenant: &str, b: &mut Streaming, now: DateTime<Utc>) -> Result<()> {
+        self.flush(env, tenant, now).await?;
+        let obj = b.commit(env).await?;
+        let at = crate::journal::parse_time(&b.at).unwrap_or(now);
+        let effects = std::mem::take(&mut b.effects).into_iter().map(|e| (b.seq, at, e)).collect();
+        self.ship_entry_run(env, tenant, effects, (b.seq, b.seq, b.hash.clone(), at, obj), now).await?;
+        let ch = self.chain(tenant);
+        ch.anchor = Some(b.anchor());
+        ch.seg_times.insert(b.seq, at);
+        while ch.seg_times.len() > SEG_TIMES_MAX {
+            ch.seg_times.pop_first();
         }
-        // contents sent late are listed in a manifest of their own, so replicas copy them
-        let st = &self.state.chains[&h.chain];
-        if st.late && !st.unlisted.is_empty() {
-            self.write_manifest(&h.chain, None, now).await?;
-        } else if st.late || st.listed_complete < st.complete_seq() && st.unlisted.is_empty() {
-            // nothing left unlisted (erased waived): what the manifests list is complete
-            let st = self.state.chains.get_mut(&h.chain).expect("present");
-            st.late = false;
-            st.listed_complete = st.complete_seq();
-        }
-        let st = self.state.chains.get_mut(&h.chain).expect("present");
-        st.closed = h.closed && st.shipped_seq >= h.seq;
-        self.state_file.save(&self.state)?;
+        self.segments += 1;
         Ok(())
     }
 
-    /// Start a chain in the set from its base: the contents the rows refer to, the sealed base,
-    /// and the base manifest that opens the chain's manifests.
-    async fn write_base(&mut self, b: &Base, now: DateTime<Utc>) -> Result<()> {
-        let keys = self.sk()?.clone();
-        b.check()?;
-        let p = self
-            .state
-            .chains
-            .entry(b.chain.clone())
-            .or_insert_with(|| ChainState::new(keys.pseudonym(&b.chain)))
-            .pseudonym
-            .clone();
-        anyhow::ensure!(self.state.chains[&b.chain].last_manifest == layout::ZERO, "chain {} already started in this set", b.chain);
-        let mut names = BTreeMap::new();
-        for r in &b.refs {
-            if !self.ship_blob(&b.chain, &keys, r, now).await? {
-                bail!("content {r} of the base of {} is missing in the source", b.chain);
+    /// Chains taken back after a lost state: each is named again once its manifests were read
+    /// and checked; until then it stays out of the head states (never named at seq 0).
+    async fn retry_unreconciled(&mut self) {
+        for (t, ch) in std::mem::take(&mut self.st.unreconciled) {
+            if self.st.chains.contains_key(&t) {
+                continue;
             }
-            names.insert(r.clone(), keys.blob_name(&b.chain, r));
+            self.st.chains.insert(t.clone(), ch.clone());
+            if let Err(e) = self.reconcile(&t).await {
+                self.st.chains.remove(&t);
+                self.st.unreconciled.insert(t.clone(), ch);
+                Shipper::chain_failed(self, &t, e);
+            } else {
+                self.heads_due = true;
+            }
         }
-        let plain = BasePlain { base: b.clone(), names }.pack()?;
-        let ct = keys.seal(&layout::base_context(&p, b.seq), &plain)?;
-        let key = layout::base_key(&p, b.seq, &crypto::random_key_hex()[..8]);
-        let r = self.put(&key, ct, now).await?;
-        let st = self.state.chains.get(&b.chain).expect("present").clone();
-        let m = Manifest {
-            v: 2,
-            base: Some(ObjRef {
-                key,
-                size: r.size,
-                sha256: r.sha256,
-            }),
-            chain: p.clone(),
-            epoch: b.epoch,
-            first: b.seq + 1,
-            last: b.seq,
-            count: 0,
-            prev_manifest: layout::ZERO.into(),
-            prev_entry: b.hash.clone(),
-            last_entry: b.hash.clone(),
-            segment: None,
-            blobs: st.unlisted.values().cloned().collect(),
-            last_committed: if self.policy.round_times { layout::round_minute(b.committed_at) } else { b.committed_at },
-            written_at: if self.policy.round_times { layout::round_minute(now) } else { now },
+    }
+
+    /// Write the largest collected chain at once (the buffer budget is reached); `false` when
+    /// nothing is collected.
+    async fn flush_largest(&mut self, env: &Env, now: DateTime<Utc>) -> bool {
+        let Some(t) = self.collected.iter().max_by_key(|(_, c)| c.bytes).map(|(t, _)| t.clone()) else {
+            return false;
         };
-        let mbytes = serde_json::to_vec(&m)?;
-        let mkey = layout::manifest_key(&p, b.seq + 1, b.seq, 0);
-        self.put(&mkey, mbytes.clone(), now).await?;
-        let st = self.state.chains.get_mut(&b.chain).expect("present");
-        st.shipped_seq = b.seq;
-        st.shipped_hash = b.hash.clone();
-        st.last_manifest = layout::manifest_hash(&mbytes);
-        st.last_manifest_key = Some(mkey);
-        st.epoch = b.epoch;
-        st.unlisted.clear();
-        st.late = false;
-        st.late_n = 0;
-        st.listed_complete = st.complete_seq();
-        self.state_file.save(&self.state)?;
+        tracing::info!(target = %env.name, tenant = %t, "buffer budget reached: writing the largest chain early");
+        if let Err(e) = self.flush(env, &t, now).await {
+            Shipper::chain_failed(self, &t, ChainError::Other(e));
+            self.collected.remove(&t);
+        }
+        true
+    }
+
+    /// Write the collected entries of a chain as one segment with its manifest.
+    async fn flush(&mut self, env: &Env, tenant: &str, now: DateTime<Utc>) -> Result<()> {
+        let Some(mut c) = self.collected.remove(tenant) else { return Ok(()) };
+        if c.entries.is_empty() {
+            return Ok(());
+        }
+        // an entry above `max_bytes` goes in a segment of its own (in parts, as it is large)
+        let max = env.policy.flush.max_bytes();
+        let mut runs: Vec<Vec<Entry>> = vec![];
+        let mut run: Vec<Entry> = vec![];
+        for (e, n) in std::mem::take(&mut c.entries).into_iter().zip(std::mem::take(&mut c.sizes)) {
+            if n > max {
+                if !run.is_empty() {
+                    runs.push(std::mem::take(&mut run));
+                }
+                runs.push(vec![e]);
+            } else {
+                run.push(e);
+            }
+        }
+        if !run.is_empty() {
+            runs.push(run);
+        }
+        for entries in runs {
+            let last = entries.last().expect("one");
+            let (hash, anchor) = (last.hash(), last.anchor());
+            let part = Collected {
+                entries,
+                hash,
+                ..Default::default()
+            };
+            self.write_run(env, tenant, part, now).await?;
+            self.chain(tenant).anchor = Some(anchor);
+        }
         Ok(())
     }
 
-    async fn write_segment(&mut self, chain: &str, keys: &SetKey, entries: Vec<Entry>, now: DateTime<Utc>) -> Result<()> {
-        let p = self.state.chains[chain].pseudonym.clone();
-        let (first, last) = (entries[0].seq, entries.last().expect("one").seq);
-        let first_committed = entries[0].committed_at;
-        let mut names = BTreeMap::new();
-        for e in &entries {
-            for r in e.body()?.refs {
-                names.insert(r.clone(), keys.blob_name(chain, &r));
-            }
-        }
-        let last_entry = entries.last().expect("one").hash.clone();
-        let last_committed = entries.last().expect("one").committed_at;
-        let epoch = entries.last().expect("one").epoch;
-        let plain = SegmentPlain {
-            chain: chain.into(),
-            entries,
-            names,
-        }
-        .pack()?;
-        let ct = keys.seal(&layout::seg_context(&p, first, last), &plain)?;
+    /// Write one run of entries as a segment with its manifest.
+    async fn write_run(&mut self, env: &Env, tenant: &str, c: Collected, now: DateTime<Utc>) -> Result<()> {
+        let p = self.chain(tenant).pseudonym.clone();
+        let (first, last) = (c.entries[0].seq, c.entries.last().expect("one").seq);
+        let first_at = c.first_at();
+        let last_entry = c.hash.clone();
+        let last_committed = c.entries.last().and_then(|e| e.time()).unwrap_or(now);
+        let plain = crate::journal::segment_plain(&chain_of(tenant), &c.entries);
+        let packed = zstd::encode_all(&plain[..], 3)?;
+        drop(plain);
         // the segment's key is unique per write: a repeat after a crash never clashes
         let key = layout::seg_key(&p, first, last, &crypto::random_key_hex()[..8]);
-        let r = self.put(&key, ct, now).await?;
-        let seg = SegInfo {
-            first,
-            last,
-            last_entry,
-            last_committed,
-            epoch,
-            obj: ObjRef {
+        let seg = if packed.len() as u64 > env.inline_max {
+            // a segment above `inline_max` (one large transaction) goes as a record in parts
+            let chunks: Vec<&[u8]> = packed.chunks(env.part_size as usize).collect();
+            let n = chunks.len();
+            let sealed = chunks
+                .iter()
+                .enumerate()
+                .map(|(i, c)| self.key.seal(&layout::part_context(&key, i as u32 + 1, i + 1 == n), c))
+                .collect::<Result<Vec<_>>>()?;
+            drop(packed);
+            let sizes: Vec<PartRef> = sealed
+                .iter()
+                .map(|c| PartRef {
+                    size: c.len() as u64,
+                    sha256: sha256_hex(c),
+                })
+                .collect();
+            let r = env.put_parts(&*self.store, &key, sealed, now).await?;
+            ObjRef {
                 key,
                 size: r.size,
-                sha256: r.sha256,
-            },
+                sha256: None,
+                parts: sizes,
+            }
+        } else {
+            let ct = self.key.seal(&layout::seg_context(&p, first, last), &packed)?;
+            let r = env.put(&*self.store, &key, ct, now).await?;
+            ObjRef {
+                key,
+                size: r.size,
+                sha256: Some(r.sha256),
+                parts: vec![],
+            }
         };
-        self.write_manifest(chain, Some(seg), now).await?;
-        let st = self.state.chains.get_mut(chain).expect("present");
-        st.seg_times.insert(last, first_committed);
-        while st.seg_times.len() > SEG_TIMES_MAX {
-            st.seg_times.pop_first();
+        self.ship_entry_run(env, tenant, effects_of(&c.entries, now), (first, last, last_entry, last_committed, seg), now)
+            .await?;
+        let ch = self.chain(tenant);
+        if let Some(t) = first_at {
+            ch.seg_times.insert(last, t);
+            while ch.seg_times.len() > SEG_TIMES_MAX {
+                ch.seg_times.pop_first();
+            }
+        }
+        self.segments += 1;
+        Ok(())
+    }
+
+    /// Register what a written segment's rows mean for contents, then write its manifest; the
+    /// chain is left as it was if the manifest cannot be written.
+    async fn ship_entry_run(
+        &mut self,
+        env: &Env,
+        tenant: &str,
+        effects: Vec<(i64, DateTime<Utc>, Effect)>,
+        seg: (i64, i64, String, DateTime<Utc>, ObjRef),
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let saved = self.chain(tenant).clone();
+        let saved_links = self.links.clone();
+        let key = self.key.clone();
+        let mut links = std::mem::take(&mut self.links);
+        apply_effects(self.chain(tenant), &mut links, &key, tenant, effects);
+        self.links = links;
+        if let Err(e) = self.write_manifest(env, tenant, Some(seg), now).await {
+            self.st.chains.insert(tenant.into(), saved);
+            self.links = saved_links;
+            return Err(e);
         }
         Ok(())
     }
 
-    /// Write the manifest of a segment, or (`None`) one that only lists contents sent late.
-    async fn write_manifest(&mut self, chain: &str, seg: Option<SegInfo>, now: DateTime<Utc>) -> Result<()> {
-        let st = self.state.chains.get(chain).expect("present").clone();
-        let p = st.pseudonym.clone();
+    /// Write the manifest of a segment, or (`None`) one that only lists contents sent late or
+    /// waived.
+    async fn write_manifest(&mut self, env: &Env, tenant: &str, seg: Option<(i64, i64, String, DateTime<Utc>, ObjRef)>, now: DateTime<Utc>) -> Result<()> {
+        let st = self.chain(tenant).clone();
         let late = seg.is_none();
-        let (first, last, last_entry, last_committed, epoch, obj) = match seg {
-            Some(s) => (s.first, s.last, s.last_entry, s.last_committed, s.epoch, Some(s.obj)),
-            None => (st.shipped_seq + 1, st.shipped_seq, st.shipped_hash.clone(), now, st.epoch, None),
+        let (first, last, last_entry, last_committed, obj) = match seg {
+            Some((f, l, e, t, o)) => (f, l, e, t, Some(o)),
+            None => (st.shipped_seq + 1, st.shipped_seq, st.shipped_hash.clone(), now, None),
         };
         let k = if late { st.late_n + 1 } else { 0 };
         let m = Manifest {
-            v: 2,
-            base: None,
-            chain: p.clone(),
-            epoch,
+            v: layout::VERSION,
+            chain: st.pseudonym.clone(),
             first,
             last,
             count: last - first + 1,
@@ -659,778 +1087,1717 @@ impl Shipper {
             last_entry: last_entry.clone(),
             segment: obj,
             blobs: st.unlisted.values().cloned().collect(),
-            last_committed: if self.policy.round_times {
-                layout::round_minute(last_committed)
-            } else {
-                last_committed
-            },
-            written_at: if self.policy.round_times { layout::round_minute(now) } else { now },
+            waived: st.waived.iter().cloned().collect(),
+            last_committed: Some(env.time(last_committed)),
+            written_at: env.time(now),
         };
         let mbytes = serde_json::to_vec(&m)?;
-        let mkey = layout::manifest_key(&p, first, last, k);
-        self.put(&mkey, mbytes.clone(), now).await?;
-        let st = self.state.chains.get_mut(chain).expect("present");
-        st.shipped_seq = last;
-        st.shipped_hash = last_entry;
-        st.last_manifest = layout::manifest_hash(&mbytes);
-        st.last_manifest_key = Some(mkey);
-        st.epoch = epoch;
-        st.unlisted.clear();
-        st.late = false;
-        st.late_n = k;
-        if !late {
-            st.first_unshipped_at = None;
-        }
-        st.listed_complete = st.complete_seq();
-        self.state_file.save(&self.state)?;
+        let mkey = layout::manifest_key(&st.pseudonym, first, last, k);
+        env.put(&*self.store, &mkey, mbytes.clone(), now).await?;
+        let ch = self.chain(tenant);
+        ch.shipped_seq = last;
+        ch.shipped_hash = last_entry;
+        ch.last_manifest = layout::manifest_hash(&mbytes);
+        ch.last_manifest_key = Some(mkey);
+        ch.unlisted.clear();
+        ch.waived.clear();
+        ch.late_n = k;
+        ch.listed_complete = ch.complete_seq();
+        // the signed head state follows what was written (while catching up, not after each write)
+        self.st.written = true;
         Ok(())
     }
 
-    async fn write_heads(&mut self, now: DateTime<Utc>, successor: Option<String>) -> Result<()> {
-        let set = self.state.set.clone().context("no set open")?;
-        // a lost state: continue the numbering and the chain of the head states on the target, so
-        // replicas do not see a rollback
-        if self.state.heads_prev.is_none() {
-            let (h, _) = crate::replicate::latest_heads(&*self.store, &set, &self.trusted_heads, now).await?;
-            if let Some(h) = h {
-                self.state.heads_n = h.body.n;
-                self.state.heads_prev = Some(sha256_hex(&h.bytes));
+    /// Write the tenant list of the set if the tenants (without what moves) changed.
+    async fn write_tenants(&mut self, env: &Env, tenants: &[&Tenant], now: DateTime<Utc>) -> Result<()> {
+        // the rows of the route, and for every chain of the set whose tenant was purged or left
+        // the scope its last full row: the list keeps naming every chain of the set
+        let mut rows: Vec<Value> = vec![];
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for t in tenants {
+            seen.insert(t.id.as_str());
+            match self.st.chains.get(&t.id).and_then(|c| c.row.as_ref()) {
+                Some(r) if t.purged => rows.push(r.clone()),
+                _ => rows.push(t.raw.clone()),
             }
         }
-        let n = self.state.heads_n + 1;
+        for (id, c) in &self.st.chains {
+            if !seen.contains(id.as_str())
+                && let Some(r) = &c.row
+            {
+                rows.push(r.clone());
+            }
+        }
+        let ident: Vec<Value> = rows.iter().map(crate::source::identity_of).collect();
+        let hash = sha256_hex(&serde_json::to_vec(&ident)?);
+        if self.st.tenants_hash.as_deref() == Some(hash.as_str()) {
+            return Ok(());
+        }
+        let list = TenantList {
+            v: layout::VERSION,
+            at: now,
+            tenants: rows,
+        };
+        let key = layout::tenants_key(now);
+        let ct = self.key.seal(&layout::tenants_context(&key), &serde_json::to_vec(&list)?)?;
+        let r = env.put(&*self.store, &key, ct, now).await?;
+        self.st.tenants_obj = Some(ObjRef {
+            key,
+            size: r.size,
+            sha256: Some(r.sha256),
+            parts: vec![],
+        });
+        self.st.tenants_hash = Some(hash);
+        self.heads_due = true;
+        Ok(())
+    }
+
+    /// A signed head state of all chains of the set.
+    async fn write_heads(&mut self, env: &Env, now: DateTime<Utc>, successor: Option<String>, trusted: &[String]) -> Result<()> {
+        // the first head state of this process, or after one whose write was not confirmed: the
+        // target may hold a newer one than the state knows (a crash between the head state and
+        // the state file, a lost state); its number and hash continue the chain
+        if self.st.heads_prev.is_none() || !self.heads_checked {
+            let (h, _) = crate::replicate::latest_heads(&*self.store, &self.st.set, trusted, now).await?;
+            if let Some(h) = h
+                && h.body.n >= self.st.heads_n
+            {
+                self.st.heads_n = h.body.n;
+                self.st.heads_prev = Some(sha256_hex(&h.bytes));
+            }
+            self.heads_checked = true;
+        }
+        let n = self.st.heads_n + 1;
+        let snapshot = self.st.snapshot.as_ref().map(|s| s.iter().map(|(t, q)| (self.key.pseudonym(&chain_of(t)), *q)).collect());
         let body = HeadsBody {
-            v: 2,
-            set,
+            v: layout::VERSION,
+            set: self.st.set.clone(),
             successor,
-            instance: self.instance.clone(),
-            target: self.name.clone(),
+            instance: env.instance.clone(),
+            drone: env.drone.clone(),
+            target: env.name.clone(),
             n,
             at: now,
-            prev: self.state.heads_prev.clone().unwrap_or_else(|| layout::ZERO.into()),
-            key_id: self.signer.key_id.clone(),
+            prev: self.st.heads_prev.clone().unwrap_or_else(|| layout::ZERO.into()),
+            key_id: env.signer.key_id.clone(),
+            sealed: self.st.sealed,
+            snapshot,
+            tenants: self.st.tenants_obj.clone(),
             chains: self
-                .state
+                .st
                 .chains
                 .iter()
-                .map(|(name, c)| HeadChain {
-                    chain: c.pseudonym.clone(),
-                    epoch: c.epoch,
-                    last: c.shipped_seq,
-                    last_entry: c.shipped_hash.clone(),
-                    manifest: c.last_manifest.clone(),
-                    complete: c.listed_complete,
-                    closed: c.closed,
-                    source_seq: self.source_heads.get(name).map_or(c.shipped_seq, |h| h.seq),
-                    oldest_incomplete: c.oldest_incomplete(),
+                .map(|(t, c)| {
+                    let col = self.collected.get(t).and_then(|c| c.first_at());
+                    HeadChain {
+                        chain: c.pseudonym.clone(),
+                        last: c.shipped_seq,
+                        last_entry: c.shipped_hash.clone(),
+                        manifest: c.last_manifest.clone(),
+                        complete: c.listed_complete,
+                        closed: c.closed,
+                        source_seq: c.source_seq,
+                        oldest_incomplete: [col, c.oldest_content(), c.unread_at].into_iter().flatten().min().map(|t| env.time(t)),
+                    }
                 })
                 .collect(),
         };
-        let bytes = Signed::sign(&self.signer, KIND_HEADS, &body)?;
-        self.put(&layout::heads_key(now, n), bytes.clone(), now).await?;
-        // the descriptor and the holder files must outlive every record of the set: their
-        // retention moves on with the set (renewed when half of it has passed)
-        if let Some(lock) = self.policy.retain_until(now) {
-            let half = chrono::Duration::days(self.policy.lock.days as i64) / 2;
-            if self.state.meta_until.is_none_or(|u| u - now < half) {
-                let mut keys = vec![layout::DESCRIPTOR.to_string()];
-                keys.extend(self.store.list("holders/", None).await?);
-                for k in keys {
-                    self.store.extend_retention(&k, lock).await.with_context(|| format!("retention of {k}"))?;
-                }
-                self.state.meta_until = Some(lock.1);
-            }
+        let bytes = Signed::sign(&env.signer, KIND_HEADS, &body)?;
+        if let Err(e) = env.put(&*self.store, &layout::heads_key(now, n), bytes.clone(), now).await {
+            // it may be on the target all the same: look again before the next one
+            self.heads_checked = false;
+            return Err(e);
         }
-        self.state.heads_n = n;
-        self.state.heads_prev = Some(sha256_hex(&bytes));
-        self.state.heads_at = Some(now);
+        self.st.heads_n = n;
+        self.st.heads_prev = Some(sha256_hex(&bytes));
+        self.st.heads_at = Some(now);
+        self.st.written = false;
+        self.st.sealed_heads = self.st.sealed;
+        self.heads_due = false;
         Ok(())
     }
 
-    /// Acknowledgements the replicas wrote back into this target, checked: signed by a replica
-    /// key, naming this replica and this chain, not beyond what this target holds.
-    async fn replica_acks(&self) -> Result<Vec<(Replica, Vec<(String, ReplicaAck)>, Vec<String>)>> {
-        let mut out = vec![];
-        for r in &self.replicas {
-            let mut acks = vec![];
-            let mut bad = vec![];
-            for (chain, st) in &self.state.chains {
-                let keys = self.store.list(&layout::ack_prefix(&r.name, &st.pseudonym), None).await?;
-                // newest valid acknowledgement
-                for k in keys.iter().rev() {
-                    let check = async {
-                        let bytes = self.store.get(k).await?.context("listed but not found")?;
-                        let body = Signed::open(&bytes, KIND_ACK, &self.trusted_acks)?;
-                        let a: ReplicaAck = serde_json::from_slice(&body)?;
-                        anyhow::ensure!(a.replica == r.name && a.chain == st.pseudonym, "names replica {} and chain {}", a.replica, a.chain);
-                        anyhow::ensure!(
-                            a.last <= st.shipped_seq && a.complete <= a.last,
-                            "acknowledges {} beyond what {} holds ({})",
-                            a.last,
-                            self.name,
-                            st.shipped_seq
-                        );
-                        Ok::<_, anyhow::Error>(a)
-                    };
-                    match check.await {
-                        Ok(a) => {
-                            acks.push((chain.clone(), a));
-                            break;
-                        }
-                        Err(e) => bad.push(format!("acknowledgement {k}: {e:#}")),
-                    }
-                }
-            }
-            out.push((r.clone(), acks, bad));
-        }
-        Ok(out)
-    }
-
-    fn lag_alerts(&self, now: DateTime<Utc>, out: &mut Vec<Alert>) {
-        // a chain the source holds back (being erased) is not late
-        for (chain, st) in self.state.chains.iter().filter(|(c, _)| self.source_heads.contains_key(*c)) {
-            if let Some(t) = st.oldest_incomplete()
-                && let Some((id, lvl)) = level(age(now, t), &self.alerts)
-            {
-                out.push(alert(
-                    id,
-                    lvl,
-                    &self.name,
-                    Some(chain),
-                    now,
-                    format!("{chain}: oldest entry not complete on {} is {}s old", self.name, age(now, t).as_secs()),
-                ));
-            }
-        }
-    }
-
-    /// Lag of a chain that failed in this round: from the first entry after what the target
-    /// holds, read directly (works without keys and without a state).
-    async fn lag_of_failed(&self, h: &Head, now: DateTime<Utc>, out: &mut Vec<Alert>) {
-        let shipped = self.state.chains.get(&h.chain).map_or(-1, |s| s.shipped_seq);
-        if shipped >= h.seq {
+    /// Send the pending contents of every chain whose time has come, then list what was sent
+    /// or waived in a late manifest. Stops at an unreachable kernel.
+    async fn send_contents(&mut self, env: &Env, source: &dyn Source, cache: &mut ContentCache, now: DateTime<Utc>) {
+        if self.st.sealed || !env.policy.binaries_now(now, true) {
             return;
         }
-        let t = match self.source.read(&h.chain, shipped, 1).await {
-            Ok(es) => es.first().map(|e| e.committed_at),
-            Err(_) => None,
-        };
-        let t = t.or(self.state.chains.get(&h.chain).and_then(|s| s.oldest_incomplete())).unwrap_or(h.committed_at);
-        if let Some((id, lvl)) = level(age(now, t), &self.alerts) {
-            out.push(alert(
-                id,
-                lvl,
-                &self.name,
-                Some(&h.chain),
-                now,
-                format!("{}: not shipped since {}s", h.chain, age(now, t).as_secs()),
-            ));
-        }
-    }
-
-    /// One pass over all chains.
-    pub async fn round(&mut self, now: DateTime<Utc>) -> Result<RoundReport> {
-        let mut rep = RoundReport::default();
-        let mut alerts: Vec<Alert> = vec![];
-        self.check_target(now).await?;
-        if self.set_key.is_none() {
-            rep.new_set = self.open_set(now).await?;
-            if rep.new_set.is_some() {
-                rep.bases = self.state.chains.values().filter(|c| c.shipped_seq >= 0).count();
-            }
-        }
-        // entries the kernel discarded (full journal, mode "discard"): this set cannot go on;
-        // a new set from a base, once the target takes writes again
-        if let Some(why) = self.gap_in_set().await? {
-            tracing::warn!(target = %self.name, "{why}: starting a new set");
-            let tolerate: BTreeSet<String> = self.gapped.keys().cloned().collect();
-            let ids = std::mem::take(&mut self.gap_ids);
-            self.gap_note = Some(why.clone());
-            match self.new_set_inner(now, false, &tolerate).await {
-                Ok(mut r) => {
-                    self.gapped.clear();
-                    // only a new set that was written settles the gap; a failed one is tried again
-                    if r.new_set.is_some() {
-                        self.state.gaps_handled.extend(ids);
-                        self.state_file.save(&self.state)?;
-                    }
-                    r.gap = Some(why);
-                    return Ok(r);
-                }
-                Err(e) => {
-                    // the other chains go on; the gapped ones up to before the gap
-                    self.gap_note = None;
-                    let msg = format!("{why}; the new set failed, tried again next round: {e:#}");
-                    tracing::error!(target = %self.name, "{msg}");
-                    alerts.push(alert("backup.journal_gap", "alarm", &self.name, None, now, msg.clone()));
-                    rep.errors.push(msg);
-                    rep.gap = Some(why);
-                    if self.set_key.is_none() {
-                        self.adopt_set().await?;
-                    }
-                }
-            }
-        }
-        self.config_alerts(now, &mut alerts);
-        self.ship_all(now, false, &mut rep, &mut alerts).await?;
-        let due = rep.new_set.is_some() || self.state.heads_at.is_none_or(|t| age(now, t) >= self.heads_interval);
-        let rep = self.finish_round(now, due, None, rep, alerts).await?;
-        self.drop_old_keys()?;
-        Ok(rep)
-    }
-
-    /// A recorded gap after what the current set holds of a chain.
-    /// Also notes every chain with such a gap, so the switch does not ship it into the old set
-    /// (it would only find the hole).
-    async fn gap_in_set(&mut self) -> Result<Option<String>> {
-        self.gapped.clear();
-        self.gap_ids.clear();
-        if self.set_key.is_none() {
-            return Ok(None);
-        }
-        let mut first = None;
-        for g in self.source.gaps().await? {
-            if !self.target.takes(&g.chain) {
+        let tenants: Vec<String> = self.st.chains.keys().cloned().collect();
+        let mut stop = false;
+        for t in tenants {
+            let ch = self.st.chains.get(&t).expect("listed").clone();
+            if ch.rewound.is_some() {
                 continue;
             }
-            // beyond what the set holds completely: the kernel discards everything after the
-            // smallest complete_seq, so also entries whose contents are still pending
-            if let Some(st) = self.state.chains.get(&g.chain)
-                && g.to_seq > st.complete_seq()
-                && !self.state.gaps_handled.contains(&gap_id(&g))
+            let p = ch.pseudonym.clone();
+            let chain = chain_of(&t);
+            let mut i = 0;
+            while !stop && i < self.chain(&t).contents.len() {
+                let c = self.chain(&t).contents[i].clone();
+                if c.lost || c.retry_at.is_some_and(|r| r > now) {
+                    i += 1;
+                    continue;
+                }
+                let name = self.key.blob_name(&chain, &c.sha256);
+                match self.send_content(env, source, cache, &p, &name, &c, now).await {
+                    Ok(b) => {
+                        let ch = self.chain(&t);
+                        ch.contents.remove(i);
+                        ch.unlisted.insert(b.name.clone(), b);
+                        continue;
+                    }
+                    Err(SourceError::NotRestored(d)) | Err(SourceError::TooMany(d)) => {
+                        self.chain(&t).contents[i].retry_at = Some(now + chrono::Duration::from_std(d).unwrap_or_default());
+                    }
+                    Err(SourceError::Lost) => {
+                        self.chain(&t).contents[i].lost = true;
+                    }
+                    Err(SourceError::NotFound) => {
+                        self.chain(&t).contents[i].missing_since.get_or_insert(now);
+                    }
+                    Err(SourceError::Unreachable(m)) => {
+                        self.event(&t, "backup.source_unreachable", "warn", format!("content: {m}"));
+                        stop = true;
+                    }
+                    Err(SourceError::Unauthorized) => {
+                        self.unauthorized = true;
+                        stop = true;
+                    }
+                    Err(SourceError::NoToken(m)) => {
+                        tracing::warn!("no token yet: {m}");
+                        stop = true;
+                    }
+                    Err(e) => {
+                        self.event(&t, "backup.ship_error", "warn", format!("content of object {}: {e}", c.object));
+                    }
+                }
+                i += 1;
+            }
+            let ch = self.chain(&t);
+            if (!ch.unlisted.is_empty() || !ch.waived.is_empty())
+                && let Err(e) = self.write_manifest(env, &t, None, now).await
             {
-                // the old set takes what lies before the gap
-                let upto = self.gapped.entry(g.chain.clone()).or_insert(g.from_seq - 1);
-                *upto = (*upto).min(g.from_seq - 1);
-                self.gap_ids.push(gap_id(&g));
-                first.get_or_insert_with(|| {
-                    format!(
-                        "the journal discarded entries {}..={} of {} ({}), the set holds it completely up to {}",
-                        g.from_seq,
-                        g.to_seq,
-                        g.chain,
-                        g.at,
-                        st.complete_seq()
-                    )
-                });
+                self.event(&t, "backup.ship_error", "warn", format!("manifest of contents: {e:#}"));
             }
         }
-        Ok(first)
     }
 
-    /// The current set was made under another switch than the configuration has now.
-    fn config_alerts(&self, now: DateTime<Utc>, out: &mut Vec<Alert>) {
-        if let Some(k) = &self.set_key
-            && k.encrypted != self.target.encrypt
-        {
-            out.push(alert(
-                "backup.set_differs_from_config",
-                "warn",
-                &self.name,
-                None,
-                now,
-                format!(
-                    "set {} of {} is {}, the configuration says encrypt = {}: start a new set to apply it",
-                    k.set,
-                    self.name,
-                    if k.encrypted { "encrypted" } else { "plain" },
-                    self.target.encrypt
-                ),
-            ));
+    /// One content: there already (HEAD), or fetched and written, whole up to `inline_max`, else
+    /// in parts. Size and SHA-256 are checked before the record is complete on the target;
+    /// content that differs from its row counts as missing.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_content(
+        &mut self,
+        env: &Env,
+        source: &dyn Source,
+        cache: &mut ContentCache,
+        p: &str,
+        name: &str,
+        c: &PendingContent,
+        now: DateTime<Utc>,
+    ) -> Result<BlobRef, SourceError> {
+        let other = |e: anyhow::Error| SourceError::Other(format!("{e:#}"));
+        let bkey = layout::blob_key(p, name);
+        if let Some(m) = self.store.head(&bkey).await.map_err(other)? {
+            return Ok(BlobRef {
+                name: name.into(),
+                size: m.size,
+                sha256: if m.parts.is_empty() { m.sha256 } else { None },
+                parts: m.parts,
+            });
+        }
+        if c.link.is_empty() || !crate::source::valid_link(&c.link) {
+            return Err(SourceError::NotFound);
+        }
+        if c.size <= env.inline_max {
+            // shared with the cache, not copied
+            let data = match cache.get(&c.sha256) {
+                Some(d) => d,
+                None => {
+                    let d = fetch_content(source, &c.link, None, c.size).await?;
+                    if d.len() as u64 != c.size || sha256_hex(&d) != c.sha256 {
+                        return Err(SourceError::NotFound);
+                    }
+                    let d = Arc::new(d);
+                    cache.put(&c.sha256, &d);
+                    d
+                }
+            };
+            let ct = self.key.seal(&layout::blob_context(p, name), &data).map_err(other)?;
+            drop(data);
+            let r = env.put(&*self.store, &bkey, ct, now).await.map_err(other)?;
+            self.contents += 1;
+            return Ok(BlobRef {
+                name: name.into(),
+                size: r.size,
+                sha256: Some(r.sha256),
+                parts: vec![],
+            });
+        }
+        // in parts: ranged reads, a running SHA-256 over the plain bytes, each part sealed alone
+        use sha2::Digest;
+        let upload = self.store.multipart_start(&bkey, env.lock(now)).await.map_err(other)?;
+        let store = self.store.clone();
+        let abort = |e: SourceError| {
+            let (store, bkey, upload) = (store.clone(), bkey.clone(), upload.clone());
+            async move {
+                let _ = store.multipart_abort(&bkey, &upload).await;
+                e
+            }
+        };
+        let mut sha = sha2::Sha256::new();
+        let mut off = 0u64;
+        let mut n = 0u32;
+        let mut done = vec![];
+        while off < c.size {
+            let len = env.part_size.min(c.size - off);
+            let chunk = match fetch_content(source, &c.link, Some((off, len)), len).await {
+                Ok(x) => x,
+                Err(e) => return Err(abort(e).await),
+            };
+            if chunk.len() as u64 != len {
+                return Err(abort(SourceError::NotFound).await);
+            }
+            sha.update(&chunk);
+            off += len;
+            n += 1;
+            let sealed = match self.key.seal(&layout::part_context(&bkey, n, off >= c.size), &chunk) {
+                Ok(x) => x,
+                Err(e) => return Err(abort(other(e)).await),
+            };
+            drop(chunk);
+            match self.store.multipart_part(&bkey, &upload, n, sealed).await {
+                Ok(u) => done.push(u),
+                Err(e) => return Err(abort(other(e)).await),
+            }
+        }
+        if hex::encode(sha.finalize()) != c.sha256 {
+            return Err(abort(SourceError::NotFound).await);
+        }
+        let r = match self.store.multipart_complete(&bkey, &upload, &done).await {
+            Ok(r) => r,
+            Err(e) => return Err(abort(other(e)).await),
+        };
+        env.confirm(&*self.store, &r).await.map_err(other)?;
+        self.contents += 1;
+        Ok(BlobRef {
+            name: name.into(),
+            size: r.size,
+            sha256: None,
+            parts: done.into_iter().map(|u| u.part).collect(),
+        })
+    }
+
+    /// Renew the retention of every record of a running set, in a slow pass: a record with less
+    /// than half of `lock.days` left is locked again for `lock.days` from now. At most `budget`
+    /// records per round; a new pass begins every quarter of `lock.days`.
+    async fn renew(&mut self, env: &Env, now: DateTime<Utc>, budget: usize) {
+        let days = env.policy.lock.days as i64;
+        if days == 0 {
+            return;
+        }
+        let full = chrono::Duration::days(days);
+        if self.st.renew_cursor.is_none() && self.st.renew_done_at.is_some_and(|t| now - t < full / 4) {
+            return;
+        }
+        let keys = match self.store.list("", self.st.renew_cursor.as_deref()).await {
+            Ok(k) => k,
+            Err(e) => {
+                self.event("", "backup.retention_error", "warn", format!("listing set {}: {e:#}", self.st.set));
+                return;
+            }
+        };
+        let mode = env.policy.lock.mode;
+        let mut failed: Option<(DateTime<Utc>, String)> = None;
+        let mut n = 0;
+        for k in &keys {
+            if n >= budget {
+                break;
+            }
+            n += 1;
+            self.st.renew_cursor = Some(k.clone());
+            let Ok(Some(m)) = self.store.head(k).await else { continue };
+            let until = m.retain_until.unwrap_or(now);
+            if until - now >= full / 2 {
+                continue;
+            }
+            if let Err(e) = self.store.extend_retention(k, (mode, now + full)).await {
+                tracing::warn!(set = %self.st.set, key = %k, "retention not renewed: {e:#}");
+                if failed.as_ref().is_none_or(|f| until < f.0) {
+                    failed = Some((until, format!("{e:#}")));
+                }
+            }
+        }
+        if n >= keys.len() {
+            self.st.renew_cursor = None;
+            self.st.renew_done_at = Some(now);
+        }
+        match failed {
+            Some(f) => {
+                let earliest = self.st.renew_failed.as_ref().map_or(f.0, |o| o.0.min(f.0));
+                self.st.renew_failed = Some((earliest, f.1));
+            }
+            None if self.st.renew_cursor.is_none() => self.st.renew_failed = None,
+            None => {}
+        }
+        if let Some((until, e)) = self.st.renew_failed.clone() {
+            let lvl = if until - now < full / 4 { "alarm" } else { "warn" };
+            self.event(
+                "",
+                "backup.retention_error",
+                lvl,
+                format!("the retention of set {} could not be renewed (earliest end {until}): {e}", self.st.set),
+            );
         }
     }
 
-    /// Remove the keys of replaced sets from the instance once the current set has a head state
-    /// (idempotent: also after a crash between the switch and the removal).
-    fn drop_old_keys(&mut self) -> Result<()> {
-        if self.state.heads_n == 0 {
+    /// Contents that do not come: lost, or missing longer than `alarm`; one alert per chain.
+    fn unavailable(&self, alarm: Duration, now: DateTime<Utc>) -> Vec<(String, String)> {
+        let mut out = vec![];
+        for (t, ch) in &self.st.chains {
+            let ids: BTreeSet<&str> = ch
+                .contents
+                .iter()
+                .filter(|c| c.lost || c.missing_since.is_some_and(|m| age(now, m) >= alarm))
+                .map(|c| c.object.as_str())
+                .collect();
+            if !ids.is_empty() {
+                out.push((t.clone(), ids.into_iter().collect::<Vec<_>>().join(", ")));
+            }
+        }
+        out
+    }
+
+    /// Oldest time not complete on the target, per chain (lag).
+    fn lag(&self, tenant: &str, c: &ChainState) -> Option<DateTime<Utc>> {
+        let col = self.collected.get(tenant).and_then(|c| c.first_at());
+        [col, c.oldest_content(), c.unread_at].into_iter().flatten().min()
+    }
+}
+
+/// Read a segment (whole or in parts): open, unpack, parse.
+/// Read a record without holding it: whole when it is not in parts (at most `inline_max`),
+/// otherwise part by part with a ranged read each; every piece is checked against the manifest
+/// and opened, and its plain bytes are handed on.
+pub async fn read_record(store: &dyn ObjectStore, key: &SetKey, obj: &ObjRef, ctx: &str, f: &mut (dyn FnMut(Vec<u8>) -> Result<()> + Send)) -> Result<()> {
+    let name = &obj.key;
+    if obj.parts.is_empty() {
+        let data = store.get(name).await?.with_context(|| format!("{name} missing"))?;
+        return f(open_record(key, obj, &data, ctx)?);
+    }
+    let n = obj.parts.len();
+    let mut off = 0u64;
+    for (i, p) in obj.parts.iter().enumerate() {
+        let chunk = store.get_range(name, off, p.size).await?.with_context(|| format!("{name} missing"))?;
+        anyhow::ensure!(chunk.len() as u64 == p.size, "{name}: shorter than its parts");
+        anyhow::ensure!(sha256_hex(&chunk) == p.sha256, "{name}: part {} differs from its checksum", i + 1);
+        f(key.open(&layout::part_context(name, i as u32 + 1, i + 1 == n), &chunk)?)?;
+        off += p.size;
+    }
+    anyhow::ensure!(off == obj.size, "{name}: its parts do not add up to its size");
+    Ok(())
+}
+
+/// Read a segment line by line without holding it, checked against its manifest (range) and
+/// against `prev`, the hash of the entry before it. Returns the hash of its last entry.
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_segment(
+    store: &dyn ObjectStore,
+    key: &SetKey,
+    p: &str,
+    first: i64,
+    last: i64,
+    seg: &ObjRef,
+    prev: &str,
+    f: &mut (dyn FnMut(crate::journal::SegItem<'_>) -> Result<()> + Send),
+) -> Result<String> {
+    let mut scan = crate::journal::SegmentScan::new(first, last, prev)?;
+    read_record(store, key, seg, &layout::seg_context(p, first, last), &mut |plain| scan.push(&plain, &mut *f))
+        .await
+        .with_context(|| seg.key.clone())?;
+    scan.finish(f).with_context(|| seg.key.clone())
+}
+
+/// Open a record: whole under `ctx`, or part by part, each under its own context.
+pub fn open_record(key: &SetKey, obj: &ObjRef, data: &[u8], ctx: &str) -> Result<Vec<u8>> {
+    let name = &obj.key;
+    anyhow::ensure!(data.len() as u64 == obj.size, "{name}: size {} differs from {}", data.len(), obj.size);
+    if obj.parts.is_empty() {
+        anyhow::ensure!(obj.sha256.as_deref() == Some(sha256_hex(data).as_str()), "{name}: checksum differs");
+        return key.open(ctx, data);
+    }
+    let mut out = vec![];
+    let mut off = 0usize;
+    let n = obj.parts.len();
+    for (i, p) in obj.parts.iter().enumerate() {
+        let end = off + p.size as usize;
+        let chunk = data.get(off..end).with_context(|| format!("{name}: shorter than its parts"))?;
+        anyhow::ensure!(sha256_hex(chunk) == p.sha256, "{name}: part {} differs from its checksum", i + 1);
+        out.extend(key.open(&layout::part_context(&obj.key, i as u32 + 1, i + 1 == n), chunk)?);
+        off = end;
+    }
+    Ok(out)
+}
+
+/// What `status` shows of a target's state: positions and counts, never a content's hash, link
+/// or blob name (they would end up in the operator's logs).
+pub fn status_view(st: &crate::state::TargetState) -> Value {
+    let set = |s: &SetState| {
+        let chains: serde_json::Map<String, Value> = s
+            .chains
+            .iter()
+            .map(|(t, c)| {
+                (
+                    t.clone(),
+                    serde_json::json!({
+                        "shipped_seq": c.shipped_seq,
+                        "complete_seq": c.complete_seq(),
+                        "source_seq": c.source_seq,
+                        "pending": c.contents.len(),
+                        "pending_objects": c.contents.iter().map(|x| x.object.as_str()).collect::<BTreeSet<_>>(),
+                        "unlisted": c.unlisted.len(),
+                        "waived": c.waived.len(),
+                        "unreadable": c.unreadable.len(),
+                        "closed": c.closed,
+                        "out_of_scope": c.out_of_scope,
+                        "rewound": c.rewound,
+                    }),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "set": s.set,
+            "created_at": s.created_at,
+            "sealed": s.sealed,
+            "snapshot": s.snapshot.is_some(),
+            "heads_n": s.heads_n,
+            "heads_at": s.heads_at,
+            "chains": chains,
+        })
+    };
+    serde_json::json!({
+        "cur": st.cur.as_ref().map(set),
+        "next": st.next.as_ref().map(set),
+        "old_sets": st.old_sets.iter().map(|o| o.set.clone()).collect::<Vec<_>>(),
+        "alerts": st.alerts,
+        "webhook_waiting": st.outbox.len(),
+    })
+}
+
+/// One target: its sets, state and alerts.
+pub struct Shipper {
+    pub env: Arc<Env>,
+    pub root: Arc<dyn ObjectStore>,
+    pub keys: Arc<Keys>,
+    pub state_file: StateFile,
+    pub state: TargetState,
+    pub cur: Option<Live>,
+    pub next: Option<Live>,
+    pub alerter: Alerter,
+    _lock: std::fs::File,
+    lock_checked: bool,
+    /// Keys trusted for the drone's own head states (its own, and those of the configuration).
+    trusted_heads: Vec<String>,
+    /// The target failed in this round (store not reachable, refused).
+    failed: Option<String>,
+    /// Alerts of this round that belong to no chain.
+    events: Vec<Alert>,
+    /// Highest seq and time per tenant from this round's tenant list.
+    source: BTreeMap<String, Tenant>,
+}
+
+/// What one target did in one round.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RoundReport {
+    pub target: String,
+    pub set: Option<String>,
+    pub new_set: Option<String>,
+    pub segments: usize,
+    pub contents: usize,
+    pub heads: bool,
+    /// A tenant has more to read than one answer held, and this round wrote something: the
+    /// next round may follow at once.
+    pub behind: bool,
+    /// Transactions were read in this round.
+    pub read: bool,
+    pub errors: Vec<String>,
+}
+
+/// Pause of `run` after a round. Short while a target catches up (it wrote something and more
+/// waits, whatever failed elsewhere). A round that read but wrote nothing and failed (the target
+/// refuses writes) counts in `stalled`, and the pause doubles from `poll` up to
+/// [`STALLED_PAUSE_MAX`]; otherwise `poll`.
+pub fn next_pause(reps: &[RoundReport], poll: Duration, stalled: &mut u32) -> Duration {
+    if reps.iter().any(|r| r.behind) {
+        *stalled = 0;
+        return CATCH_UP_PAUSE.min(poll);
+    }
+    if reps.iter().any(|r| r.read && r.segments == 0 && !r.errors.is_empty()) {
+        *stalled = stalled.saturating_add(1);
+        let p = poll.saturating_mul(1u32 << (*stalled - 1).min(10));
+        return p.min(STALLED_PAUSE_MAX.max(poll));
+    }
+    *stalled = 0;
+    poll
+}
+
+/// Longest pause while a target refuses writes.
+pub const STALLED_PAUSE_MAX: Duration = Duration::from_secs(900);
+
+/// Least pause between two rounds while catching up.
+pub const CATCH_UP_PAUSE: Duration = Duration::from_secs(1);
+
+/// Rounds of `run`: `clock` gives the time of each round, `sleep` waits between them, until
+/// `until` (if given) has passed. Ends with an error the drone cannot go on from (`401`).
+pub async fn run_rounds<C, S, F>(d: &mut Drone, poll: Duration, mut clock: C, mut sleep: S, until: Option<DateTime<Utc>>) -> Result<()>
+where
+    C: FnMut() -> DateTime<Utc>,
+    S: FnMut(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    let mut stalled = 0u32;
+    loop {
+        let now = clock();
+        if until.is_some_and(|u| now >= u) {
             return Ok(());
         }
-        for o in &self.state.old_sets {
-            if self.keys.remove(&self.name, &o.set)? {
-                tracing::info!(target = %self.name, set = %o.set, "key of the replaced set removed from the instance");
+        let pause = match d.round(now).await {
+            Ok(reps) => {
+                for r in reps.iter().filter(|r| !r.errors.is_empty()) {
+                    tracing::error!(target = %r.target, "{}", r.errors.join("; "));
+                }
+                next_pause(&reps, poll, &mut stalled)
+            }
+            Err(e) if e.chain().any(|c| matches!(c.downcast_ref::<SourceError>(), Some(SourceError::Unauthorized))) => return Err(e),
+            Err(e) => {
+                tracing::error!("{e:#}");
+                poll
+            }
+        };
+        sleep(pause).await;
+    }
+}
+
+impl Shipper {
+    pub fn new(cfg: &Config, target: &Target, root: Arc<dyn ObjectStore>, keys: Arc<Keys>, signer: Arc<SigningKey>) -> Result<Shipper> {
+        target.validate_shipping().with_context(|| format!("target {}", target.name))?;
+        std::fs::create_dir_all(&cfg.state_dir)?;
+        crate::state::note_target(&cfg.state_dir, &target.name)?;
+        let lock_path = cfg.state_dir.join(format!("t-{}.lock", crate::keys::target_hash(&target.name)));
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+        lock.try_lock()
+            .map_err(|_| anyhow::anyhow!("another process works on target {} ({} is locked)", target.name, lock_path.display()))?;
+        anyhow::ensure!(
+            !cfg.trusted_ack_keys.contains(&signer.public_hex()),
+            "the drone's signing key is listed in trusted_ack_keys; acknowledgements need keys of their own"
+        );
+        let state_file = StateFile::new(&cfg.state_dir, &target.name);
+        let state = state_file.load()?;
+        let mut trusted_heads = cfg.trusted_heads_keys.clone();
+        trusted_heads.push(signer.public_hex());
+        Ok(Shipper {
+            env: Arc::new(Env {
+                name: target.name.clone(),
+                target: target.clone(),
+                policy: target.policy.clone(),
+                signer,
+                instance: cfg.instance.clone(),
+                drone: cfg.drone_name(),
+                heads_interval: cfg.heads_interval,
+                alerts: cfg.alerts.clone(),
+                replicas: cfg.replicas.iter().filter(|r| r.via == target.name).cloned().collect(),
+                trusted_acks: cfg.trusted_ack_keys.clone(),
+                max_rows: cfg.max_rows,
+                answer_max: (cfg.buffer_budget / 2).max(1),
+                inline_max: cfg.inline_max,
+                part_size: cfg.part_size,
+                snapshot: cfg.mode == crate::config::Mode::Snapshot,
+            }),
+            root,
+            keys,
+            state_file,
+            state,
+            cur: None,
+            next: None,
+            alerter: Alerter::new(cfg.alerts.webhook.clone()),
+            _lock: lock,
+            lock_checked: false,
+            trusted_heads,
+            failed: None,
+            events: vec![],
+            source: BTreeMap::new(),
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.env.name
+    }
+
+    fn save(&mut self) -> Result<()> {
+        self.state.cur = self.cur.as_ref().map(|l| l.st.clone());
+        self.state.next = self.next.as_ref().map(|l| l.st.clone());
+        self.state_file.save(&self.state)?;
+        let mut links = BTreeMap::new();
+        for l in self.cur.iter().chain(self.next.iter()) {
+            links.extend(l.links.clone());
+        }
+        if !links.is_empty() {
+            self.state_file.save_links(&links)?;
+        }
+        Ok(())
+    }
+
+    /// Give every open set the links known on this instance.
+    fn load_links(&mut self) -> Result<()> {
+        let links = self.state_file.load_links()?;
+        for l in self.cur.iter_mut().chain(self.next.iter_mut()) {
+            if l.links.is_empty() {
+                l.links = links.clone();
             }
         }
         Ok(())
+    }
+
+    fn note(&mut self, id: &str, level: &str, detail: String, now: DateTime<Utc>) {
+        tracing::warn!(target = %self.env.name, alert = id, "{detail}");
+        let a = alert(id, level, &self.env.name, None, now, detail);
+        self.events.push(a);
     }
 
     /// Object Lock and put-only-new, once per start.
     async fn check_target(&mut self, now: DateTime<Utc>) -> Result<()> {
-        if !self.lock_checked {
-            if self.policy.lock.require && !self.store.lock_enabled().await? {
-                let a = alert(
-                    "backup.no_object_lock",
-                    "alarm",
-                    &self.name,
-                    None,
-                    now,
-                    format!("bucket of target {} has no Object Lock; nothing is written", self.name),
-                );
-                self.alerter.sync(&mut self.state.alerts, &self.name, vec![a]).await;
-                self.state_file.save(&self.state)?;
-                bail!("target {} has no Object Lock", self.name);
-            }
-            // put only new: the store must refuse a second, different object under the same name
-            let key = format!("probe/shipper-{}-{}.txt", self.name, now.format("%Y%m%dT%H%M%S%.6fZ"));
-            self.root.put(&key, b"i3cm-shipper start probe".to_vec(), self.policy.retain_until(now)).await?;
-            if self.root.put(&key, b"i3cm-shipper start probe, overwritten".to_vec(), None).await.is_ok() {
-                let a = alert(
-                    "backup.no_conditional_put",
-                    "alarm",
-                    &self.name,
-                    None,
-                    now,
-                    format!("target {} overwrote an object despite If-None-Match; nothing is written", self.name),
-                );
-                self.alerter.sync(&mut self.state.alerts, &self.name, vec![a]).await;
-                self.state_file.save(&self.state)?;
-                bail!("target {} does not honour If-None-Match", self.name);
-            }
-            self.lock_checked = true;
+        if self.lock_checked {
+            return Ok(());
         }
+        let env = self.env.clone();
+        if env.policy.lock.require && !self.root.lock_enabled().await? {
+            self.note(
+                "backup.no_object_lock",
+                "alarm",
+                format!("bucket of target {} has no Object Lock; nothing is written", env.name),
+                now,
+            );
+            bail!("target {} has no Object Lock", env.name);
+        }
+        // put only new: the store must refuse a second, different object under the same name
+        let key = format!("probe/shipper-{}-{}.txt", &crypto::random_key_hex()[..8], now.format("%Y%m%dT%H%M%S%.6fZ"));
+        self.root.put(&key, b"i3cm-shipper start probe".to_vec(), env.lock(now)).await?;
+        if self.root.put(&key, b"i3cm-shipper start probe, overwritten".to_vec(), None).await.is_ok() {
+            self.note(
+                "backup.no_conditional_put",
+                "alarm",
+                format!("target {} overwrote an object despite If-None-Match; nothing is written", env.name),
+                now,
+            );
+            bail!("target {} does not honour If-None-Match", env.name);
+        }
+        // records in parts: the completion must be conditional too
+        let mk = format!("{key}.parts");
+        let first = env.put_parts(&*self.root, &mk, vec![b"i3cm-shipper probe in parts".to_vec()], now).await?;
+        let again = async {
+            let u = self.root.multipart_start(&mk, None).await?;
+            let p = self.root.multipart_part(&mk, &u, 1, b"i3cm-shipper probe in parts, overwritten".to_vec()).await?;
+            match self.root.multipart_complete(&mk, &u, &[p]).await {
+                Ok(r) => Ok::<bool, anyhow::Error>(r.sha256 != first.sha256),
+                Err(e) => {
+                    let _ = self.root.multipart_abort(&mk, &u).await;
+                    let _ = e;
+                    Ok(false)
+                }
+            }
+        }
+        .await?;
+        if again {
+            self.note(
+                "backup.no_conditional_put",
+                "alarm",
+                format!("target {} overwrote a record in parts despite If-None-Match; nothing is written", env.name),
+                now,
+            );
+            bail!("target {} does not honour If-None-Match on records in parts", env.name);
+        }
+        // uploads left open by a crash: only those older than an hour (another writer's upload
+        // under the same prefix may be running)
+        for (k, u, started) in self.root.multipart_list("").await? {
+            if started.is_some_and(|t| now - t < chrono::Duration::hours(1)) {
+                continue;
+            }
+            tracing::info!(target = %env.name, key = %k, "aborting an upload left open");
+            let _ = self.root.multipart_abort(&k, &u).await;
+        }
+        self.lock_checked = true;
         Ok(())
     }
 
-    /// The key of the set open now.
-    pub fn current_set(&self) -> Option<&SetKey> {
-        self.set_key.as_ref()
-    }
-
-    fn sk(&self) -> Result<&SetKey> {
-        self.set_key.as_ref().context("no set open")
-    }
-
-    /// Heads of the chains this target takes.
-    async fn source_heads(&self) -> Result<Vec<Head>> {
-        let mut heads = self.source.heads().await?;
-        heads.retain(|h| self.target.takes(&h.chain));
-        Ok(heads)
-    }
-
     fn scope(&self, k: &SetKey) -> Scope {
-        match self.target.tenant_chain() {
-            Some(c) => Scope::Tenant { chain: k.pseudonym(&c) },
+        match self.env.target.tenant_id() {
+            Some(t) => Scope::Tenant { chain: k.pseudonym(&chain_of(t)) },
             None => Scope::Instance,
         }
     }
 
-    /// Descriptor of a set on this target, verified with the instance's keys.
-    pub async fn descriptor(&self, set: &str) -> Result<Option<SetDescriptor>> {
-        crate::sets::descriptor(&*self.root, set, &self.trusted_heads).await
-    }
-
-    /// Open the set of the state, or the newest set on the target whose key this instance holds
-    /// (a lost state), or start the first one. Returns the id of a set it started.
-    async fn open_set(&mut self, now: DateTime<Utc>) -> Result<Option<String>> {
-        if self.adopt_set().await? {
+    /// Open the sets of the state, or find the drone's own set on the target (a lost state), or
+    /// start the first one.
+    async fn open(&mut self, now: DateTime<Utc>) -> Result<Option<String>> {
+        if self.cur.is_some() {
             return Ok(None);
         }
-        Ok(Some(self.start_set(now, None).await?))
-    }
-
-    /// Open the set of the state, or find the newest one on the target this instance holds the
-    /// key of; false if there is none.
-    async fn adopt_set(&mut self) -> Result<bool> {
-        if let Some(set) = self.state.set.clone() {
-            let k = self.keys.set_key(&self.name, &set)?.with_context(|| {
-                format!("the key of set {set} of target {} is not on this instance: take it back with `set-key`, or start a new set", self.name)
+        let name = self.env.name.clone();
+        if let Some(st) = self.state.cur.clone() {
+            let k = self.keys.set_key(&name, &st.set)?.with_context(|| {
+                format!(
+                    "the key of set {} of target {name} is not on this instance: take it back with `set-key`, or start a new set",
+                    st.set
+                )
             })?;
-            self.use_set(k);
-            return Ok(true);
+            self.cur = Some(Live::new(st, k, &self.root));
+            if let Some(nx) = self.state.next.clone() {
+                match self.keys.set_key(&name, &nx.set)? {
+                    Some(k) => self.next = Some(Live::new(nx, k, &self.root)),
+                    None => self.state.next = None,
+                }
+            }
+            return Ok(None);
         }
+        // a lost state: the descriptors on the target say whose sets they are
+        let mut predecessor = None;
         for set in crate::sets::list(&*self.root).await?.into_iter().rev() {
-            if let Some(k) = self.keys.set_key(&self.name, &set)?
-                && let Some(d) = self.descriptor(&set).await?
-                && d.target == self.name
+            let Ok(Some(d)) = crate::sets::descriptor_self(&*self.root, &set).await else { continue };
+            if d.target != name {
+                continue;
+            }
+            if d.drone != self.env.drone {
+                if predecessor.is_none() {
+                    self.note(
+                        "backup.target_foreign",
+                        "alarm",
+                        format!("target {name} holds set {set} of drone {}; nothing is written", d.drone),
+                        now,
+                    );
+                    bail!("target {name} belongs to drone {}", d.drone);
+                }
+                continue;
+            }
+            if d.signing_key == self.env.signer.public_hex()
+                && let Some(k) = self.keys.set_key(&name, &set)?
                 && d.encrypted == k.encrypted
             {
-                tracing::info!(target = %self.name, set, "continuing set found on the target");
-                self.state.set = Some(set);
-                self.use_set(k);
-                return Ok(true);
+                tracing::info!(target = %name, set, "continuing the drone's set found on the target");
+                let mut st = SetState::new(&set, d.created_at, d.generation);
+                if let Some(snap) = self.first_heads_snapshot(&set, &k, now).await? {
+                    st.snapshot = Some(snap.0);
+                    st.sealed = snap.1;
+                    st.sealed_heads = snap.1;
+                }
+                // every chain the newest head state names, also of tenants that were purged or
+                // left the scope since: the set keeps naming them
+                let recovered = self.recover_chains(&set, &k, now).await?;
+                let mut live = Live::new(st, k, &self.root);
+                for (t, ch) in recovered {
+                    live.st.unreconciled.insert(t, ch);
+                }
+                live.retry_unreconciled().await;
+                self.cur = Some(live);
+                return Ok(None);
+            }
+            // the drone's own set, written with a key this instance no longer has: its lost
+            // predecessor; never written to again
+            if predecessor.is_none() {
+                predecessor = Some(set);
             }
         }
-        Ok(false)
+        let live = self.begin_set(now, predecessor).await?;
+        let set = live.st.set.clone();
+        self.cur = Some(live);
+        self.save()?;
+        Ok(Some(set))
     }
 
-    fn use_set(&mut self, k: SetKey) {
-        self.store = Arc::new(Sub::new(self.root.clone(), layout::set_prefix(&k.set)));
-        self.set_key = Some(k);
-    }
-
-    /// Start the first set of a target: from genesis where the journal still holds every chain
-    /// from there (full history), else from a base cut.
-    async fn start_set(&mut self, now: DateTime<Utc>, predecessor: Option<String>) -> Result<String> {
-        let heads = self.source_heads().await?;
-        let chains: Vec<String> = heads.iter().map(|h| h.chain.clone()).collect();
-        let mut from_genesis = true;
-        for c in &chains {
-            if !self.source.read(c, -1, 1).await?.first().is_some_and(starts_whole) {
-                from_genesis = false;
-            }
-        }
-        let bases = if from_genesis {
-            vec![]
-        } else {
-            self.source
-                .base_cut(&chains)
-                .await?
-                .context("the journal no longer starts at genesis and the source makes no base: cannot start a set")?
-        };
-        self.begin_set(now, predecessor, bases).await
-    }
-
-    async fn begin_set(&mut self, now: DateTime<Utc>, predecessor: Option<String>, bases: Vec<Base>) -> Result<String> {
+    /// Write a new set's holder files and descriptor; its chains begin at seq 1.
+    async fn begin_set(&mut self, now: DateTime<Utc>, predecessor: Option<String>) -> Result<Live> {
+        let env = self.env.clone();
         let set = layout::new_set_id(now);
-        anyhow::ensure!(self.state.set.as_deref() != Some(set.as_str()), "a set {set} exists already");
-        let k = SetKey::generate(&set, self.target.encrypt);
-        self.keys.save(&self.name, &k)?;
+        let k = SetKey::generate(&set, env.target.encrypt);
+        self.keys.save(&env.name, &k)?;
         let sub: Arc<dyn ObjectStore> = Arc::new(Sub::new(self.root.clone(), layout::set_prefix(&set)));
         let mut holders = vec![];
         if k.encrypted {
-            for r in self.target.holder_recipients()? {
+            for r in env.target.holder_recipients()? {
                 let id = crypto::holder_id(&r);
-                let data = k.wrap(&r)?;
-                let rc = sub.put(&layout::holder_key(&id), data, self.policy.retain_until(now)).await?;
-                self.confirm_on(&*sub, &rc).await?;
+                env.put(&*sub, &layout::holder_key(&id), k.wrap(&r)?, now).await?;
                 holders.push(HolderRef { id, recipient: r.to_string() });
             }
         }
+        let generation = env.policy.set.generation;
         let d = SetDescriptor {
-            v: 1,
+            v: layout::VERSION,
             set: set.clone(),
-            instance: self.instance.clone(),
-            target: self.name.clone(),
+            instance: env.instance.clone(),
+            drone: env.drone.clone(),
+            signing_key: env.signer.public_hex(),
+            target: env.name.clone(),
             scope: self.scope(&k),
             encrypted: k.encrypted,
             holders,
             check: if k.encrypted { k.check() } else { String::new() },
             created_at: now,
             predecessor,
+            generation,
         };
-        let r = sub.put(layout::DESCRIPTOR, Signed::sign(&self.signer, KIND_SET, &d)?, self.policy.retain_until(now)).await?;
-        self.confirm_on(&*sub, &r).await?;
-        // from here on the target's state is the new set's
-        if let Some(old) = self.state.set.take() {
-            self.state.old_sets.push(OldSet {
-                set: old,
-                replaced_at: now,
-                retired: false,
-            });
-        }
-        let old_sets = std::mem::take(&mut self.state.old_sets);
-        let gaps_handled = std::mem::take(&mut self.state.gaps_handled);
-        self.state = TargetState {
-            set: Some(set.clone()),
-            old_sets,
-            gaps_handled,
-            alerts: std::mem::take(&mut self.state.alerts),
-            ..Default::default()
-        };
-        self.reconciled.clear();
-        self.use_set(k);
-        self.state_file.save(&self.state)?;
-        for b in &bases {
-            self.write_base(b, now).await.with_context(|| format!("base of {}", b.chain))?;
-            self.reconciled.insert(b.chain.clone());
-        }
-        tracing::info!(target = %self.name, set, bases = bases.len(), "new set");
-        Ok(set)
-    }
-
-    /// Start a new set.
-    ///
-    /// 1. Bring the current set up to the source (forced flush), then take the base cut, then bring
-    ///    it up to the cut. Unless `force`, every chain of the cut must be in the old set up to its
-    ///    base, complete with its contents and not forked; otherwise nothing is switched.
-    /// 2. Write the new set (holders, descriptor, bases) and its first head state.
-    /// 3. Only then the old set's last head state, naming its successor; the keys of replaced sets
-    ///    leave the instance once the new set has a head state. The old set stays on the target
-    ///    until it is retired.
-    ///
-    /// `force` also starts a new set when the old one cannot be continued (its key is lost).
-    pub async fn new_set(&mut self, now: DateTime<Utc>, force: bool) -> Result<RoundReport> {
-        self.new_set_inner(now, force, &BTreeSet::new()).await
-    }
-
-    /// `tolerate`: chains whose lag in the old set is expected (a recorded gap); any other
-    /// chain that is incomplete or forked still stops the switch.
-    async fn new_set_inner(&mut self, now: DateTime<Utc>, force: bool, tolerate: &BTreeSet<String>) -> Result<RoundReport> {
-        let mut rep = RoundReport::default();
-        let mut alerts = vec![];
-        self.check_target(now).await?;
-        if self.set_key.is_none() {
-            match self.adopt_set().await {
-                Ok(_) => {}
-                Err(e) if force => tracing::warn!(target = %self.name, "the current set cannot be continued, starting a new one: {e:#}"),
-                Err(e) => return Err(e.context("the current set cannot be continued; `new-set --force` starts a new one without bringing it up to the cut")),
-            }
-        }
-        let old = self.state.set.clone();
-        let old_open = self.set_key.is_some();
-        if old_open {
-            self.ship_all(now, true, &mut rep, &mut alerts).await?;
-        }
-        let heads = self.source_heads().await?;
-        let chains: Vec<String> = heads.iter().map(|h| h.chain.clone()).collect();
-        let bases = self.source.base_cut(&chains).await?.context("the source makes no base cut; a new set needs one")?;
-        if old_open {
-            // what came between the first pass and the cut; only this pass decides
-            rep.errors.clear();
-            self.ship_all(now, true, &mut rep, &mut alerts).await?;
-            let mut problems = rep.errors.clone();
-            for b in bases.iter().filter(|b| !tolerate.contains(&b.chain)) {
-                match self.state.chains.get(&b.chain) {
-                    Some(_) if self.forked.contains(&b.chain) => problems.push(format!("{} is forked", b.chain)),
-                    Some(st) if st.shipped_seq < b.seq => problems.push(format!("{} is at {} in the old set, the cut at {}", b.chain, st.shipped_seq, b.seq)),
-                    // after a gap, contents still waiting (a window) do not hold up the switch
-                    Some(st) if st.complete_seq() < st.shipped_seq && tolerate.is_empty() => {
-                        problems.push(format!("{}: contents after {} not yet in the old set", b.chain, st.complete_seq()))
-                    }
-                    Some(_) => {}
-                    None => problems.push(format!("{} is not in the old set", b.chain)),
-                }
-            }
-            if !problems.is_empty() && !force {
-                self.state_file.save(&self.state)?;
-                bail!("the old set is not complete up to the cut, nothing switched: {}", problems.join("; "));
-            }
-            rep.errors.clear();
-        }
-        let old_ctx = (self.state.clone(), self.store.clone(), self.set_key.clone());
-        let made = self.begin_set(now, old.clone(), bases).await?;
-        // gapped chains are skipped only in the old set
-        self.gapped.clear();
-        rep.new_set = Some(made.clone());
-        rep.bases = self.state.chains.len();
-        // chains that came after the cut
-        self.ship_all(now, false, &mut rep, &mut alerts).await?;
-        let mut rep = self.finish_round(now, true, None, rep, alerts).await?;
-        if rep.heads && old_open {
-            // the old set's last head state names its successor (the new set's descriptor names
-            // its predecessor as well, so a crash here loses nothing)
-            let new_state = std::mem::replace(&mut self.state, old_ctx.0);
-            let new_store = std::mem::replace(&mut self.store, old_ctx.1);
-            let new_key = std::mem::replace(&mut self.set_key, old_ctx.2);
-            let r = self.write_heads(now, Some(made.clone())).await;
-            self.state = new_state;
-            self.store = new_store;
-            self.set_key = new_key;
-            if let Err(e) = r {
-                rep.errors.push(format!("last head state of the old set: {e:#}"));
-            }
-        }
-        self.drop_old_keys()?;
-        self.state_file.save(&self.state)?;
-        Ok(rep)
+        env.put(&*sub, layout::DESCRIPTOR, Signed::sign(&env.signer, KIND_SET, &d)?, now).await?;
+        tracing::info!(target = %env.name, set, "new set");
+        let mut live = Live::new(SetState::new(&set, now, generation), k, &self.root);
+        live.heads_due = true;
+        Ok(live)
     }
 
     /// Wrap the current set's data key for another holder (a file of its own each time).
     pub async fn add_holder(&mut self, recipient: &crypto::Recipient, now: DateTime<Utc>) -> Result<String> {
-        if self.set_key.is_none() {
-            self.open_set(now).await?;
-        }
-        let k = self.sk()?.clone();
-        anyhow::ensure!(k.encrypted, "set {} is plain: it has no holders", k.set);
+        self.check_target(now).await?;
+        self.open(now).await?;
+        let live = self.cur.as_ref().context("no set open")?;
+        anyhow::ensure!(live.key.encrypted, "set {} is plain: it has no holders", live.st.set);
         let id = crypto::holder_id(recipient);
-        let r = self.store.put(&layout::holder_key(&id), k.wrap(recipient)?, self.policy.retain_until(now)).await?;
-        self.confirm(&r).await?;
+        self.env.put(&*live.store, &layout::holder_key(&id), live.key.wrap(recipient)?, now).await?;
         Ok(id)
     }
 
-    async fn ship_all(&mut self, now: DateTime<Utc>, force: bool, rep: &mut RoundReport, alerts: &mut Vec<Alert>) -> Result<()> {
-        let heads = self.source_heads().await?;
-        self.source_heads = heads.iter().map(|h| (h.chain.clone(), h.clone())).collect();
-        self.forked.clear();
-        for h in &heads {
-            // a gapped chain only up to before its gap (into the old set)
-            let h = match self.gapped.get(&h.chain) {
-                Some(&upto) => {
-                    if self.state.chains.get(&h.chain).is_some_and(|st| st.shipped_seq >= upto) {
-                        continue;
-                    }
-                    &Head {
-                        seq: upto.min(h.seq),
-                        closed: false,
-                        ..h.clone()
-                    }
-                }
-                None => h,
-            };
-            if let Err(e) = self.ship_chain(h, now, force, rep).await {
-                // the next round looks at the target again before it writes
-                self.reconciled.remove(&h.chain);
-                // a hole the kernel recorded as a gap since this round began is no fork: the next
-                // round starts a new set for it
-                if matches!(e, ChainError::Fork(_)) {
-                    let st_complete = self.state.chains.get(&h.chain).map_or(-1, |s| s.complete_seq());
-                    if self.source.gaps().await?.iter().any(|g| g.chain == h.chain && g.to_seq > st_complete) {
-                        tracing::warn!(target = %self.name, chain = %h.chain, "gap in the journal: a new set follows in the next round");
-                        continue;
-                    }
-                }
-                let (id, lvl, msg) = match e {
-                    ChainError::Fork(m) => {
-                        self.forked.insert(h.chain.clone());
-                        ("backup.fork", "alarm", m)
-                    }
-                    ChainError::Other(e) => ("backup.ship_error", "warn", format!("{e:#}")),
-                };
-                tracing::error!(target = %self.name, chain = %h.chain, "{msg}");
-                alerts.push(alert(id, lvl, &self.name, Some(&h.chain), now, msg.clone()));
-                rep.errors.push(msg);
-                self.lag_of_failed(h, now, alerts).await;
+    /// Get ready for a round: check the target, open the sets.
+    async fn prepare(&mut self, now: DateTime<Utc>) -> Result<Option<String>> {
+        self.failed = None;
+        self.events.clear();
+        self.check_target(now).await?;
+        let made = self.open(now).await?;
+        self.load_links()?;
+        self.drop_old_keys()?;
+        self.new_set_due(now).await?;
+        Ok(made)
+    }
+
+    /// Remove the keys of replaced sets from the instance (idempotent: also after a crash between
+    /// the switch and the removal).
+    fn drop_old_keys(&mut self) -> Result<()> {
+        for o in &self.state.old_sets {
+            if self.keys.remove(&self.env.name, &o.set)? {
+                tracing::info!(target = %self.env.name, set = %o.set, "key of the replaced set removed from the instance");
             }
         }
         Ok(())
     }
 
-    async fn finish_round(&mut self, now: DateTime<Utc>, due: bool, successor: Option<String>, mut rep: RoundReport, mut alerts: Vec<Alert>) -> Result<RoundReport> {
-        let forked = self.forked.clone();
-        if let Some(m) = self.gap_note.take() {
-            alerts.push(alert("backup.journal_gap", "warn", &self.name, None, now, format!("{m}; a new set was started")));
-        }
-        if due {
-            match self.write_heads(now, successor).await {
-                Ok(()) => rep.heads = true,
-                Err(e) => {
-                    alerts.push(alert("backup.heads_error", "warn", &self.name, None, now, format!("{e:#}")));
-                    rep.errors.push(format!("{e:#}"));
+    fn lives(&mut self) -> Vec<&mut Live> {
+        self.cur.iter_mut().chain(self.next.iter_mut()).collect()
+    }
+
+    /// Read every tenant of the target into every set being written.
+    /// `outside`: bytes collected by the drone's other targets; `budget`: the drone's
+    /// `buffer_budget`. Above it, the largest collected chains are written at once, also in the
+    /// middle of the round.
+    async fn collect(&mut self, source: &dyn Source, tenants: &[Tenant], now: DateTime<Utc>, outside: u64, budget: u64) {
+        let env = self.env.clone();
+        let mine: Vec<&Tenant> = tenants.iter().filter(|t| env.target.takes(&t.id)).collect();
+        self.source = mine.iter().map(|t| (t.id.clone(), (*t).clone())).collect();
+        for which in [false, true] {
+            let other = if which { self.cur.as_ref() } else { self.next.as_ref() }.map_or(0, |l| l.collected_bytes());
+            let Some(live) = (if which { self.next.as_mut() } else { self.cur.as_mut() }) else {
+                continue;
+            };
+            if !live.st.unreconciled.is_empty() {
+                live.retry_unreconciled().await;
+            }
+            if live.st.sealed {
+                continue;
+            }
+            // a snapshot drone fixes its point in the first round: every tenant up to its seq now
+            if env.snapshot && live.st.snapshot.is_none() {
+                live.st.snapshot = Some(mine.iter().map(|t| (t.id.clone(), t.seq)).collect());
+                live.heads_due = true;
+            }
+            let mine: Vec<&Tenant> = match &live.st.snapshot {
+                Some(s) => mine.iter().copied().filter(|t| s.contains_key(&t.id)).collect(),
+                None => mine.clone(),
+            };
+            let present: BTreeSet<&str> = mine.iter().map(|t| t.id.as_str()).collect();
+            // tenants that fell out of the scope rest
+            for (t, ch) in live.st.chains.iter_mut() {
+                ch.out_of_scope = !present.contains(t.as_str()) && !ch.closed;
+            }
+            // the largest lag first
+            let mut order: Vec<&Tenant> = mine.clone();
+            order.sort_by_key(|t| std::cmp::Reverse(t.seq - live.st.chains.get(&t.id).map_or(0, |c| c.shipped_seq)));
+            for t in order {
+                match Self::collect_one(live, &env, source, t, now).await {
+                    Ok(more) => live.behind |= more,
+                    Err(e) => Self::chain_failed(live, &t.id, e),
+                }
+                while outside + other + live.collected_bytes() > budget {
+                    if !live.flush_largest(&env, now).await {
+                        break;
+                    }
                 }
             }
         }
-        // watermarks back to the instance; none for a forked chain
-        let report = TargetReport {
-            name: self.name.clone(),
-            mandatory: self.mandatory,
-            kind: match self.target.tenant_chain() {
-                Some(_) => "s3 tenant".into(),
-                None => "s3".into(),
-            },
-            location: self.location.clone(),
-            avv: self.avv.clone(),
-            heartbeat_at: now,
-            config_hash: self.config_hash.clone(),
-        };
-        let acks: Vec<Ack> = self
-            .state
-            .chains
-            .iter()
-            .filter(|(c, _)| self.source_heads.contains_key(*c))
-            .map(|(c, st)| {
-                // a forked chain is acknowledged as holding nothing: the instance must not clean up
-                // what the target does not hold, also not from an acknowledgement before the fork
-                let fork = forked.contains(c);
-                Ack {
-                    target: self.name.clone(),
-                    chain: c.clone(),
-                    shipped_seq: if fork { -1 } else { st.shipped_seq },
-                    complete_seq: if fork { -1 } else { st.complete_seq() },
-                    acked_at: now,
-                    receipt: if fork {
-                        "fork".into()
-                    } else {
-                        format!("{}{}", layout::set_prefix(self.state.set.as_deref().unwrap_or_default()), st.last_manifest_key.clone().unwrap_or_default())
-                    },
+    }
+
+    async fn collect_one(live: &mut Live, env: &Env, source: &dyn Source, t: &Tenant, now: DateTime<Utc>) -> Result<bool, ChainError> {
+        let tenant = t.id.as_str();
+        let known = live.st.chains.contains_key(tenant);
+        if t.purged {
+            if !known {
+                return Ok(false);
+            }
+            let ch = live.st.chains.get(tenant).expect("known");
+            if ch.closed {
+                return Ok(false);
+            }
+            if !live.reconciled.contains(tenant) {
+                live.reconcile(tenant).await?;
+            }
+            // read entries go at once; the chain closes at its last position
+            live.flush(env, tenant, now).await?;
+            let ch = live.chain(tenant);
+            if ch.shipped_seq < ch.source_seq {
+                ch.closed_incomplete = Some((ch.shipped_seq, ch.source_seq));
+            }
+            ch.closed = true;
+            ch.unread_at = None;
+            live.heads_due = true;
+            return Ok(false);
+        }
+        if !known {
+            let ch = live.chain(tenant);
+            ch.life_id = t.life_id.clone();
+            ch.created_at = t.created_at.clone();
+        }
+        live.chain(tenant).row = Some(t.raw.clone());
+        if !live.reconciled.contains(tenant)
+            && let Err(e) = live.reconcile(tenant).await
+        {
+            // a chain begun here that the target could not confirm is named nowhere yet
+            if !known {
+                live.st.chains.remove(tenant);
+            }
+            return Err(e);
+        }
+        let ch = live.chain(tenant);
+        if ch.closed {
+            if ch.rewound.is_none() {
+                ch.rewound = Some("a purged tenant came back under the same id".into());
+            }
+            return Ok(false);
+        }
+        if ch.rewound.is_some() {
+            return Ok(false);
+        }
+        ch.source_seq = t.seq;
+        if ch.life_id.is_none() {
+            ch.life_id = t.life_id.clone();
+        }
+        if ch.created_at.is_none() {
+            ch.created_at = t.created_at.clone();
+        }
+        if let (Some(a), Some(b)) = (&ch.life_id, &t.life_id)
+            && a != b
+        {
+            return Err(ChainError::Rewound(format!("the tenant's life changed ({a} to {b})")));
+        }
+        if let (Some(a), Some(b)) = (&ch.created_at, &t.created_at)
+            && a != b
+        {
+            return Err(ChainError::Rewound(format!("the tenant was created anew ({a} to {b})")));
+        }
+        let limit = live.st.snapshot.as_ref().map(|s| s.get(tenant).copied().unwrap_or(0));
+        live.read(env, source, t, limit, now).await
+    }
+
+    fn chain_failed(live: &mut Live, tenant: &str, e: ChainError) {
+        // the next round looks at the target again before it writes
+        live.reconciled.remove(tenant);
+        match e {
+            ChainError::Gap(m) => {
+                live.event(tenant, "backup.source_gap", "alarm", format!("nothing written: {m}"));
+            }
+            ChainError::Rewound(m) => {
+                tracing::error!(set = %live.st.set, tenant, "source rewound: {m}");
+                live.collected.remove(tenant);
+                live.chain(tenant).rewound = Some(m);
+                live.heads_due = true;
+            }
+            ChainError::Incomplete => {
+                tracing::warn!(set = %live.st.set, tenant, "an answer ended without its end line; asked again next round");
+            }
+            ChainError::Unknown => {
+                live.chain(tenant).out_of_scope = true;
+            }
+            ChainError::Source(SourceError::Unreachable(m)) => {
+                live.event(tenant, "backup.source_unreachable", "warn", m);
+            }
+            ChainError::Source(SourceError::Denied(m)) => {
+                live.event(tenant, "backup.source_denied", "alarm", format!("the kernel refused the changes ({m}); nothing is written"));
+            }
+            ChainError::Source(SourceError::Unauthorized) => live.unauthorized = true,
+            ChainError::Source(SourceError::NoToken(m)) => tracing::warn!(tenant, "no token yet: {m}"),
+            ChainError::Source(e) => live.event(tenant, "backup.ship_error", "warn", format!("{e}")),
+            ChainError::Fork(m) => live.event(tenant, "backup.fork", "alarm", m),
+            ChainError::Other(e) => live.event(tenant, "backup.ship_error", "warn", format!("{e:#}")),
+        }
+    }
+
+    /// Write what is due: segments by the flush rule, a closing chain at once.
+    async fn write_due(&mut self, now: DateTime<Utc>, force: bool) {
+        let env = self.env.clone();
+        for live in self.lives() {
+            let due: Vec<String> = live
+                .collected
+                .iter()
+                .filter(|(t, c)| {
+                    let closing = live.st.chains.get(*t).is_some_and(|ch| ch.closed) || live.st.snapshot.is_some();
+                    let oversized = c.sizes.iter().any(|n| *n > env.policy.flush.max_bytes());
+                    force || oversized || env.policy.should_flush(c.bytes, c.first_at(), now, closing)
+                })
+                .map(|(t, _)| t.clone())
+                .collect();
+            for t in due {
+                if let Err(e) = live.flush(&env, &t, now).await {
+                    Self::chain_failed(live, &t, ChainError::Other(e));
                 }
-            })
-            .collect();
-        self.source.report(&report, &acks).await?;
-        let mut replica_alerts: BTreeMap<String, Vec<Alert>> = BTreeMap::new();
-        // segment times only as far back as the slowest replica still needs them
-        let mut min_complete: BTreeMap<String, i64> = BTreeMap::new();
-        if rep.heads && !self.replicas.is_empty() {
-            match self.replica_acks().await {
-                Ok(list) => {
-                    for (r, racks, bad) in list {
-                        let ra_alerts = replica_alerts.entry(r.name.clone()).or_default();
-                        for b in bad {
-                            ra_alerts.push(alert("backup.replica_ack_invalid", "alarm", &r.name, None, now, b));
-                        }
-                        let by_chain: BTreeMap<&String, &ReplicaAck> = racks.iter().map(|(c, a)| (c, a)).collect();
-                        let newest = racks.iter().map(|(_, a)| a.at).max();
-                        let mut ra = vec![];
-                        for (chain, st) in &self.state.chains {
-                            let complete = by_chain.get(chain).map_or(-1, |a| a.complete);
-                            if let Some(a) = by_chain.get(chain) {
-                                ra.push(Ack {
-                                    target: r.name.clone(),
-                                    chain: chain.clone(),
-                                    shipped_seq: a.last,
-                                    complete_seq: a.complete,
-                                    acked_at: a.at,
-                                    receipt: a.manifest.clone(),
-                                });
-                            }
-                            // lag of the replica: from the oldest entry this target holds and the replica not
-                            let t = if complete < st.complete_seq() {
-                                match st.time_after(complete) {
-                                    Some(t) => Some(t),
-                                    // not remembered (adopted manifests, lost state): ask the source
-                                    None => self.source.read(chain, complete, 1).await.ok().and_then(|es| es.first().map(|e| e.committed_at)).or(st
-                                        .seg_times
-                                        .values()
-                                        .next()
-                                        .copied()),
-                                }
-                            } else {
-                                None
-                            };
-                            if let Some(t) = t
-                                && let Some((id, lvl)) = level(age(now, t), &self.alerts)
-                            {
-                                ra_alerts.push(alert(
-                                    id,
-                                    lvl,
-                                    &r.name,
-                                    Some(chain),
-                                    now,
-                                    format!("replica {} lacks entries of {chain} since {}s", r.name, age(now, t).as_secs()),
-                                ));
-                            }
-                        }
-                        let rr = TargetReport {
-                            name: r.name.clone(),
-                            mandatory: r.mandatory,
-                            kind: format!("replica via {}", self.name),
-                            location: r.location.clone(),
-                            avv: r.avv.clone(),
-                            // a replica that never acknowledged has no heartbeat
-                            heartbeat_at: newest.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
-                            config_hash: self.config_hash.clone(),
-                        };
-                        self.source.report(&rr, &ra).await?;
-                        for chain in self.state.chains.keys() {
-                            let c = by_chain.get(chain).map_or(-1, |a| a.complete);
-                            let m = min_complete.entry(chain.clone()).or_insert(c);
-                            *m = (*m).min(c);
+            }
+        }
+    }
+
+    /// Send pending contents of every set being written.
+    async fn send_contents(&mut self, source: &dyn Source, cache: &mut ContentCache, now: DateTime<Utc>) {
+        let env = self.env.clone();
+        for live in self.lives() {
+            live.send_contents(&env, source, cache, now).await;
+        }
+    }
+
+    /// Tenant list, head state, alerts, state.
+    async fn finish(&mut self, now: DateTime<Utc>, source_known: bool) -> RoundReport {
+        let env = self.env.clone();
+        let mut rep = RoundReport {
+            target: env.name.clone(),
+            ..Default::default()
+        };
+        let trusted = self.trusted_heads.clone();
+        let tenants: Vec<Tenant> = self.source.values().cloned().collect();
+        let mut alerts: Vec<Alert> = std::mem::take(&mut self.events);
+        if self.failed.is_none()
+            && source_known
+            && let Err(e) = self.switch_if_ready(now).await
+        {
+            alerts.push(alert("backup.ship_error", "warn", &env.name, None, now, format!("switch to the new set: {e:#}")));
+        }
+        if self.failed.is_none() {
+            for live in self.cur.iter_mut().chain(self.next.iter_mut()) {
+                if source_known && !live.st.sealed {
+                    let refs: Vec<&Tenant> = tenants.iter().filter(|t| live.st.snapshot.as_ref().is_none_or(|s| s.contains_key(&t.id))).collect();
+                    if let Err(e) = live.write_tenants(&env, &refs, now).await {
+                        live.events.push((String::new(), "backup.ship_error", "warn", format!("tenant list: {e:#}")));
+                    }
+                }
+                if !live.st.sealed
+                    && let Some(snap) = &live.st.snapshot
+                    && live.collected.is_empty()
+                    && snap.iter().all(|(t, q)| match live.st.chains.get(t) {
+                        Some(c) => (c.shipped_seq >= *q || c.resting()) && c.contents.is_empty() && c.unlisted.is_empty() && c.waived.is_empty(),
+                        // purged before it was read: nothing of it can come
+                        None => *q == 0 || tenants.iter().any(|x| &x.id == t && x.purged),
+                    })
+                {
+                    live.st.sealed = true;
+                    live.st.sealed_heads = false;
+                    live.heads_due = true;
+                    let n = snap.len();
+                    live.event(
+                        "",
+                        "backup.snapshot_complete",
+                        "info",
+                        format!("set {} holds every tenant ({n}) up to the snapshot point; sealed", live.st.set),
+                    );
+                }
+                if !live.st.sealed {
+                    live.renew(&env, now, 1000).await;
+                }
+                // while catching up, a head state at most every `min(heads_interval, 30 s)`; one
+                // as soon as a round ends caught up
+                let catching = env.heads_interval.min(Duration::from_secs(30));
+                let due = live.heads_due
+                    || (live.st.sealed && !live.st.sealed_heads)
+                    || (live.st.written && (!live.behind || live.st.heads_at.is_none_or(|t| age(now, t) >= catching)))
+                    || live.st.heads_at.is_none_or(|t| age(now, t) >= env.heads_interval);
+                if due && !(live.st.sealed && live.st.sealed_heads) {
+                    match live.write_heads(&env, now, None, &trusted).await {
+                        Ok(()) => rep.heads = true,
+                        Err(e) => {
+                            live.events.push((String::new(), "backup.heads_error", "warn", format!("{e:#}")));
+                            rep.errors.push(format!("{e:#}"));
                         }
                     }
                 }
-                Err(e) => alerts.push(alert("backup.replica_ack_error", "warn", &self.name, None, now, format!("{e:#}"))),
             }
-            for (chain, st) in self.state.chains.iter_mut() {
-                if let Some(c) = min_complete.get(chain) {
-                    st.seg_times.retain(|last, _| *last > *c);
+        }
+        for live in self.cur.iter_mut().chain(self.next.iter_mut()) {
+            rep.segments += live.segments;
+            rep.contents += live.contents;
+            // behind counts only with something written: a target that refuses writes is not caught up by reading faster
+            rep.behind |= live.behind && live.segments > 0;
+            rep.read |= live.read_any;
+            live.read_any = false;
+            live.segments = 0;
+            live.contents = 0;
+            live.behind = false;
+            for (t, id, lvl, detail) in live.events.drain(..) {
+                let chain = (!t.is_empty()).then(|| chain_of(&t));
+                if lvl != "info" {
+                    rep.errors.push(format!("{id}: {detail}"));
+                }
+                alerts.push(alert(id, lvl, &env.name, chain.as_deref(), now, detail));
+            }
+            for (t, ids) in live.unavailable(env.alerts.alarm, now) {
+                let chain = chain_of(&t);
+                alerts.push(alert(
+                    "backup.content_unavailable",
+                    "alarm",
+                    &env.name,
+                    Some(&chain),
+                    now,
+                    format!("contents missing in the source without a redaction or purge: objects {ids}"),
+                ));
+            }
+            for (t, ch) in &live.st.chains {
+                let chain = chain_of(t);
+                if let Some((seq, d)) = ch.unreadable.first_key_value() {
+                    let detail = format!("{} rows cannot be read, the first at seq {seq}: {d}; complete stays below it", ch.unreadable.len());
+                    rep.errors.push(format!("backup.ship_error: {detail}"));
+                    alerts.push(alert("backup.ship_error", "alarm", &env.name, Some(&chain), now, detail));
+                }
+                if let Some(m) = &ch.rewound {
+                    alerts.push(alert(
+                        "backup.source_rewound",
+                        "alarm",
+                        &env.name,
+                        Some(&chain),
+                        now,
+                        format!("nothing more is written to this chain: {m}"),
+                    ));
+                } else if ch.out_of_scope {
+                    alerts.push(alert(
+                        "backup.tenant_out_of_scope",
+                        "warn",
+                        &env.name,
+                        Some(&chain),
+                        now,
+                        "the tenant is no longer in the drone's scope; its chain rests",
+                    ));
+                } else if let Some((a, b)) = ch.closed_incomplete {
+                    alerts.push(alert(
+                        "backup.tenant_closed_incomplete",
+                        "warn",
+                        &env.name,
+                        Some(&chain),
+                        now,
+                        format!("the purged tenant's chain ends at {a}, the source had reached {b}"),
+                    ));
                 }
             }
-        } else if self.replicas.is_empty() {
-            for st in self.state.chains.values_mut() {
-                let c = st.complete_seq();
-                st.seg_times.retain(|last, _| *last > c);
-            }
         }
-        self.lag_alerts(now, &mut alerts);
-        // a failed chain may also carry a lag alert from its state: keep one per id and chain
+        if source_known {
+            alerts.extend(self.lag_alerts(now));
+        }
+        if let Some(f) = &self.failed {
+            rep.errors.push(f.clone());
+        }
+        // one per id and chain
         let mut seen = BTreeSet::new();
         alerts.retain(|a| seen.insert(crate::alerts::key(a)));
-        self.alerter.sync(&mut self.state.alerts, &self.name, alerts).await;
-        if rep.heads {
-            for r in self.replicas.clone() {
-                let ra = replica_alerts.remove(&r.name).unwrap_or_default();
-                self.alerter.sync(&mut self.state.alerts, &r.name, ra).await;
+        self.alerter.sync(&mut self.state.alerts, &env.name, alerts, &mut self.state.outbox, now).await;
+        rep.set = self.cur.as_ref().map(|l| l.st.set.clone());
+        if let Err(e) = self.save() {
+            rep.errors.push(format!("state: {e:#}"));
+        }
+        rep
+    }
+
+    fn lag_alerts(&self, now: DateTime<Utc>) -> Vec<Alert> {
+        let mut out = vec![];
+        let Some(live) = self.cur.as_ref() else { return out };
+        for (t, ch) in &live.st.chains {
+            if ch.resting() || ch.out_of_scope {
+                continue;
+            }
+            let mut oldest = live.lag(t, ch);
+            // read nothing in this round although the source has more: since the source's time
+            if oldest.is_none()
+                && ch.shipped_seq < ch.source_seq
+                && !live.collected.contains_key(t)
+                && let Some(src) = self.source.get(t)
+            {
+                oldest = src.last_seq_at;
+            }
+            if let Some(o) = oldest
+                && let Some((id, lvl)) = level(age(now, o), &self.env.alerts)
+            {
+                let chain = chain_of(t);
+                out.push(alert(
+                    id,
+                    lvl,
+                    &self.env.name,
+                    Some(&chain),
+                    now,
+                    format!("{chain}: oldest transaction not complete on {} is {}s old", self.env.name, age(now, o).as_secs()),
+                ));
             }
         }
-        self.state_file.save(&self.state)?;
-        Ok(rep)
+        out
+    }
+
+    /// Raise the lag alerts of what was read before writing (so a late start shows up even when
+    /// the round catches up at once).
+    async fn sync_lag(&mut self, now: DateTime<Utc>) {
+        let lag = self.lag_alerts(now);
+        if lag.is_empty() {
+            return;
+        }
+        let mut keep: Vec<Alert> = self.state.alerts.values().filter(|a| a.target == self.env.name).cloned().collect();
+        keep.extend(lag);
+        let mut seen = BTreeSet::new();
+        keep.retain(|a| seen.insert(crate::alerts::key(a)));
+        let name = self.env.name.clone();
+        self.alerter.sync(&mut self.state.alerts, &name, keep, &mut self.state.outbox, now).await;
+    }
+
+    /// The source cannot be read in this round: only head states (the dead man's switch), and
+    /// the alert.
+    async fn idle(&mut self, now: DateTime<Utc>, alert_: Option<Alert>) -> RoundReport {
+        if let Some(a) = alert_ {
+            self.events.push(a);
+        }
+        self.finish(now, false).await
+    }
+
+    /// Start a new set beside the current one; it is built from seq 0 and takes over once it
+    /// has reached the current one. `force`: also when the current set is not complete, and
+    /// switch as soon as the new set has a head state.
+    pub async fn plan_new_set(&mut self, force: bool, now: DateTime<Utc>) -> Result<()> {
+        anyhow::ensure!(self.next.is_none(), "a new set is being built already");
+        anyhow::ensure!(!self.env.snapshot, "a snapshot drone writes one set only");
+        anyhow::ensure!(self.cur.is_some(), "no set open");
+        if self.incomplete() && !force {
+            bail!("the current set of target {} is not complete; use --force to replace it anyway", self.env.name);
+        }
+        self.start_next(force, now).await
+    }
+
+    /// The chains of the newest valid head state of a set, with the tenant row the set's tenant
+    /// list holds for each (a lost state).
+    async fn recover_chains(&self, set: &str, k: &SetKey, now: DateTime<Utc>) -> Result<Vec<(String, ChainState)>> {
+        let store = Sub::new(self.root.clone(), layout::set_prefix(set));
+        let trusted = vec![self.env.signer.public_hex()];
+        let (Some(h), _) = crate::replicate::latest_heads(&store, set, &trusted, now).await? else {
+            return Ok(vec![]);
+        };
+        let Some(t) = &h.body.tenants else { return Ok(vec![]) };
+        let data = store.get(&t.key).await?.context("tenant list missing")?;
+        let plain = open_record(k, t, &data, &layout::tenants_context(&t.key))?;
+        let list: TenantList = serde_json::from_slice(&plain)?;
+        let mut out = vec![];
+        for row in list.tenants {
+            let Some(id) = row["id"].as_str().map(String::from) else { continue };
+            let p = k.pseudonym(&chain_of(&id));
+            let Some(hc) = h.body.chains.iter().find(|c| c.chain == p) else { continue };
+            let mut ch = ChainState::new(p);
+            ch.closed = hc.closed;
+            ch.source_seq = hc.source_seq;
+            ch.life_id = row["lifeId"].as_str().map(String::from);
+            ch.created_at = row["createdAt"].as_str().map(String::from);
+            ch.row = Some(row);
+            out.push((id, ch));
+        }
+        Ok(out)
+    }
+
+    /// The snapshot point (by tenant) and the seal of a set of this drone, from its head states
+    /// on the target (`mode = "snapshot"` after a lost state).
+    async fn first_heads_snapshot(&self, set: &str, k: &SetKey, now: DateTime<Utc>) -> Result<Option<(BTreeMap<String, i64>, bool)>> {
+        if !self.env.snapshot {
+            return Ok(None);
+        }
+        let store = Sub::new(self.root.clone(), layout::set_prefix(set));
+        let trusted = vec![self.env.signer.public_hex()];
+        let keys = store.list("heads/", None).await?;
+        let Some(first) = keys.first() else { return Ok(None) };
+        let bytes = store.get(first).await?.context("heads listed but not found")?;
+        let body: HeadsBody = serde_json::from_slice(&Signed::open(&bytes, KIND_HEADS, &trusted)?)?;
+        let Some(snap) = body.snapshot else { return Ok(None) };
+        let (latest, _) = crate::replicate::latest_heads(&store, set, &trusted, now).await?;
+        let sealed = latest.is_some_and(|h| h.body.sealed);
+        // pseudonyms back to tenants: the tenant list of the set names them
+        let mut out = BTreeMap::new();
+        if let Some(t) = &body.tenants {
+            let data = store.get(&t.key).await?.context("tenant list missing")?;
+            let plain = open_record(k, t, &data, &layout::tenants_context(&t.key))?;
+            let list: TenantList = serde_json::from_slice(&plain)?;
+            for row in list.tenants {
+                if let Some(id) = row["id"].as_str()
+                    && let Some(q) = snap.get(&k.pseudonym(&chain_of(id)))
+                {
+                    out.insert(id.to_string(), *q);
+                }
+            }
+        }
+        Ok(Some((out, sealed)))
+    }
+
+    /// Whether the current set lacks something the source had: entries not read or not written,
+    /// contents not sent.
+    fn incomplete(&self) -> bool {
+        let Some(cur) = &self.cur else { return false };
+        cur.st
+            .chains
+            .values()
+            .any(|c| !c.resting() && !c.out_of_scope && (c.complete_seq() < c.source_seq || !c.contents.is_empty()))
+            || !cur.collected.is_empty()
+    }
+
+    /// A new set is due by the target's policy: a higher generation, the age of the set, a
+    /// rewound source.
+    async fn new_set_due(&mut self, now: DateTime<Utc>) -> Result<()> {
+        if self.next.is_some() || self.env.snapshot {
+            return Ok(());
+        }
+        let Some(cur) = &self.cur else { return Ok(()) };
+        let p = &self.env.policy.set;
+        let why = if p.generation > cur.st.generation {
+            Some(format!("generation {} (set has {})", p.generation, cur.st.generation))
+        } else if p.max_age.is_some_and(|a| age(now, cur.st.created_at) >= a) {
+            Some("the set reached max_age".to_string())
+        } else if p.on_rewind == crate::config::OnRewind::NewSet && cur.st.chains.values().any(|c| c.rewound.is_some()) {
+            Some("a chain was rewound (on_rewind = new-set)".to_string())
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            tracing::info!(target = %self.env.name, "new set: {why}");
+            self.start_next(false, now).await?;
+        }
+        Ok(())
+    }
+
+    async fn start_next(&mut self, force: bool, now: DateTime<Utc>) -> Result<()> {
+        let pred = self.cur.as_ref().map(|l| l.st.set.clone());
+        let mut live = self.begin_set(now, pred).await?;
+        live.st.force_switch = force;
+        live.links = self.cur.as_ref().map(|l| l.links.clone()).unwrap_or_default();
+        self.next = Some(live);
+        self.save()
+    }
+
+    /// The new set takes over once it holds every chain of the current one as far (and
+    /// complete), or at once after its first head state with `--force`: the last head state of
+    /// the old set names its successor, then the old key leaves the instance.
+    async fn switch_if_ready(&mut self, now: DateTime<Utc>) -> Result<bool> {
+        let (Some(cur), Some(next)) = (&self.cur, &self.next) else { return Ok(false) };
+        if next.st.heads_at.is_none() {
+            return Ok(false);
+        }
+        let caught_up = cur.st.chains.iter().filter(|(_, c)| !c.resting() && !c.out_of_scope).all(|(t, c)| {
+            next.st
+                .chains
+                .get(t)
+                .is_some_and(|n| n.shipped_seq >= c.shipped_seq && n.contents.is_empty() && n.rewound.is_none())
+                && !next.collected.contains_key(t)
+        });
+        if !caught_up && !next.st.force_switch {
+            return Ok(false);
+        }
+        let env = self.env.clone();
+        let trusted = self.trusted_heads.clone();
+        let succ = next.st.set.clone();
+        let cur = self.cur.as_mut().expect("present");
+        cur.write_heads(&env, now, Some(succ.clone()), &trusted).await?;
+        let old = self.cur.take().expect("present");
+        let mut new = self.next.take().expect("present");
+        new.st.force_switch = false;
+        new.heads_due = true;
+        tracing::info!(target = %env.name, old = %old.st.set, new = %succ, "the new set took over");
+        self.state.old_sets.push(OldSet {
+            set: old.st.set.clone(),
+            replaced_at: now,
+            retired: false,
+        });
+        self.cur = Some(new);
+        self.save()?;
+        self.drop_old_keys()?;
+        Ok(true)
+    }
+
+    pub fn current_set(&self) -> Option<&SetKey> {
+        self.cur.as_ref().map(|l| &l.key)
+    }
+
+    pub fn old_sets(&self) -> &[OldSet] {
+        &self.state.old_sets
+    }
+}
+
+/// The drone: one source, its targets.
+pub struct Drone {
+    pub source: Arc<dyn Source>,
+    pub shippers: Vec<Shipper>,
+    pub alerts: Alerts,
+    pub buffer_budget: u64,
+    pub downloads: usize,
+    pub part_size: u64,
+    /// Since when the kernel cannot be reached.
+    pub unreachable_since: Option<DateTime<Utc>>,
+}
+
+impl Drone {
+    pub fn new(cfg: &Config, source: Arc<dyn Source>, stores: &dyn Fn(&str) -> Result<Arc<dyn ObjectStore>>) -> Result<Drone> {
+        let keys = Arc::new(Keys::open(&cfg.keys_dir)?);
+        let signer = Arc::new(SigningKey::read(&cfg.signing_key_file)?);
+        let shippers = cfg
+            .shipping_targets()
+            .map(|t| Shipper::new(cfg, t, stores(&t.name)?, keys.clone(), signer.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Drone {
+            source,
+            shippers,
+            alerts: cfg.alerts.clone(),
+            buffer_budget: cfg.buffer_budget,
+            downloads: cfg.downloads,
+            part_size: cfg.part_size,
+            unreachable_since: None,
+        })
+    }
+
+    pub fn shipper(&mut self, name: &str) -> Option<&mut Shipper> {
+        self.shippers.iter_mut().find(|s| s.env.name == name)
+    }
+
+    /// One round. Errors only for what ends the drone: the kernel refuses its token.
+    pub async fn round(&mut self, now: DateTime<Utc>) -> Result<Vec<RoundReport>> {
+        // a sealed snapshot neither writes nor asks the kernel anything
+        if !self.shippers.is_empty() && self.shippers.iter().all(|s| s.cur.as_ref().is_some_and(|l| l.st.sealed)) {
+            let mut out = vec![];
+            for s in &mut self.shippers {
+                out.push(s.idle(now, None).await);
+            }
+            return Ok(out);
+        }
+        let tenants = match self.source.tenants().await {
+            Ok(t) => {
+                self.unreachable_since = None;
+                t
+            }
+            Err(SourceError::Unauthorized) => return Err(anyhow::Error::new(SourceError::Unauthorized)),
+            Err(e) => {
+                let a = match &e {
+                    SourceError::Denied(m) => Some(("backup.source_denied", "alarm", format!("the kernel refused the tenant list ({m}); nothing is written"))),
+                    SourceError::Unreachable(m) => {
+                        let since = *self.unreachable_since.get_or_insert(now);
+                        let d = age(now, since);
+                        let lvl = if d >= self.alerts.alarm {
+                            Some("alarm")
+                        } else if d >= self.alerts.warn {
+                            Some("warn")
+                        } else {
+                            None
+                        };
+                        lvl.map(|l| ("backup.source_unreachable", l, format!("the kernel is not reachable since {}s: {m}", d.as_secs())))
+                    }
+                    SourceError::NoToken(m) => {
+                        tracing::warn!("no token yet: {m}");
+                        None
+                    }
+                    e => Some(("backup.ship_error", "warn", format!("tenant list: {e}"))),
+                };
+                let denied = matches!(e, SourceError::Denied(_));
+                let mut out = vec![];
+                for s in &mut self.shippers {
+                    let a = a.as_ref().map(|(id, l, d)| alert(id, l, &s.env.name, None, now, d.clone()));
+                    if denied {
+                        // nothing is written, not even a head state
+                        s.failed = Some("source denied".into());
+                    } else if let Err(e) = s.prepare(now).await {
+                        s.failed = Some(format!("{e:#}"));
+                    }
+                    out.push(s.idle(now, a).await);
+                }
+                return Ok(out);
+            }
+        };
+        let mut made = BTreeMap::new();
+        for s in &mut self.shippers {
+            match s.prepare(now).await {
+                Ok(m) => {
+                    if let Some(m) = m {
+                        made.insert(s.env.name.clone(), m);
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    tracing::error!(target = %s.env.name, "{msg}");
+                    s.events.push(alert("backup.ship_error", "warn", &s.env.name, None, now, msg.clone()));
+                    s.failed = Some(msg);
+                }
+            }
+        }
+        for i in 0..self.shippers.len() {
+            if self.shippers[i].failed.is_some() {
+                continue;
+            }
+            let outside: u64 = self
+                .shippers
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .flat_map(|(_, s)| s.cur.iter().chain(s.next.iter()))
+                .map(|l| l.collected_bytes())
+                .sum();
+            let s = &mut self.shippers[i];
+            s.collect(&*self.source, &tenants, now, outside, self.buffer_budget).await;
+            s.sync_lag(now).await;
+        }
+        self.keep_budget(now).await;
+        // contents fetched once for several targets: at most what the downloads may hold
+        let mut cache = ContentCache::new(self.downloads as u64 * self.part_size);
+        for s in self.shippers.iter_mut().filter(|s| s.failed.is_none()) {
+            s.write_due(now, false).await;
+            s.send_contents(&*self.source, &mut cache, now).await;
+        }
+        drop(cache);
+        let mut unauthorized = false;
+        for l in self.shippers.iter_mut().flat_map(|s| s.cur.iter_mut().chain(s.next.iter_mut())) {
+            unauthorized |= std::mem::take(&mut l.unauthorized);
+        }
+        let mut out = vec![];
+        for s in &mut self.shippers {
+            if s.failed.is_some() {
+                s.source = tenants.iter().filter(|t| s.env.target.takes(&t.id)).map(|t| (t.id.clone(), t.clone())).collect();
+            }
+            let mut r = s.finish(now, true).await;
+            r.new_set = made.remove(&s.env.name);
+            out.push(r);
+        }
+        if unauthorized {
+            // what was written is saved; the drone ends (exit 4)
+            return Err(anyhow::Error::new(SourceError::Unauthorized));
+        }
+        Ok(out)
+    }
+
+    /// `new-set`: begin a new set on a target (see [`Shipper::plan_new_set`]).
+    pub async fn plan_new_set(&mut self, target: &str, force: bool, now: DateTime<Utc>) -> Result<()> {
+        let s = self.shipper(target).with_context(|| format!("no target {target} the drone writes to"))?;
+        s.prepare(now).await?;
+        s.plan_new_set(force, now).await
+    }
+
+    /// Bytes collected and not yet written, over all targets and sets.
+    pub fn collected_bytes(&self) -> u64 {
+        self.shippers.iter().flat_map(|s| s.cur.iter().chain(s.next.iter())).map(|l| l.collected_bytes()).sum()
+    }
+
+    /// Above the global budget the largest collected chains are written at once.
+    async fn keep_budget(&mut self, now: DateTime<Utc>) {
+        while self.collected_bytes() > self.buffer_budget {
+            let mut best: Option<(u64, usize, bool, String)> = None;
+            for (i, s) in self.shippers.iter().enumerate() {
+                for (nx, l) in s.cur.iter().map(|l| (false, l)).chain(s.next.iter().map(|l| (true, l))) {
+                    for (t, c) in &l.collected {
+                        if best.as_ref().is_none_or(|b| c.bytes > b.0) {
+                            best = Some((c.bytes, i, nx, t.clone()));
+                        }
+                    }
+                }
+            }
+            let Some((_, i, nx, t)) = best else { break };
+            let s = &mut self.shippers[i];
+            let env = s.env.clone();
+            let live = if nx { s.next.as_mut() } else { s.cur.as_mut() }.expect("found");
+            tracing::info!(target = %env.name, tenant = %t, "buffer budget reached: writing the largest chain early");
+            if let Err(e) = live.flush(&env, &t, now).await {
+                Shipper::chain_failed(live, &t, ChainError::Other(e));
+                live.collected.remove(&t);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lines as the kernel writes them (from its documentation and its tests).
+    #[test]
+    fn run_pauses_unless_a_round_made_progress() {
+        let poll = Duration::from_secs(10);
+        let r = |behind: bool, read: bool, errors: usize| RoundReport {
+            behind,
+            read,
+            errors: vec!["x".into(); errors],
+            ..Default::default()
+        };
+        let mut n = 0;
+        assert_eq!(next_pause(&[r(false, false, 0)], poll, &mut n), poll);
+        assert_eq!(next_pause(&[r(true, true, 0)], poll, &mut n), CATCH_UP_PAUSE);
+        assert_eq!(
+            next_pause(&[r(true, true, 1), r(false, false, 0)], poll, &mut n),
+            CATCH_UP_PAUSE,
+            "errors of one chain do not stop the others"
+        );
+        assert_eq!(next_pause(&[], poll, &mut n), poll);
+        // read, nothing written, an error: the pause doubles, and ends with the first write
+        let stalled: Vec<Duration> = (0..8).map(|_| next_pause(&[r(false, true, 1)], poll, &mut n)).collect();
+        assert_eq!(stalled[..4], [poll, poll * 2, poll * 4, poll * 8]);
+        assert_eq!(*stalled.last().unwrap(), STALLED_PAUSE_MAX);
+        assert_eq!(next_pause(&[r(true, true, 0)], poll, &mut n), CATCH_UP_PAUSE);
+        assert_eq!(next_pause(&[r(false, true, 1)], poll, &mut n), poll);
+    }
+
+    #[test]
+    fn effects_of_kernel_rows() {
+        let content = r#"{"seq":7,"table":"content","op":"opened","row":{"objectId":"0b8f","sha256":"ab12","mediaType":"text/plain","size":19,"filename":"a.txt","validFrom":1042,"validTo":null},"download":"/v1/objects/0b8f/content?at=1042&tenant=7e5a"}"#;
+        assert_eq!(
+            effect_of(content),
+            Some(Effect::Content {
+                object: "0b8f".into(),
+                sha256: "ab12".into(),
+                size: 19,
+                link: "/v1/objects/0b8f/content?at=1042&tenant=7e5a".into()
+            })
+        );
+        let closed = r#"{"seq":7,"table":"content","op":"closed","row":{"objectId":"0b8f","validFrom":1017}}"#;
+        assert_eq!(effect_of(closed), None);
+        let purged = r#"{"seq":9,"table":"purge_log","op":"purged","row":{"id":3,"at":"2026-12-07T12:00:00+00:00","kind":"object","target":"0b8f","who":"op","summary":{"tenant":"acme","ids":["0b8f","11aa"],"rows":{}},"txn":1077}}"#;
+        assert_eq!(
+            effect_of(purged),
+            Some(Effect::Purged {
+                objects: vec!["0b8f".into(), "11aa".into()]
+            })
+        );
+        // a redaction names its replacement content without a link
+        let redacted = r#"{"seq":9,"table":"purge_log","op":"redacted","row":{"id":4,"at":"2026-12-07T12:00:00+00:00","kind":"redact","target":"0b8f","who":"op","summary":{"values":{"t_f_file":{"title":"xxx"},"content":{"sha256":"cd34","size":7,"mediaType":"text/plain","filename":"a.txt"}},"texts":{},"reason":"court order","frozen":[]},"txn":1078}}"#;
+        assert_eq!(
+            effect_of(redacted),
+            Some(Effect::Redacted {
+                object: "0b8f".into(),
+                replacement: Some(("cd34".into(), 7, None))
+            })
+        );
+        let values_only = r#"{"seq":9,"table":"purge_log","op":"redacted","row":{"kind":"redact","target":"0b8f","summary":{"values":{"t_f_file":{"title":"xxx"}}},"txn":1078}}"#;
+        assert_eq!(
+            effect_of(values_only),
+            Some(Effect::Redacted {
+                object: "0b8f".into(),
+                replacement: None
+            })
+        );
+        let state = r#"{"seq":7,"table":"module_version","op":"state","row":{"name":"f","version":"1.2.0","txn":1042}}"#;
+        assert_eq!(effect_of(state), None);
     }
 }

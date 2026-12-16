@@ -1,14 +1,13 @@
-//! What lies on a target, and how it can be checked without keys.
+//! What lies on a target, and how it can be checked without keys (format version 3).
 //!
-//! A target holds one or more sets, each below `sets/<set>/`; a new set
-//! starts with a base of every chain and replaces the one before, which is retired after its
-//! retention. Inside a set (keys relative to `sets/<set>/`):
+//! A target holds one or more sets, each below `sets/<set>/`. Inside a set (keys relative to
+//! `sets/<set>/`):
 //!
 //! ```text
-//! set.json                                          signed descriptor (kind `set`): scope, plain or encrypted, holders
+//! set.json                                          signed descriptor (kind `set`): drone, scope, plain or encrypted, holders
 //! holders/<holder id>-<rand>.age                    the set's data key, wrapped for one holder (age)
-//! c/<chain pseudonym>/base/<seq>-<rand>.age         base of a chain: its rows at seq, sealed
-//! c/<chain pseudonym>/s/<first>-<last>-<rand>.age   segment: entries first..=last, sealed
+//! tenants/<time>-<rand>.age                         the tenant list of the set (rows of the tenants route), sealed
+//! c/<chain pseudonym>/s/<first>-<last>-<rand>.age   segment: entries first..=last, sealed (whole, or in parts)
 //! c/<chain pseudonym>/m/<first>-<last>-<k>.json     manifest, plaintext (k > 0: contents sent late)
 //! c/<chain pseudonym>/b/<name>.age                  content, name = HMAC(names key of the set, chain:sha256)
 //! heads/<time>-<n>.json                             signed head state of all chains of the set (kind `heads`)
@@ -16,18 +15,21 @@
 //! ```
 //!
 //! Manifests form a chain of their own (`prev_manifest` = SHA-256 of the previous manifest's
-//! bytes) and name the SHA-256 of the segment's ciphertext and of every content's ciphertext
-//! they list. The signed head state names the newest manifest hash per chain. A target, a replica
-//! or a restore can therefore check order, completeness and bit rot without any key, up to a
-//! signed head state; the entries' own hash chain is checked after decryption.
+//! bytes) and name the SHA-256 of the stored bytes of the segment and of every content they list
+//! (for a record in parts: of every part). The signed head state names the newest manifest hash
+//! per chain and the newest tenant list. A target, a replica or a restore can therefore check
+//! order, completeness and bit rot without any key, up to a signed head state; the entries' own
+//! hash chain is checked after decryption.
 
-use crate::journal::{Entry, sha256_hex};
+use crate::journal::sha256_hex;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const ZERO: &str = crate::journal::GENESIS_PREV;
+/// Format version of manifests, head states and descriptors.
+pub const VERSION: u32 = 3;
+pub const ZERO: &str = crate::journal::ZERO;
 pub const KIND_HEADS: &str = "heads";
 pub const KIND_ACK: &str = "ack";
 pub const KIND_SET: &str = "set";
@@ -49,13 +51,12 @@ pub fn set_prefix(set: &str) -> String {
 pub fn holder_key(holder_id: &str) -> String {
     format!("holders/{holder_id}-{}.age", &crate::crypto::random_key_hex()[..8])
 }
-pub fn base_key(p: &str, seq: i64, rand: &str) -> String {
-    format!("c/{p}/base/{seq:020}-{rand}.age")
+pub fn tenants_key(at: DateTime<Utc>) -> String {
+    format!("tenants/{}-{}.age", at.format("%Y%m%dT%H%M%S%.6fZ"), &crate::crypto::random_key_hex()[..8])
 }
-pub fn base_context(p: &str, seq: i64) -> String {
-    format!("base:{p}:{seq}")
+pub fn tenants_context(key: &str) -> String {
+    format!("tenants:{key}")
 }
-
 pub fn seg_key(p: &str, first: i64, last: i64, rand: &str) -> String {
     format!("c/{p}/s/{first:020}-{last:020}-{rand}.age")
 }
@@ -89,30 +90,84 @@ pub fn seg_context(p: &str, first: i64, last: i64) -> String {
 pub fn blob_context(p: &str, name: &str) -> String {
     format!("blob:{p}:{name}")
 }
+/// Context of one part of a record in parts: the object's key, the part's number (from 1) and
+/// whether it is the last, so parts can be neither reordered nor cut off unnoticed.
+pub fn part_context(key: &str, n: u32, last: bool) -> String {
+    format!("part:{key}:{n}:{}", if last { "last" } else { "more" })
+}
 
+/// One part of a record in parts: size and SHA-256 of its stored bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartRef {
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// A record on the target: written whole (`sha256` of its bytes) or in parts (`parts`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjRef {
     pub key: String,
     pub size: u64,
-    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PartRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobRef {
     pub name: String,
     pub size: u64,
-    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PartRef>,
+}
+
+impl BlobRef {
+    pub fn obj(&self, p: &str) -> ObjRef {
+        ObjRef {
+            key: blob_key(p, &self.name),
+            size: self.size,
+            sha256: self.sha256.clone(),
+            parts: self.parts.clone(),
+        }
+    }
+}
+
+impl ObjRef {
+    pub fn check(&self) -> Result<()> {
+        ensure!(self.sha256.is_some() != !self.parts.is_empty(), "{}: names neither one checksum nor parts", self.key);
+        if !self.parts.is_empty() {
+            let sum: u64 = self.parts.iter().map(|p| p.size).sum();
+            ensure!(sum == self.size, "{}: parts add up to {sum}, not {}", self.key, self.size);
+        }
+        Ok(())
+    }
+
+    /// The checksum a target reports for the stored object (whole or composite over the parts).
+    pub fn stored_checksum(&self) -> String {
+        match &self.sha256 {
+            Some(s) => s.clone(),
+            None => composite(&self.parts.iter().map(|p| p.sha256.clone()).collect::<Vec<_>>()),
+        }
+    }
+}
+
+/// Composite checksum of an object in parts, as S3 forms it: SHA-256 over the concatenated raw
+/// SHA-256 of the parts, followed by `-<number of parts>` (here in hex).
+pub fn composite(part_shas: &[String]) -> String {
+    let mut raw = vec![];
+    for s in part_shas {
+        raw.extend(hex::decode(s).unwrap_or_default());
+    }
+    format!("{}-{}", sha256_hex(&raw), part_shas.len())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub v: u32,
-    /// Only in the first manifest of a chain that starts from a base: the sealed base (its rows
-    /// at `last`, whose entry hash is `last_entry`); `first = last + 1`, count 0.
-    #[serde(default)]
-    pub base: Option<ObjRef>,
     pub chain: String,
-    pub epoch: i64,
     pub first: i64,
     pub last: i64,
     pub count: i64,
@@ -123,83 +178,47 @@ pub struct Manifest {
     pub segment: Option<ObjRef>,
     /// Contents written to the target since the previous manifest.
     pub blobs: Vec<BlobRef>,
-    /// `committed_at` of the last entry; to the minute on targets out of house.
-    pub last_committed: DateTime<Utc>,
+    /// Contents that will not come (the object was purged or redacted after its row was read),
+    /// by the name they would have had.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waived: Vec<String>,
+    /// Commit time of the last entry; to the minute on targets out of house.
+    pub last_committed: Option<DateTime<Utc>>,
     pub written_at: DateTime<Utc>,
 }
 
 impl Manifest {
     pub fn parse(bytes: &[u8]) -> Result<Manifest> {
         let m: Manifest = serde_json::from_slice(bytes).context("manifest is not valid JSON")?;
-        ensure!(m.v == 2, "unknown manifest version {}", m.v);
-        ensure!(m.first >= 0 && m.last >= -1, "manifest {}..{}: negative position", m.first, m.last);
+        ensure!(m.v == VERSION, "unknown manifest version {}", m.v);
+        ensure!(m.first >= 1 && m.last >= 0, "manifest {}..{}: position out of range", m.first, m.last);
         let n = m.last.checked_sub(m.first).and_then(|d| d.checked_add(1));
         ensure!(n.is_some_and(|n| n >= 0 && n == m.count), "manifest {}..{} counts {}", m.first, m.last, m.count);
         ensure!(m.segment.is_some() == (m.count > 0), "manifest {}..{}: segment and count disagree", m.first, m.last);
-        if m.base.is_some() {
-            ensure!(m.segment.is_none() && m.prev_manifest == ZERO, "manifest {}..{}: a base starts a chain", m.first, m.last);
-            ensure!(m.prev_entry == m.last_entry, "manifest {}..{}: base names two entry hashes", m.first, m.last);
+        if let Some(s) = &m.segment {
+            s.check()?;
+        }
+        for b in &m.blobs {
+            b.obj(&m.chain).check()?;
         }
         Ok(m)
     }
 
     /// Check that `self` follows the manifest with bytes hash `prev_hash`, last seq `prev_last`
-    /// and last entry hash `prev_entry`.
-    /// A base manifest follows only the start of a chain (`ZERO`), at any position.
+    /// and last entry hash `prev_entry` (`ZERO`, 0, `ZERO` at the start of a chain).
     pub fn follows(&self, prev_hash: &str, prev_last: i64, prev_entry: &str) -> Result<()> {
         let at = format!("manifest {}-{} of {}", self.first, self.last, self.chain);
         ensure!(self.prev_manifest == prev_hash, "{at}: does not follow the previous manifest");
-        if self.base.is_some() {
-            ensure!(prev_hash == ZERO, "{at}: a base in the middle of a chain");
-            return Ok(());
-        }
         ensure!(Some(self.first) == prev_last.checked_add(1), "{at}: gap after {prev_last}");
         ensure!(self.prev_entry == prev_entry, "{at}: previous entry hash differs");
         Ok(())
     }
 }
 
-/// Plaintext of a segment (before zstd and encryption).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SegmentPlain {
-    pub chain: String,
-    pub entries: Vec<Entry>,
-    /// Names on the target of the contents the entries refer to, by SHA-256.
-    pub names: BTreeMap<String, String>,
-}
-
-impl SegmentPlain {
-    pub fn pack(&self) -> Result<Vec<u8>> {
-        Ok(zstd::encode_all(&serde_json::to_vec(self)?[..], 3)?)
-    }
-    pub fn unpack(data: &[u8]) -> Result<SegmentPlain> {
-        let raw = zstd::decode_all(data).context("segment is not zstd")?;
-        serde_json::from_slice(&raw).context("segment is not valid JSON")
-    }
-}
-
-/// Plaintext of a base (before zstd and sealing).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BasePlain {
-    pub base: crate::journal::Base,
-    /// Names on the target of the contents the rows refer to, by SHA-256.
-    pub names: BTreeMap<String, String>,
-}
-
-impl BasePlain {
-    pub fn pack(&self) -> Result<Vec<u8>> {
-        Ok(zstd::encode_all(&serde_json::to_vec(self)?[..], 3)?)
-    }
-    pub fn unpack(data: &[u8]) -> Result<BasePlain> {
-        let raw = zstd::decode_all(data).context("base is not zstd")?;
-        serde_json::from_slice(&raw).context("base is not valid JSON")
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Scope {
-    /// The operator's backup: every chain of the instance.
+    /// The operator's backup: one chain per tenant of the scope.
     Instance,
     /// A tenant's own backup: only this chain (pseudonym in the descriptor).
     Tenant { chain: String },
@@ -211,12 +230,16 @@ pub struct HolderRef {
     pub recipient: String,
 }
 
-/// What a set is, signed by the instance (kind `set`) and written first.
+/// What a set is, signed by the drone (kind `set`) and written first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetDescriptor {
     pub v: u32,
     pub set: String,
     pub instance: String,
+    /// Name of the drone that writes the set, and its public signing key (hex): a drone
+    /// continues only a set that names it with its own key.
+    pub drone: String,
+    pub signing_key: String,
     pub target: String,
     pub scope: Scope,
     pub encrypted: bool,
@@ -226,20 +249,22 @@ pub struct SetDescriptor {
     pub check: String,
     pub created_at: DateTime<Utc>,
     pub predecessor: Option<String>,
+    /// `policy.set.generation` of the target when the set was started.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadChain {
     pub chain: String,
-    pub epoch: i64,
     pub last: i64,
     pub last_entry: String,
     pub manifest: String,
     pub complete: i64,
     #[serde(default)]
     pub closed: bool,
-    /// Head of the chain in the source when the state was signed, and the commit time of the
-    /// oldest entry not yet complete on the target: a replica can judge progress, not only life.
+    /// Highest `seq` of the tenant in the source when the state was signed, and the commit time of
+    /// the oldest entry not yet complete on the target: a replica can judge progress, not only life.
     #[serde(default)]
     pub source_seq: i64,
     #[serde(default)]
@@ -255,18 +280,35 @@ pub struct HeadsBody {
     #[serde(default)]
     pub successor: Option<String>,
     pub instance: String,
+    pub drone: String,
     pub target: String,
     pub n: u64,
     pub at: DateTime<Utc>,
     pub prev: String,
     pub key_id: String,
+    /// The set is closed for good (a snapshot reached its point): nothing more is written to it.
+    #[serde(default)]
+    pub sealed: bool,
+    /// The snapshot point per chain (pseudonym), in every head state of a snapshot set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<BTreeMap<String, i64>>,
+    /// The newest tenant list of the set.
+    #[serde(default)]
+    pub tenants: Option<ObjRef>,
     pub chains: Vec<HeadChain>,
+}
+
+impl HeadsBody {
+    /// A set that will get no more head states on purpose: sealed, or every chain closed.
+    pub fn at_rest(&self) -> bool {
+        self.sealed || (!self.chains.is_empty() && self.chains.iter().all(|c| c.closed))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Signed {
-    /// `heads` (signed by the instance) or `ack` (signed by a replica); the role is part of the
-    /// signed message, and each role has its own trusted keys.
+    /// `heads`, `set` (signed by the drone) or `ack` (signed by a replica); the role is part of
+    /// the signed message, and each role has its own trusted keys.
     pub kind: String,
     #[serde(with = "crate::journal::b64")]
     pub body: Vec<u8>,
@@ -319,6 +361,15 @@ pub struct ReplicaAck {
     pub at: DateTime<Utc>,
 }
 
+/// The tenant list of a set: the rows of the tenants route for the tenants of the target, as
+/// they were read (sealed, `tenants/`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TenantList {
+    pub v: u32,
+    pub at: DateTime<Utc>,
+    pub tenants: Vec<serde_json::Value>,
+}
+
 pub fn manifest_hash(bytes: &[u8]) -> String {
     sha256_hex(bytes)
 }
@@ -336,7 +387,7 @@ mod tests {
         let mut ks = vec![
             manifest_key("p", 11, 20, 0),
             manifest_key("p", 11, 10, 2),
-            manifest_key("p", 0, 10, 0),
+            manifest_key("p", 1, 10, 0),
             manifest_key("p", 11, 10, 1),
             manifest_key("p", 21, 20, 1),
         ];
@@ -344,7 +395,7 @@ mod tests {
         assert_eq!(
             ks,
             vec![
-                manifest_key("p", 0, 10, 0),
+                manifest_key("p", 1, 10, 0),
                 manifest_key("p", 11, 10, 1),
                 manifest_key("p", 11, 10, 2),
                 manifest_key("p", 11, 20, 0),
@@ -356,36 +407,27 @@ mod tests {
 
     #[test]
     fn hostile_manifest_numbers() {
-        let m = serde_json::json!({"v":2,"chain":"p","epoch":1,"first":0,"last":i64::MAX,"count":0,"prev_manifest":"","prev_entry":"","last_entry":"","segment":null,"blobs":[],"last_committed":"2026-01-01T00:00:00Z","written_at":"2026-01-01T00:00:00Z"});
+        let m = serde_json::json!({"v":3,"chain":"p","first":1,"last":i64::MAX,"count":0,"prev_manifest":"","prev_entry":"","last_entry":"","segment":null,"blobs":[],"last_committed":null,"written_at":"2026-01-01T00:00:00Z"});
         assert!(Manifest::parse(&serde_json::to_vec(&m).unwrap()).is_err());
+        let m = serde_json::json!({"v":2,"chain":"p","first":1,"last":0,"count":0,"prev_manifest":"","prev_entry":"","last_entry":"","segment":null,"blobs":[],"last_committed":null,"written_at":"2026-01-01T00:00:00Z"});
+        assert!(Manifest::parse(&serde_json::to_vec(&m).unwrap()).is_err(), "version 2 is not read");
+        assert!(valid_set_id(&new_set_id(Utc::now())));
     }
 
     #[test]
-    fn base_manifest_starts_a_chain_only() {
-        let base = Manifest {
-            v: 2,
-            base: Some(ObjRef { key: "k".into(), size: 1, sha256: "s".into() }),
-            chain: "p".into(),
-            epoch: 1,
-            first: 11,
-            last: 10,
-            count: 0,
-            prev_manifest: ZERO.into(),
-            prev_entry: "h10".into(),
-            last_entry: "h10".into(),
-            segment: None,
-            blobs: vec![],
-            last_committed: Utc::now(),
-            written_at: Utc::now(),
+    fn records_in_parts_add_up() {
+        let mut o = ObjRef {
+            key: "k".into(),
+            size: 10,
+            sha256: None,
+            parts: vec![PartRef { size: 6, sha256: "aa".into() }, PartRef { size: 4, sha256: "bb".into() }],
         };
-        let b = serde_json::to_vec(&base).unwrap();
-        let m = Manifest::parse(&b).unwrap();
-        m.follows(ZERO, -1, crate::journal::GENESIS_PREV).unwrap();
-        assert!(m.follows("other", 10, "h10").is_err());
-        let mut bad = base.clone();
-        bad.prev_manifest = "x".into();
-        assert!(Manifest::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
-        assert!(valid_set_id(&new_set_id(Utc::now())));
+        o.check().unwrap();
+        assert!(o.stored_checksum().ends_with("-2"));
+        o.size = 11;
+        assert!(o.check().is_err());
+        o.sha256 = Some("x".into());
+        assert!(o.check().is_err(), "not both");
     }
 
     #[test]

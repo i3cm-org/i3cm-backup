@@ -127,7 +127,13 @@ impl SetKey {
         let mut nonce = [0u8; 24];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let ct = cipher
-            .encrypt(&nonce.into(), Payload { msg: plaintext, aad: &self.aad(context) })
+            .encrypt(
+                &nonce.into(),
+                Payload {
+                    msg: plaintext,
+                    aad: &self.aad(context),
+                },
+            )
             .map_err(|_| anyhow::anyhow!("cannot seal {context}"))?;
         let mut out = Vec::with_capacity(ct.len() + 32);
         out.extend_from_slice(MAGIC_SEALED);
@@ -159,7 +165,13 @@ impl SetKey {
         let cipher = chacha20poly1305::XChaCha20Poly1305::new(&self.derive("records").into());
         let nonce: [u8; 24] = rest[..24].try_into().expect("24");
         cipher
-            .decrypt(&nonce.into(), Payload { msg: &rest[24..], aad: &self.aad(context) })
+            .decrypt(
+                &nonce.into(),
+                Payload {
+                    msg: &rest[24..],
+                    aad: &self.aad(context),
+                },
+            )
             .map_err(|_| anyhow::anyhow!("{context}: does not open with the set's key (damaged, other key, or other name)"))
     }
 
@@ -256,20 +268,62 @@ pub fn write_secret(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Copies a crash left beside a key file (`.<name>.<hex>.tmp`): removed before the name is written.
+fn remove_stray_copies(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let prefix = format!(".{name}.");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            if n.starts_with(&prefix) && n.ends_with(".tmp") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 fn write_secret_inner(path: &Path, data: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("cannot create {}", path.display()))?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    Ok(())
+    anyhow::ensure!(!path.exists(), "cannot create {}: it exists", path.display());
+    remove_stray_copies(path);
+    // written in full beside it, then linked under its name (which fails if the name was taken
+    // meanwhile): a crash never leaves half a key under the name
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("secret"),
+        hex::encode(rand::random::<[u8; 6]>())
+    ));
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("cannot create {}", tmp.display()))?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => {}
+            // a file system without hard links: a rename after the check above
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) || e.raw_os_error() == Some(95) => {
+                anyhow::ensure!(!path.exists(), "cannot create {}: it exists", path.display());
+                std::fs::rename(&tmp, path).with_context(|| format!("cannot create {}", path.display()))?;
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("cannot create {}", path.display()))),
+        }
+        if let Some(d) = path.parent().and_then(|p| std::fs::File::open(p).ok()) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    res
 }
 
 pub struct SigningKey {
@@ -371,10 +425,18 @@ mod tests {
         // plain set: framed, readable without a key, and no mixing of kinds
         let p = SetKey::generate("s3", false);
         let pt = p.seal("seg:p:0-1", b"hello").unwrap();
-        assert_eq!(p.pseudonym("t-a"), SetKey::plain_reader("s3").pseudonym("t-a"), "a reader names a plain set like the writer");
+        assert_eq!(
+            p.pseudonym("t-a"),
+            SetKey::plain_reader("s3").pseudonym("t-a"),
+            "a reader names a plain set like the writer"
+        );
         assert_eq!(SetKey::plain_reader("s3").open("seg:p:0-1", &pt).unwrap(), b"hello");
         assert!(SetKey::plain_reader("s3").open("seg:p:9-9", &pt).is_err());
-        assert!(k.open("seg:p:0-1", &SetKey::from_hex("s1", &k.hex(), false).unwrap().seal("seg:p:0-1", b"x").unwrap()).is_err(), "plain record in an encrypted set");
+        assert!(
+            k.open("seg:p:0-1", &SetKey::from_hex("s1", &k.hex(), false).unwrap().seal("seg:p:0-1", b"x").unwrap())
+                .is_err(),
+            "plain record in an encrypted set"
+        );
         assert!(SetKey::plain_reader("s1").open("seg:p:0-1", &ct).is_err(), "encrypted record read as plain");
     }
 
