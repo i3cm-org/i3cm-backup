@@ -2157,6 +2157,7 @@ async fn fetch_in_two_phases_equals_one_run_and_resumes() {
     assert!(rep.ok && rep.chains[0].pending.is_empty() && rep.chains[0].complete, "{rep:?}");
     assert!(contents_lines(out.path()).iter().all(|c| c.state == "present"));
     assert!(fetch::verify_export(out.path(), true).unwrap().is_empty());
+    assert!(fetch::check_export(out.path(), true).unwrap().warnings.is_empty(), "nothing skipped, no warning");
     let rec = record(out.path());
     assert!(rec.phases.complete && rec.phases.rows.is_some() && rec.phases.contents.is_some());
 
@@ -2537,7 +2538,7 @@ async fn contents_replaced_or_purged_before_the_state_are_skipped() {
     let (keep, _) = w.k.put_object(&a, "keep", Some(bytes(140, 3)));
     // the old contents reach the target before the redaction and the purge
     w.round(later(60)).await;
-    w.k.redact(&a, &red, Some(bytes(60, 4)));
+    let redaction = w.k.redact(&a, &red, Some(bytes(60, 4)));
     w.k.purge_object(&a, &gone);
     w.round(later(120)).await;
     let out = tempfile::tempdir().unwrap();
@@ -2554,9 +2555,23 @@ async fn contents_replaced_or_purged_before_the_state_are_skipped() {
     let files = blob_files(out.path());
     assert_eq!(files.len(), 2, "only what the restore loads: {files:?}");
     assert_eq!(rep.chains[0].skipped_count, 2);
-    assert!(fetch::verify_export(out.path(), true).unwrap().is_empty());
+    let check = fetch::check_export(out.path(), true).unwrap();
+    assert!(check.problems.is_empty(), "{:?}", check.problems);
+    // whole, but a restore cut below the state of the export would lack the skipped ones
+    assert_eq!(check.warnings.len(), 1, "{:?}", check.warnings);
     let t = &kernel_reader::rows(out.path(), &[], None).unwrap()[0];
     assert!(kernel_reader::contents(out.path(), t).1.is_empty());
+    let early = &kernel_reader::rows(out.path(), &[], Some(redaction - 1)).unwrap()[0];
+    let missing: BTreeSet<String> = kernel_reader::contents(out.path(), early).1.into_iter().collect();
+    assert_eq!(missing, BTreeSet::from([journal::sha256_hex(&bytes(120, 1)), journal::sha256_hex(&bytes(130, 2))]));
+    // fetched with that state, the directory holds them
+    let out2 = tempfile::tempdir().unwrap();
+    let mut r = request(&w, "inhouse", out2.path());
+    r.until = Some(fetch::Until::Seq(redaction - 1));
+    fetch::run(w.store("inhouse"), &r).await.unwrap();
+    let t = &kernel_reader::rows(out2.path(), &[], None).unwrap()[0];
+    assert!(kernel_reader::contents(out2.path(), t).1.is_empty());
+    assert!(fetch::check_export(out2.path(), true).unwrap().warnings.is_empty());
 }
 
 #[tokio::test]
@@ -2622,4 +2637,62 @@ async fn tenants_left_out_are_reported_and_failed_chains_leave_nothing() {
         .unwrap_or_default();
     assert!(!names.iter().any(|n| n.contains(&a)), "{names:?}");
     assert!(!out.path().join("shipper/later").join(format!("{a}.ndjson")).exists());
+}
+
+#[tokio::test]
+async fn leftovers_of_runs_cut_short_are_removed_under_the_lock() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", Some(bytes(100, 1)));
+    let (o, _) = w.k.put_object(&a, "y", None);
+    w.k.purge_object(&a, &o);
+    w.round(later(60)).await;
+    let out = tempfile::tempdir().unwrap();
+    let mut r = request(&w, "inhouse", out.path());
+    r.phase = fetch::Phase::Rows;
+    fetch::run(w.store("inhouse"), &r).await.unwrap();
+    let left = [
+        "shipper/tmp/.0123.99-aa.part",
+        "shipper/.contents.ndjson.99-aa.part",
+        "shipper/later/.x.99-aa.part",
+        "changes/.0123.99-aa.part/00000000000000000001.ndjson",
+        ".tenants.json.tmp",
+    ];
+    for f in left {
+        let p = out.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"left behind").unwrap();
+    }
+    r.phase = fetch::Phase::Contents;
+    let rep = fetch::run(w.store("inhouse"), &r).await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    for f in left {
+        assert!(!out.path().join(f).exists(), "{f}");
+    }
+    assert!(!out.path().join("changes/.0123.99-aa.part").exists());
+    assert!(fetch::verify_export(out.path(), true).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn problems_are_counted_and_a_few_kept() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (o, _) = w.k.put_object(&a, "x", None);
+    for i in 0..25 {
+        w.k.txn(
+            &a,
+            vec![mock::MockRow {
+                table: "content".into(),
+                op: "opened".into(),
+                row: serde_json::json!({"size": 1, "sha256": format!("bad{i}"), "objectId": o, "validFrom": 1, "validTo": null}),
+                download: false,
+            }],
+        );
+    }
+    w.round(later(60)).await;
+    let out = tempfile::tempdir().unwrap();
+    let rep = fetch::run(w.store("inhouse"), &request(&w, "inhouse", out.path())).await.unwrap();
+    let c = &rep.chains[0];
+    assert!(!rep.ok);
+    assert_eq!((c.problem_count, c.problems.len()), (25, fetch::EXAMPLES), "{c:?}");
 }

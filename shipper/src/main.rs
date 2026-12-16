@@ -404,7 +404,10 @@ async fn main() -> Result<()> {
                 None => vec![],
             };
             if phase != fetch::Phase::Contents && out.exists() && std::fs::read_dir(&out)?.next().is_some() {
-                bail!("{} is not empty", out.display());
+                if out.join("export.json").exists() {
+                    bail!("{} holds a finished fetch: use a new directory, or --phase contents to go on", out.display());
+                }
+                bail!("{} holds an unfinished fetch (no export.json): delete the directory and run again", out.display());
             }
             let mut r = fetch::Request::new(&target, &cfg.trusted_heads_keys, &ids, &out, chrono::Utc::now());
             r.instance = Some(cfg.instance.clone());
@@ -442,7 +445,11 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::VerifyExport { dir, complete } => {
-            let problems = fetch::verify_export(&dir, complete)?;
+            let check = fetch::check_export(&dir, complete)?;
+            for w in &check.warnings {
+                eprintln!("warning: {w}");
+            }
+            let problems = check.problems;
             for p in &problems {
                 println!("{p}");
             }

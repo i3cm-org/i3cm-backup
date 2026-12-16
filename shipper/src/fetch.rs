@@ -79,8 +79,14 @@ pub struct ChainResult {
     pub skipped_count: usize,
     #[serde(default)]
     pub skipped: Vec<String>,
+    /// Problems of the rows: their number, and the first few.
+    #[serde(default)]
+    pub problem_count: usize,
     pub problems: Vec<String>,
-    /// Contents that could not be fetched in the last run of phase contents (they stay pending).
+    /// Contents that could not be fetched in the last run of phase contents (they stay pending):
+    /// their number, and the first few.
+    #[serde(default)]
+    pub content_problem_count: usize,
     #[serde(default)]
     pub content_problems: Vec<String>,
 }
@@ -102,9 +108,23 @@ impl ChainResult {
             waived: vec![],
             skipped_count: 0,
             skipped: vec![],
+            problem_count: 0,
             problems: vec![],
+            content_problem_count: 0,
             content_problems: vec![],
         }
+    }
+
+    fn problem(&mut self, s: String) {
+        note(&mut self.problems, &mut self.problem_count, s);
+    }
+}
+
+/// Count a message and keep it while fewer than [`EXAMPLES`] are kept.
+fn note(list: &mut Vec<String>, count: &mut usize, s: String) {
+    *count += 1;
+    if list.len() < EXAMPLES {
+        list.push(s);
     }
 }
 
@@ -321,6 +341,29 @@ fn put_in_place(from: &Path, to: &Path) -> Result<()> {
         sync_dir(d);
     }
     Ok(())
+}
+
+/// Remove what earlier runs that were cut short left behind: `shipper/tmp/`, and the temporary
+/// files and directories of this module (named `.<name>.part` or `.<name>.tmp`) in the directory,
+/// `shipper/`, `shipper/later/` and `changes/`. Only the holder of the lock calls it.
+fn clean_leftovers(out: &Path, _held: &DirLock) {
+    let tmp = out.join("shipper/tmp");
+    if let Ok(rd) = std::fs::read_dir(&tmp) {
+        for e in rd.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    for d in [out.to_path_buf(), out.join("shipper"), out.join("shipper/later"), out.join("changes")] {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !(name.starts_with('.') && (name.ends_with(".part") || name.ends_with(".tmp"))) {
+                continue;
+            }
+            let p = e.path();
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        }
+    }
 }
 
 /// A name for a temporary file of this run: no other run writes to it.
@@ -545,7 +588,7 @@ async fn rows(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<(VerifyRepo
             Some(_) => {}
             None if r.tenants.is_empty() => {
                 let mut c = ChainResult::new(&hc.chain, None, hc.last);
-                c.problems.push("no tenant list names this chain".into());
+                c.problem("no tenant list names this chain".into());
                 rep.chains.push(c);
             }
             None => {}
@@ -604,21 +647,27 @@ async fn rows(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<(VerifyRepo
                         Ok(())
                     });
                     match res {
-                        Ok(problems) => c.problems.extend(problems),
-                        Err(e) => c.problems.push(format!("{e:#}")),
+                        Ok((bad, n)) => {
+                            let kept = bad.len();
+                            for b in bad {
+                                c.problem(b);
+                            }
+                            c.problem_count += n - kept;
+                        }
+                        Err(e) => c.problem(format!("{e:#}")),
                     }
                     ft.state = c.fetched_to;
                     fetched_rows.push(row.clone());
                     None
                 }
                 Err(e) => {
-                    c.problems.push(format!("{e:#}"));
+                    c.problem(format!("{e:#}"));
                     c.fetched_to = 0;
                     Some("the chain did not check out".into())
                 }
             }
         } else {
-            c.problems.push("the tenant's id is no UUID".into());
+            c.problem("the tenant's id is no UUID".into());
             Some("the tenant's id is no UUID".into())
         };
         if let Some(reason) = left {
@@ -680,6 +729,13 @@ fn start(out: &Path) -> Result<DirLock> {
     private_dir(out)?;
     std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o700))?;
     let held = lock(out)?;
+    // another run may have finished in the meantime
+    anyhow::ensure!(
+        !out.join("export.json").exists() && !out.join("shipper/fetch.json").exists(),
+        "{} holds a fetch already: phase rows runs once per directory",
+        out.display()
+    );
+    clean_leftovers(out, &held);
     private_dir(&out.join("changes"))?;
     private_dir(&out.join("blobs"))?;
     Ok(held)
@@ -960,12 +1016,12 @@ fn content_fact(line: &str) -> Option<(i64, ContentFact)> {
 /// content. The second hands on every content: skipped when its object is purged or a later
 /// redaction replaced it (the restore never loads it), otherwise current when its version is
 /// still open. Memory grows with the open versions and the objects redacted or purged, not with
-/// the rows. Returns the rows that name no proper content.
-pub fn scan_contents(dir: &Path, tenant: &str, emit: &mut dyn FnMut(ContentLine) -> Result<()>) -> Result<Vec<String>> {
+/// the rows. Returns the first few rows that name no proper content, and their number.
+pub fn scan_contents(dir: &Path, tenant: &str, emit: &mut dyn FnMut(ContentLine) -> Result<()>) -> Result<(Vec<String>, usize)> {
     let mut open: HashMap<String, HashMap<String, i64>> = HashMap::new();
     let mut purged: HashSet<String> = HashSet::new();
     let mut replaced: HashMap<String, i64> = HashMap::new();
-    let mut bad = vec![];
+    let (mut bad, mut bad_count) = (vec![], 0usize);
     each_line(dir, &mut |l| {
         match content_fact(l) {
             Some((seq, ContentFact::Opened { object, from, .. })) => {
@@ -983,7 +1039,7 @@ pub fn scan_contents(dir: &Path, tenant: &str, emit: &mut dyn FnMut(ContentLine)
                 replaced.insert(object, seq);
             }
             Some((_, ContentFact::Purged { objects })) => purged.extend(objects),
-            Some((_, ContentFact::Bad(why))) => bad.push(why),
+            Some((_, ContentFact::Bad(why))) => note(&mut bad, &mut bad_count, why),
             None => {}
         }
         Ok(())
@@ -1019,7 +1075,7 @@ pub fn scan_contents(dir: &Path, tenant: &str, emit: &mut dyn FnMut(ContentLine)
             reason: reason.map(String::from),
         })
     })?;
-    Ok(bad)
+    Ok((bad, bad_count))
 }
 
 // ---- phase contents ---------------------------------------------------------------------------
@@ -1036,18 +1092,18 @@ struct Held {
 /// fetched stays pending and is reported; the run goes on. Skipped contents are never fetched.
 async fn contents(root: Arc<dyn ObjectStore>, r: &Request<'_>, held: Option<DirLock>) -> Result<VerifyReport> {
     let out = &r.out;
-    let rec: FetchRecord = match std::fs::read(out.join("shipper/fetch.json")) {
-        Ok(b) => serde_json::from_slice(&b).context("shipper/fetch.json")?,
-        Err(_) => anyhow::bail!("{} holds no fetch of phase rows: run it first", out.display()),
-    };
+    anyhow::ensure!(out.join("shipper/fetch.json").exists(), "{} holds no fetch of phase rows: run it first", out.display());
     anyhow::ensure!(out.join("export.json").exists(), "{} has no export.json: phase rows did not finish", out.display());
-    if let Some(s) = &r.set {
-        anyhow::ensure!(*s == rec.set, "the directory holds set {}, not {s}", rec.set);
-    }
-    let _held = match held {
+    let held = match held {
         Some(h) => h,
         None => lock(out)?,
     };
+    // read under the lock: what the last writer left
+    let rec: FetchRecord = serde_json::from_slice(&std::fs::read(out.join("shipper/fetch.json"))?).context("shipper/fetch.json")?;
+    if let Some(s) = &r.set {
+        anyhow::ensure!(*s == rec.set, "the directory holds set {}, not {s}", rec.set);
+    }
+    clean_leftovers(out, &held);
     let mut rep: VerifyReport = serde_json::from_slice(&std::fs::read(out.join("shipper/verify.json"))?).context("shipper/verify.json")?;
     let o = open(root, r, Some(&rec.set)).await?;
     for f in &o.findings {
@@ -1057,18 +1113,22 @@ async fn contents(root: Arc<dyn ObjectStore>, r: &Request<'_>, held: Option<DirL
     }
     // what the set holds per tenant
     let mut listed: HashMap<String, Held> = HashMap::new();
-    let mut problems: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut problems: BTreeMap<String, (Vec<String>, usize)> = BTreeMap::new();
+    let add = |problems: &mut BTreeMap<String, (Vec<String>, usize)>, t: &str, s: String| {
+        let e = problems.entry(t.to_string()).or_default();
+        note(&mut e.0, &mut e.1, s);
+    };
     match &o.heads {
         None => {
             rep.heads_ok = false;
             for t in &rec.tenants {
-                problems.entry(t.id.clone()).or_default().push("no valid signed head state on the target".into());
+                add(&mut problems, &t.id, "no valid signed head state on the target".into());
             }
         }
         Some(h) => {
             for t in rec.tenants.iter().filter(|t| t.state > 0) {
                 let Some(hc) = h.body.chains.iter().find(|c| c.chain == t.pseudonym) else {
-                    problems.entry(t.id.clone()).or_default().push("the head state has no chain for the tenant".into());
+                    add(&mut problems, &t.id, "the head state has no chain for the tenant".into());
                     continue;
                 };
                 match manifests(&o.store, hc).await {
@@ -1086,7 +1146,7 @@ async fn contents(root: Arc<dyn ObjectStore>, r: &Request<'_>, held: Option<DirL
                         }
                         listed.insert(t.id.clone(), held);
                     }
-                    Err(e) => problems.entry(t.id.clone()).or_default().push(format!("{e:#}")),
+                    Err(e) => add(&mut problems, &t.id, format!("{e:#}")),
                 }
             }
         }
@@ -1116,13 +1176,15 @@ async fn contents(root: Arc<dyn ObjectStore>, r: &Request<'_>, held: Option<DirL
         use std::io::{Seek, SeekFrom};
         let mut rd = std::io::BufReader::new(std::fs::File::open(&list)?);
         let mut buf = String::new();
+        // a content that failed once is not asked for again in this run
+        let mut failed: HashSet<String> = HashSet::new();
         for (_, _, at) in order {
             rd.seek(SeekFrom::Start(at))?;
             buf.clear();
             rd.read_line(&mut buf)?;
             let l: ContentLine = serde_json::from_str(buf.trim_end())?;
             let Some(p) = blob_path(out, &l.sha256) else { continue };
-            if p.exists() {
+            if p.exists() || failed.contains(&l.sha256) {
                 continue;
             }
             let Some(h) = listed.get(&l.tenant) else { continue };
@@ -1133,10 +1195,8 @@ async fn contents(root: Arc<dyn ObjectStore>, r: &Request<'_>, held: Option<DirL
             }
             budget -= 1;
             if let Err(e) = download(&o.store, &o.key, obj, &layout::blob_context(&h.chain, &name), out, &l.sha256, l.size).await {
-                problems
-                    .entry(l.tenant.clone())
-                    .or_default()
-                    .push(format!("content of object {} at seq {}: {e:#}", l.object, l.seq));
+                failed.insert(l.sha256.clone());
+                add(&mut problems, &l.tenant, format!("content of object {} at seq {}: {e:#}", l.object, l.seq));
             }
         }
     }
@@ -1168,7 +1228,7 @@ async fn contents(root: Arc<dyn ObjectStore>, r: &Request<'_>, held: Option<DirL
     refill_examples(out, &mut rep)?;
     for c in &mut rep.chains {
         let Some(t) = &c.tenant else { continue };
-        c.content_problems = problems.remove(t).unwrap_or_default();
+        (c.content_problems, c.content_problem_count) = problems.remove(t).unwrap_or_default();
     }
     let mut rec = rec;
     rec.phases.contents = Some(r.now);
@@ -1201,7 +1261,17 @@ async fn download(store: &dyn ObjectStore, key: &SetKey, obj: &ObjRef, ctx: &str
     .and_then(|()| finish(file))
     .and_then(|()| {
         anyhow::ensure!(hex::encode(sha.finalize()) == sha256 && n == size, "the content differs from its row");
-        private_dir(path.parent().context("blob dir")?)?;
+        // blobs/aa and blobs/aa/bb: a directory made new is made durable in its parent
+        let bb = path.parent().context("blob dir")?;
+        let aa = bb.parent().context("blob dir")?;
+        let (aa_new, bb_new) = (!aa.exists(), !bb.exists());
+        private_dir(bb)?;
+        if aa_new {
+            sync_dir(&out.join("blobs"));
+        }
+        if aa_new || bb_new {
+            sync_dir(aa);
+        }
         put_in_place(&tmp, &path)
     });
     if res.is_err() {
@@ -1261,6 +1331,21 @@ impl Findings {
 /// of the instance restored into, and its modules. Returns the findings (at most
 /// [`MAX_FINDINGS`], then their count).
 pub fn verify_export(dir: &Path, complete: bool) -> Result<Vec<String>> {
+    Ok(check_export(dir, complete)?.problems)
+}
+
+/// What [`check_export`] found: problems (the restore would refuse or lack something) and
+/// warnings (the export is whole, but a use of it may lack something).
+#[derive(Debug, Clone, Default)]
+pub struct ExportCheck {
+    pub problems: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// [`verify_export`] with its warnings: contents skipped because their object was purged or
+/// replaced up to the state are not in the directory, so a restore cut below the state of the
+/// export (`--until`) lacks them.
+pub fn check_export(dir: &Path, complete: bool) -> Result<ExportCheck> {
     let mut p = Findings { list: vec![], more: 0 };
     anyhow::ensure!(dir.is_dir(), "{} is no directory", dir.display());
     match std::fs::read(dir.join("export.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
@@ -1322,6 +1407,7 @@ pub fn verify_export(dir: &Path, complete: bool) -> Result<Vec<String>> {
         .unwrap_or_default();
     tenants.sort();
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut skipped = 0usize;
     // hashes checked once (up to a bound)
     let mut checked: HashMap<String, bool> = HashMap::new();
     for t in tenants {
@@ -1353,6 +1439,7 @@ pub fn verify_export(dir: &Path, complete: bool) -> Result<Vec<String>> {
         }
         let res = scan_contents(&t, &tenant, &mut |c| {
             if c.reason.is_some() {
+                skipped += 1;
                 return Ok(());
             }
             let Some(path) = blob_path(dir, &c.sha256) else { return Ok(()) };
@@ -1380,7 +1467,13 @@ pub fn verify_export(dir: &Path, complete: bool) -> Result<Vec<String>> {
             Ok(())
         });
         match res {
-            Ok(bad) => bad.into_iter().for_each(|b| p.push(format!("{tenant}: {b}"))),
+            Ok((bad, n)) => {
+                let kept = bad.len();
+                bad.into_iter().for_each(|b| p.push(format!("{tenant}: {b}")));
+                for _ in kept..n {
+                    p.more += 1;
+                }
+            }
             Err(e) => p.push(format!("{tenant}: {e:#}")),
         }
         seen.insert(tenant);
@@ -1398,7 +1491,13 @@ pub fn verify_export(dir: &Path, complete: bool) -> Result<Vec<String>> {
     if p.more > 0 {
         out.push(format!("… and {} more findings", p.more));
     }
-    Ok(out)
+    let mut warnings = vec![];
+    if skipped > 0 {
+        warnings.push(format!(
+            "{skipped} contents are skipped (purged or replaced up to the state of this export): a restore with --until below that state lacks them and reports them lost (exit 8); fetch with that state instead"
+        ));
+    }
+    Ok(ExportCheck { problems: out, warnings })
 }
 
 /// The files of one tenant under `changes/`, line by line; returns the last `seq`.
