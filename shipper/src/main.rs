@@ -408,6 +408,15 @@ async fn main() -> Result<()> {
             }
             let mut r = fetch::Request::new(&target, &cfg.trusted_heads_keys, &ids, &out, chrono::Utc::now());
             r.instance = Some(cfg.instance.clone());
+            // a replica's descriptors name the targets it is filled from
+            let mut at = target.clone();
+            while let Some(rp) = cfg.replicas.iter().find(|x| x.name == at) {
+                if r.via.contains(&rp.via) || rp.via == target {
+                    break;
+                }
+                r.via.push(rp.via.clone());
+                at = rp.via.clone();
+            }
             r.tenants = tenant;
             r.set = set;
             r.phase = phase;
@@ -415,7 +424,18 @@ async fn main() -> Result<()> {
             let rep = fetch::run(store, &r).await?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({"ok": rep.ok, "set": rep.set, "encrypted": rep.encrypted, "heads_ok": rep.heads_ok, "heads_invalid": rep.heads_invalid, "findings": rep.findings, "chains": rep.chains})).unwrap_or_default()
+                // counts only: object ids and problems are in shipper/verify.json and contents.ndjson
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": rep.ok, "set": rep.set, "encrypted": rep.encrypted, "heads_ok": rep.heads_ok,
+                    "heads_invalid": rep.heads_invalid.len(), "findings": rep.findings, "left_out": rep.left_out.len(),
+                    "chains": rep.chains.iter().map(|c| serde_json::json!({
+                        "tenant": c.tenant, "head_seq": c.head_seq, "verified_to": c.verified_to, "state": c.fetched_to,
+                        "later": c.later.len(), "pending": c.pending_count, "waived": c.waived_count, "skipped": c.skipped_count,
+                        "problems": c.problems.len() + c.content_problems.len(), "complete": c.complete,
+                    })).collect::<Vec<_>>(),
+                    "report": out.join("shipper/verify.json"),
+                }))
+                .unwrap_or_default()
             );
             if !rep.ok {
                 std::process::exit(1);

@@ -79,6 +79,20 @@ fn is_uuid(s: &str) -> bool {
     (b.len() == 36 && [8, 13, 18, 23].iter().all(|&i| b[i] == b'-') && s.chars().enumerate().all(|(i, c)| [8, 13, 18, 23].contains(&i) || c.is_ascii_hexdigit())) || plain(s)
 }
 
+/// A UUID in its canonical form (lower case, with hyphens).
+pub fn canonical(s: &str) -> Option<String> {
+    let hex: String = if s.len() == 36 && [8, 13, 18, 23].iter().all(|&i| s.as_bytes()[i] == b'-') {
+        s.replace('-', "")
+    } else {
+        s.to_string()
+    };
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let h = hex.to_lowercase();
+    Some(format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]))
+}
+
 fn pick(all: &[Value], sel: &str) -> Result<Value, Refused> {
     let found: Vec<&Value> = all.iter().filter(|t| t["id"].as_str() == Some(sel) || t["name"].as_str() == Some(sel)).collect();
     match found.len() {
@@ -131,7 +145,11 @@ fn stage(dir: &Path, t: &Value, until: Option<i64>) -> Result<Tenant, Refused> {
     let Some(name) = t["name"].as_str() else {
         return refuse("restore.bad_input", "a tenant without name");
     };
-    let base = dir.join("changes").join(id);
+    // the kernel parses the id and reads the directory of its canonical form
+    let Some(canon) = canonical(id) else {
+        return refuse("restore.bad_input", "a tenant without id");
+    };
+    let base = dir.join("changes").join(canon);
     let Ok(rd) = std::fs::read_dir(&base) else {
         return refuse("restore.bad_input", format!("cannot read {}", base.display()));
     };

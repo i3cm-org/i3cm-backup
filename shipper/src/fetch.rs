@@ -5,22 +5,27 @@
 //! DIR/tenants.json                          rows of the newest tenant list of the set, for the
 //!                                           tenants fetched
 //! DIR/changes/<tenant>/<first seq>.ndjson   the lines of the changes route up to the state,
-//!                                           from seq 1, gapless, without end line; 20 digits
+//!                                           from seq 1, gapless, without end line; 20 digits;
+//!                                           <tenant> is the id as a canonical UUID
 //! DIR/blobs/<aa>/<bb>/<sha256>              contents, each once, there only when whole and checked
 //! DIR/export.json                           {"exportId", "createdAt"}: the id of the directory
 //! DIR/shipper/fetch.json                    set, filter, state per tenant, phases
 //! DIR/shipper/verify.json                   findings; an export with `ok: false` is not restored
 //!                                           without a decision
-//! DIR/shipper/contents.ndjson               every content the rows name: present, pending or waived
+//! DIR/shipper/contents.ndjson               every content the rows name: present, pending,
+//!                                           waived or skipped (with the reason)
 //! DIR/shipper/later/<tenant>.ndjson         transactions after the state with a redaction or purge
 //! DIR/shipper/tmp/                          contents being written
+//! DIR/shipper/lock                          held by the run that writes
 //! ```
 //!
-//! The restore reads nothing under `shipper/`.
+//! The restore reads nothing under `shipper/`. Everything is plain text of the tenants: the
+//! directories are created with mode 0700 and the files with 0600.
 //!
 //! Two phases: `rows` writes everything but the contents; `contents` fetches the contents still
 //! pending, those current at the state first, then the others from new to old, and can be cut
-//! short and run again. `all` does both.
+//! short and run again. `all` does both. A content the restore never loads (its object was
+//! purged, or a redaction replaced it, up to the state) is skipped, not fetched.
 //!
 //! Order of checks: first without keys (signed descriptor and head state, manifest chain up to
 //! the signed tip, checksums of every record and part), then with the set's key: context of
@@ -28,16 +33,22 @@
 
 use crate::crypto::{Identity, SetKey};
 use crate::journal::ZERO;
-use crate::keys::chain_of;
+use crate::keys::{canonical_uuid, chain_of};
 use crate::layout::{self, HeadChain, HeadsBody, Manifest, ObjRef, TenantList};
 use crate::store::{ObjectStore, Sub};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// At most this many object ids per list in a report; the full lists are in `contents.ndjson`.
+pub const EXAMPLES: usize = 20;
+/// At most this many findings of `verify_export`; then a count of the rest.
+pub const MAX_FINDINGS: usize = 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChainResult {
@@ -54,12 +65,56 @@ pub struct ChainResult {
     pub later: Vec<i64>,
     pub hash: String,
     pub complete: bool,
+    /// Contents not yet fetched: their number, and some of their objects.
+    #[serde(default)]
+    pub pending_count: usize,
     pub pending: Vec<String>,
+    /// Contents that will not come (waived in the set): their number, and some of their objects.
+    #[serde(default)]
+    pub waived_count: usize,
     pub waived: Vec<String>,
+    /// Contents the restore never loads (purged or replaced up to the state), not fetched: their
+    /// number, and some of them with the reason.
+    #[serde(default)]
+    pub skipped_count: usize,
+    #[serde(default)]
+    pub skipped: Vec<String>,
     pub problems: Vec<String>,
     /// Contents that could not be fetched in the last run of phase contents (they stay pending).
     #[serde(default)]
     pub content_problems: Vec<String>,
+}
+
+impl ChainResult {
+    fn new(pseudonym: &str, tenant: Option<String>, head_seq: i64) -> ChainResult {
+        ChainResult {
+            pseudonym: pseudonym.into(),
+            tenant,
+            head_seq,
+            verified_to: 0,
+            fetched_to: 0,
+            later: vec![],
+            hash: ZERO.into(),
+            complete: false,
+            pending_count: 0,
+            pending: vec![],
+            waived_count: 0,
+            waived: vec![],
+            skipped_count: 0,
+            skipped: vec![],
+            problems: vec![],
+            content_problems: vec![],
+        }
+    }
+}
+
+/// A tenant of the set that is not in the directory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LeftOut {
+    pub tenant: String,
+    pub reason: String,
+    /// It was asked for by `--tenant`: the export lacks what was asked (`ok: false`).
+    pub named: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +131,9 @@ pub struct VerifyReport {
     /// Findings that concern the whole set (descriptor, head states).
     #[serde(default)]
     pub findings: Vec<String>,
+    /// Tenants of the set that are not in the directory, and why.
+    #[serde(default)]
+    pub left_out: Vec<LeftOut>,
     pub ok: bool,
 }
 
@@ -119,19 +177,24 @@ pub enum Until {
 
 /// What to fetch.
 pub struct Request<'a> {
+    /// The name of the target read (a target or a replica of the configuration).
     pub target: String,
     /// The instance the set must belong to (from the configuration); `None`: not compared.
     pub instance: Option<String>,
+    /// Further target names the set's descriptor may name: for a replica, the targets it is
+    /// filled from.
+    pub via: Vec<String>,
     pub trusted: Vec<String>,
     pub identities: &'a [Identity],
-    pub out: std::path::PathBuf,
+    pub out: PathBuf,
     /// Tenant ids or names of the tenant list; empty: every tenant of the set.
     pub tenants: Vec<String>,
     /// The set; default: the current one.
     pub set: Option<String>,
     pub until: Option<Until>,
     pub phase: Phase,
-    /// Stop after this many downloads, as a run cut short would (phases contents and all).
+    /// Stop after this many downloads (phases contents and all): a run in portions, or a test
+    /// of a run cut short.
     pub max_contents: Option<usize>,
     pub now: DateTime<Utc>,
 }
@@ -141,6 +204,7 @@ impl<'a> Request<'a> {
         Request {
             target: target.into(),
             instance: None,
+            via: vec![],
             trusted: trusted.to_vec(),
             identities,
             out: out.to_path_buf(),
@@ -179,12 +243,15 @@ pub struct Filter {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FetchedTenant {
+    /// The id as the tenant list gives it.
     pub id: String,
     pub name: Option<String>,
     pub pseudonym: String,
-    /// The last `seq` under `changes/` (0: no transaction up to the state; the tenant is left out).
+    /// The last `seq` under `changes/` (0: the tenant is left out, see `left_out`).
     pub state: i64,
     pub head_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -193,6 +260,9 @@ pub struct Phases {
     pub contents: Option<DateTime<Utc>>,
     /// No content is pending any more.
     pub complete: bool,
+    /// The head state the last run of phase contents read the set's listing from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contents_heads_n: Option<u64>,
 }
 
 /// A line of `shipper/contents.ndjson`.
@@ -205,27 +275,112 @@ pub struct ContentLine {
     pub size: u64,
     /// The content is current at the state (fetched first).
     pub current: bool,
-    /// `present`, `pending` or `waived`.
+    /// `present`, `pending`, `waived` or `skipped`.
     pub state: String,
+    /// Why a content is skipped: `purged` or `replaced`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
+
+// ---- files of the directory: private, written whole -------------------------------------------
+
+/// A directory and its missing parents, mode 0700.
+fn private_dir(p: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p).with_context(|| p.display().to_string())
+}
+
+/// A new file, mode 0600; refused if the name exists.
+fn new_file(p: &Path) -> Result<std::io::BufWriter<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(p)
+        .with_context(|| p.display().to_string())?;
+    Ok(std::io::BufWriter::new(f))
+}
+
+/// Flush and sync a file written with [`new_file`].
+fn finish(f: std::io::BufWriter<std::fs::File>) -> Result<()> {
+    f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    Ok(())
+}
+
+fn sync_dir(p: &Path) {
+    if let Ok(d) = std::fs::File::open(p) {
+        let _ = d.sync_all();
+    }
+}
+
+/// Put a finished file or directory in place and make the rename durable.
+fn put_in_place(from: &Path, to: &Path) -> Result<()> {
+    std::fs::rename(from, to).with_context(|| to.display().to_string())?;
+    if let Some(d) = to.parent() {
+        sync_dir(d);
+    }
+    Ok(())
+}
+
+/// A name for a temporary file of this run: no other run writes to it.
+fn run_tmp(dir: &Path, base: &str) -> PathBuf {
+    dir.join(format!(".{base}.{}-{}.part", std::process::id(), &crate::keys::new_uuid()[..8]))
+}
+
+fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
+    private_dir(path.parent().context("path without parent")?)?;
+    crate::state::write_atomic(path, &serde_json::to_vec_pretty(v)?)
+}
+
+/// The run's hold on the directory: one writer at a time.
+pub struct DirLock(#[allow(dead_code)] std::fs::File);
+
+fn lock(out: &Path) -> Result<DirLock> {
+    use std::os::unix::fs::OpenOptionsExt;
+    private_dir(&out.join("shipper"))?;
+    let p = out.join("shipper/lock");
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&p)?;
+    f.try_lock()
+        .map_err(|_| anyhow::anyhow!("another fetch writes into {} ({} is locked)", out.display(), p.display()))?;
+    Ok(DirLock(f))
+}
+
+fn valid_sha(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Where a content lies in the directory; `None` for a name that is no SHA-256.
+pub fn blob_path(out: &Path, sha: &str) -> Option<PathBuf> {
+    valid_sha(sha).then(|| out.join("blobs").join(&sha[..2]).join(&sha[2..4]).join(sha))
+}
+
+/// Up to [`EXAMPLES`] distinct entries.
+fn push_example(v: &mut Vec<String>, s: &str) {
+    if v.len() < EXAMPLES && !v.iter().any(|x| x == s) {
+        v.push(s.to_string());
+    }
+}
+
+// ---- the run ----------------------------------------------------------------------------------
 
 /// Fetch as asked.
 pub async fn run(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<VerifyReport> {
     match r.phase {
-        Phase::Rows => rows(root, r).await,
+        Phase::Rows => Ok(rows(root, r).await?.0),
         Phase::Contents => {
             anyhow::ensure!(
                 r.tenants.is_empty() && r.until.is_none(),
                 "phase contents takes the tenants and states of phase rows: leave out the tenants and the state"
             );
-            contents(root, r).await
+            contents(root, r, None).await
         }
         Phase::All => {
-            let rep = rows(root.clone(), r).await?;
+            let (rep, held) = rows(root.clone(), r).await?;
             if rep.heads.is_none() {
                 return Ok(rep);
             }
-            contents(root, r).await
+            contents(root, r, held).await
         }
     }
 }
@@ -273,11 +428,14 @@ async fn open(root: Arc<dyn ObjectStore>, r: &Request<'_>, set: Option<&str>) ->
     let key = crate::sets::reader(&*root, &d, r.identities).await?;
     let store = Sub::new(root.clone(), layout::set_prefix(&set));
     let (heads, heads_invalid) = crate::replicate::latest_heads(&store, &set, &r.trusted, r.now).await?;
-    // whose set this is: the descriptor and the head state against the target read and the
-    // instance expected
+    // whose set this is: the descriptor and the head state against the target read (or the
+    // targets a replica is filled from) and the instance expected
     let mut findings = vec![];
-    if d.target != r.target {
-        findings.push(format!("the descriptor of set {set} names target {}, not {}", d.target, r.target));
+    if d.target != r.target && !r.via.contains(&d.target) {
+        findings.push(format!(
+            "the descriptor of set {set} names target {}, not {} or a target it is filled from",
+            d.target, r.target
+        ));
     }
     if let Some(i) = &r.instance
         && d.instance != *i
@@ -311,6 +469,7 @@ fn report(r: &Request<'_>, o: &Opened) -> VerifyReport {
         heads_invalid: o.heads_invalid.clone(),
         chains: vec![],
         findings: o.findings.clone(),
+        left_out: vec![],
         ok: false,
     }
 }
@@ -318,19 +477,16 @@ fn report(r: &Request<'_>, o: &Opened) -> VerifyReport {
 /// Whether the report holds nothing against restoring the export.
 fn settle(rep: &mut VerifyReport) {
     for c in &mut rep.chains {
-        c.complete = c.problems.is_empty() && c.content_problems.is_empty() && c.pending.is_empty() && c.verified_to == c.head_seq;
+        c.complete = c.problems.is_empty() && c.content_problems.is_empty() && c.pending_count == 0 && c.verified_to == c.head_seq;
     }
     rep.ok = rep.heads_ok
         && rep.heads_invalid.is_empty()
         && rep.findings.is_empty()
+        && rep.left_out.iter().all(|l| !l.named)
         && rep
             .chains
             .iter()
             .all(|c| c.problems.is_empty() && c.content_problems.is_empty() && c.verified_to == c.head_seq);
-}
-
-fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
-    crate::state::write_atomic(path, &serde_json::to_vec_pretty(v)?)
 }
 
 /// The newest tenant list of a set.
@@ -341,10 +497,10 @@ async fn tenant_rows(o: &Opened, h: &HeadsBody) -> Result<Vec<Value>> {
     Ok(serde_json::from_slice::<TenantList>(&plain)?.tenants)
 }
 
-/// Phase rows: tenant list, rows up to the state, `export.json`, and every content named as
-/// pending. Refused, before anything is written, for a directory that holds a fetch, a tenant
-/// that is unknown or ambiguous, and a state that does not fit.
-async fn rows(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<VerifyReport> {
+/// Phase rows: tenant list, rows up to the state, `export.json`, and every content named.
+/// Refused, before anything is written, for a directory that holds a fetch, a tenant that is
+/// unknown or ambiguous, and a state that does not fit. Returns the hold on the directory.
+async fn rows(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<(VerifyReport, Option<DirLock>)> {
     let out = &r.out;
     anyhow::ensure!(
         !out.join("export.json").exists() && !out.join("shipper/fetch.json").exists(),
@@ -354,10 +510,10 @@ async fn rows(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<VerifyRepor
     let o = open(root, r, r.set.as_deref()).await?;
     let mut rep = report(r, &o);
     let Some(h) = &o.heads else {
-        std::fs::create_dir_all(out.join("shipper"))?;
+        let held = start(out)?;
         settle(&mut rep);
         write_json(&out.join("shipper/verify.json"), &rep)?;
-        return Ok(rep);
+        return Ok((rep, Some(held)));
     };
     let rows = tenant_rows(&o, &h.body).await?;
     // the tenants asked for, each named by exactly one row of the list
@@ -376,7 +532,7 @@ async fn rows(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<VerifyRepor
             _ => anyhow::bail!("{sel} names {} tenants of set {}: give the id", hits.len(), o.set),
         }
     }
-    let mut by_p: BTreeMap<String, (String, Value)> = BTreeMap::new();
+    let mut by_p: HashMap<String, (String, Value)> = HashMap::new();
     for t in &rows {
         if let Some(id) = t["id"].as_str() {
             by_p.insert(o.key.pseudonym(&chain_of(id)), (id.to_string(), t.clone()));
@@ -387,20 +543,11 @@ async fn rows(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<VerifyRepor
         match by_p.get(&hc.chain) {
             Some((id, row)) if r.tenants.is_empty() || chosen.contains(id) => todo.push((hc, id.clone(), row.clone())),
             Some(_) => {}
-            None if r.tenants.is_empty() => rep.chains.push(ChainResult {
-                pseudonym: hc.chain.clone(),
-                tenant: None,
-                head_seq: hc.last,
-                verified_to: 0,
-                fetched_to: 0,
-                later: vec![],
-                hash: ZERO.into(),
-                complete: false,
-                pending: vec![],
-                waived: vec![],
-                problems: vec!["no tenant list names this chain".into()],
-                content_problems: vec![],
-            }),
+            None if r.tenants.is_empty() => {
+                let mut c = ChainResult::new(&hc.chain, None, hc.last);
+                c.problems.push("no tenant list names this chain".into());
+                rep.chains.push(c);
+            }
             None => {}
         }
     }
@@ -409,56 +556,88 @@ async fn rows(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<VerifyRepor
         let last = todo[0].0.last;
         anyhow::ensure!((1..=last).contains(&s), "the state {s} lies outside the transactions 1 to {last} of the tenant");
     }
-    std::fs::create_dir_all(out.join("shipper"))?;
+    let held = start(out)?;
+    let named_one = |id: &str| chosen.contains(id);
+    // the tenants the list names that have no chain to fetch
+    for id in &chosen {
+        if !todo.iter().any(|(_, t, _)| t == id) {
+            rep.left_out.push(LeftOut {
+                tenant: id.clone(),
+                reason: "no chain in the set".into(),
+                named: true,
+            });
+        }
+    }
+    let contents_tmp = run_tmp(&out.join("shipper"), "contents.ndjson");
+    let mut contents_file = new_file(&contents_tmp)?;
     let mut fetched_rows = vec![];
     let mut tenants = vec![];
-    let mut named: Vec<Named> = vec![];
     for (hc, tenant, row) in todo {
-        let mut c = ChainResult {
-            pseudonym: hc.chain.clone(),
-            tenant: Some(tenant.clone()),
-            head_seq: hc.last,
-            verified_to: 0,
-            fetched_to: 0,
-            later: vec![],
-            hash: ZERO.into(),
-            complete: false,
-            pending: vec![],
-            waived: vec![],
-            problems: vec![],
-            content_problems: vec![],
-        };
-        match fetch_rows(&o.store, hc, &o.key, &tenant, out, r.until, &mut c).await {
-            Ok(n) => named.extend(n),
-            Err(e) => c.problems.push(format!("{e:#}")),
-        }
-        if c.fetched_to > 0 {
-            fetched_rows.push(row.clone());
-        }
-        c.pending = named.iter().filter(|n| n.tenant == tenant).map(|n| n.object.clone()).collect();
-        tenants.push(FetchedTenant {
-            id: tenant,
+        let mut c = ChainResult::new(&hc.chain, Some(tenant.clone()), hc.last);
+        let mut ft = FetchedTenant {
+            id: tenant.clone(),
             name: row["name"].as_str().map(String::from),
             pseudonym: hc.chain.clone(),
-            state: c.fetched_to,
+            state: 0,
             head_seq: hc.last,
-        });
+            left_out: None,
+        };
+        let left = if row["purged"].as_bool() == Some(true) {
+            // the restore skips a tenant the list marks purged; its rows are in an older set
+            Some("purged from the instance: the restore skips it (an older set holds its rows)".to_string())
+        } else if let Some(canon) = canonical_uuid(&tenant) {
+            match fetch_rows(&o.store, hc, &o.key, &canon, out, r.until, &mut c).await {
+                Ok(()) if c.fetched_to == 0 => Some("no transaction up to the state".into()),
+                Ok(()) => {
+                    // the contents the rows name, from the files just written
+                    let dir = out.join("changes").join(&canon);
+                    let res = scan_contents(&dir, &tenant, &mut |l| {
+                        if let Some(why) = &l.reason {
+                            c.skipped_count += 1;
+                            push_example(&mut c.skipped, &format!("object {} at seq {}: {why}", l.object, l.seq));
+                        } else {
+                            c.pending_count += 1;
+                            push_example(&mut c.pending, &l.object);
+                        }
+                        serde_json::to_writer(&mut contents_file, &l)?;
+                        contents_file.write_all(b"\n")?;
+                        Ok(())
+                    });
+                    match res {
+                        Ok(problems) => c.problems.extend(problems),
+                        Err(e) => c.problems.push(format!("{e:#}")),
+                    }
+                    ft.state = c.fetched_to;
+                    fetched_rows.push(row.clone());
+                    None
+                }
+                Err(e) => {
+                    c.problems.push(format!("{e:#}"));
+                    c.fetched_to = 0;
+                    Some("the chain did not check out".into())
+                }
+            }
+        } else {
+            c.problems.push("the tenant's id is no UUID".into());
+            Some("the tenant's id is no UUID".into())
+        };
+        if let Some(reason) = left {
+            rep.left_out.push(LeftOut {
+                tenant: tenant.clone(),
+                reason: reason.clone(),
+                named: named_one(&tenant),
+            });
+            ft.left_out = Some(reason);
+        }
+        tenants.push(ft);
         rep.chains.push(c);
     }
+    if fetched_rows.is_empty() {
+        rep.findings.push("no tenant has rows in the directory".into());
+    }
+    finish(contents_file)?;
+    put_in_place(&contents_tmp, &out.join("shipper/contents.ndjson"))?;
     write_json(&out.join("tenants.json"), &serde_json::json!({ "tenants": fetched_rows }))?;
-    let lines: Vec<ContentLine> = named
-        .into_iter()
-        .map(|n| ContentLine {
-            tenant: n.tenant,
-            object: n.object,
-            seq: n.seq,
-            sha256: n.sha256,
-            size: n.size,
-            current: n.current,
-            state: "pending".into(),
-        })
-        .collect();
-    write_contents(out, &lines)?;
     let rec = FetchRecord {
         instance: o.descriptor.instance.clone(),
         target: r.target.clone(),
@@ -482,118 +661,67 @@ async fn rows(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<VerifyRepor
         phases: Phases {
             rows: Some(r.now),
             contents: None,
-            complete: lines.is_empty(),
+            complete: !rep.chains.iter().any(|c| c.pending_count > 0),
+            contents_heads_n: None,
         },
     };
     write_json(&out.join("shipper/fetch.json"), &rec)?;
     settle(&mut rep);
     write_json(&out.join("shipper/verify.json"), &rep)?;
     // last: the restore takes a directory only with its id
-    write_json(&out.join("export.json"), &serde_json::json!({"exportId": crate::mock::uuid(), "createdAt": r.now}))?;
-    Ok(rep)
+    write_json(&out.join("export.json"), &serde_json::json!({"exportId": crate::keys::new_uuid(), "createdAt": r.now}))?;
+    sync_dir(out);
+    Ok((rep, Some(held)))
 }
 
-fn write_contents(out: &Path, lines: &[ContentLine]) -> Result<()> {
-    let mut buf = vec![];
-    for l in lines {
-        buf.extend(serde_json::to_vec(l)?);
-        buf.push(b'\n');
-    }
-    crate::state::write_atomic(&out.join("shipper/contents.ndjson"), &buf)
+/// The directory made private and held for this run.
+fn start(out: &Path) -> Result<DirLock> {
+    use std::os::unix::fs::PermissionsExt;
+    private_dir(out)?;
+    std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o700))?;
+    let held = lock(out)?;
+    private_dir(&out.join("changes"))?;
+    private_dir(&out.join("blobs"))?;
+    Ok(held)
 }
 
-/// A content named by the rows up to the state: by a content row that opens, or by a
-/// redaction's replacement.
-#[derive(Debug, Clone)]
-struct Named {
-    tenant: String,
-    object: String,
-    seq: i64,
-    sha256: String,
-    size: u64,
-    current: bool,
-}
-
-/// Which contents the rows name, and which of them are current at the state: a content row
-/// that opens and whose version no row closes, of an object neither redacted nor purged since;
-/// a redaction's replacement stands in for the versions it replaced.
-#[derive(Default)]
-struct Contents {
-    named: Vec<Named>,
-    /// Open versions (object, `validFrom`): the contents that stand for them.
-    open: BTreeMap<(String, String), Vec<usize>>,
-}
-
-impl Contents {
-    fn line(&mut self, tenant: &str, seq: i64, line: &str) {
-        if !line.contains("content") && !line.contains("purge_log") {
-            return;
+/// Examples and counts per chain from `contents.ndjson`, read line by line.
+fn refill_examples(out: &Path, rep: &mut VerifyReport) -> Result<()> {
+    let mut by: HashMap<String, usize> = HashMap::new();
+    for (i, c) in rep.chains.iter_mut().enumerate() {
+        if let Some(t) = &c.tenant {
+            by.insert(t.clone(), i);
         }
-        let Ok(v) = serde_json::from_str::<Value>(line) else { return };
-        let row = &v["row"];
-        let (table, op) = (v["table"].as_str().unwrap_or_default(), v["op"].as_str().unwrap_or_default());
-        let version = |row: &Value| (row["objectId"].as_str().unwrap_or_default().to_string(), row["validFrom"].to_string());
-        match (table, op) {
-            ("content", "opened") => {
-                let (Some(o), Some(s), Some(n)) = (row["objectId"].as_str(), row["sha256"].as_str(), row["size"].as_u64()) else {
-                    return;
-                };
-                self.named.push(Named {
-                    tenant: tenant.into(),
-                    object: o.into(),
-                    seq,
-                    sha256: s.into(),
-                    size: n,
-                    current: true,
-                });
-                self.open.entry(version(row)).or_default().push(self.named.len() - 1);
+        (c.pending_count, c.waived_count, c.skipped_count) = (0, 0, 0);
+        c.pending.clear();
+        c.waived.clear();
+        c.skipped.clear();
+    }
+    let f = std::fs::File::open(out.join("shipper/contents.ndjson"))?;
+    for l in std::io::BufReader::new(f).lines() {
+        let l: ContentLine = serde_json::from_str(&l?)?;
+        let Some(&i) = by.get(&l.tenant) else { continue };
+        let c = &mut rep.chains[i];
+        match l.state.as_str() {
+            "pending" => {
+                c.pending_count += 1;
+                push_example(&mut c.pending, &l.object);
             }
-            ("content", "closed") => {
-                for i in self.open.remove(&version(row)).unwrap_or_default() {
-                    self.named[i].current = false;
-                }
+            "waived" => {
+                c.waived_count += 1;
+                push_example(&mut c.waived, &l.object);
             }
-            (_, "redacted") => {
-                let Some(o) = row["target"].as_str() else { return };
-                let open = self.end(o);
-                let c = &row["summary"]["values"]["content"];
-                if let (Some(s), Some(n)) = (c["sha256"].as_str(), c["size"].as_u64()) {
-                    // the replacement is what the open versions of the object now name
-                    self.named.push(Named {
-                        tenant: tenant.into(),
-                        object: o.into(),
-                        seq,
-                        sha256: s.into(),
-                        size: n,
-                        current: !open.is_empty(),
-                    });
-                    let i = self.named.len() - 1;
-                    for k in open {
-                        self.open.insert(k, vec![i]);
-                    }
-                }
-            }
-            (_, "purged") => {
-                let mut objects: Vec<&str> = row["summary"]["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                objects.extend(row["target"].as_str());
-                for o in objects {
-                    self.end(o);
-                }
+            "skipped" => {
+                c.skipped_count += 1;
+                push_example(
+                    &mut c.skipped,
+                    &format!("object {} at seq {}: {}", l.object, l.seq, l.reason.as_deref().unwrap_or_default()),
+                );
             }
             _ => {}
         }
     }
-
-    /// No content of the object is current any more; returns the versions that were open.
-    fn end(&mut self, object: &str) -> Vec<(String, String)> {
-        let keys: Vec<(String, String)> = self.open.keys().filter(|k| k.0 == object).cloned().collect();
-        for k in &keys {
-            for i in self.open.remove(k).unwrap_or_default() {
-                self.named[i].current = false;
-            }
-        }
-        keys
-    }
+    Ok(())
 }
 
 /// Walk the manifests of a chain up to the signed head state.
@@ -622,10 +750,33 @@ async fn manifests(store: &dyn ObjectStore, hc: &HeadChain) -> Result<Vec<Manife
 }
 
 /// Check every entry of a chain up to the signed head state and write its lines up to the
-/// state; transactions after it with a redaction or purge go to `shipper/later/`. Returns the
-/// contents the rows up to the state name.
-async fn fetch_rows(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, tenant: &str, out: &Path, until: Option<Until>, r: &mut ChainResult) -> Result<Vec<Named>> {
-    use std::io::Write;
+/// state into `changes/<canon>/`; transactions after it with a redaction or purge go to
+/// `shipper/later/`. The files appear only when the whole chain checked out.
+async fn fetch_rows(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, canon: &str, out: &Path, until: Option<Until>, r: &mut ChainResult) -> Result<()> {
+    let dir = out.join("changes").join(canon);
+    let tmp_dir = run_tmp(&out.join("changes"), canon);
+    let later_path = out.join("shipper/later").join(format!("{canon}.ndjson"));
+    let later_tmp = run_tmp(&out.join("shipper/later"), canon);
+    let res = fetch_rows_into(store, hc, key, &tmp_dir, &later_tmp, until, r).await;
+    let res = res.and_then(|wrote_later| {
+        if tmp_dir.exists() {
+            put_in_place(&tmp_dir, &dir)?;
+        }
+        if wrote_later {
+            put_in_place(&later_tmp, &later_path)?;
+        }
+        Ok(())
+    });
+    if res.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_file(&later_tmp);
+        r.later.clear();
+    }
+    res
+}
+
+/// Returns whether anything went to `later`.
+async fn fetch_rows_into(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, dir: &Path, later_path: &Path, until: Option<Until>, r: &mut ChainResult) -> Result<bool> {
     let walk = manifests(store, hc).await?;
     // the state: known from the start, or found at the first transaction later than the time
     let mut cut: Option<i64> = match until {
@@ -633,10 +784,7 @@ async fn fetch_rows(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, tenan
         Some(Until::Time(_)) => None,
         None => Some(hc.last),
     };
-    let dir = out.join("changes").join(tenant);
-    let later_path = out.join("shipper/later").join(format!("{tenant}.ndjson"));
     let mut later: Option<std::io::BufWriter<std::fs::File>> = None;
-    let mut contents = Contents::default();
     let mut prev = ZERO.to_string();
     let mut seq = 0;
     for m in &walk {
@@ -644,7 +792,6 @@ async fn fetch_rows(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, tenan
         anyhow::ensure!(m.first == seq + 1, "gap after seq {seq} (next is {})", m.first);
         // line by line into the file: a segment is never held whole
         let path = dir.join(format!("{:020}.ndjson", m.first));
-        let tmp = path.with_extension("ndjson.part");
         let mut file: Option<std::io::BufWriter<std::fs::File>> = None;
         // the transaction being read: inside the state, its head line, whether it went to later/
         let (mut inside, mut head, mut first_line, mut kept) = (true, String::new(), false, false);
@@ -660,13 +807,12 @@ async fn fetch_rows(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, tenan
                     inside = cut.is_none_or(|c| seq <= c);
                     (first_line, kept) = (true, false);
                 }
-                crate::journal::SegItem::Line { seq, line } if inside => {
+                crate::journal::SegItem::Line { line, .. } if inside => {
                     if file.is_none() {
-                        std::fs::create_dir_all(&dir)?;
-                        file = Some(std::io::BufWriter::new(std::fs::File::create(&tmp)?));
+                        private_dir(dir)?;
+                        file = Some(new_file(&path)?);
                     }
                     let f = file.as_mut().context("file")?;
-                    contents.line(tenant, seq, line);
                     f.write_all(line.as_bytes())?;
                     f.write_all(b"\n")?;
                 }
@@ -675,8 +821,8 @@ async fn fetch_rows(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, tenan
                         head = line.to_string();
                     } else if line.contains("purge_log") && matches!(op_of(line).as_deref(), Some("redacted" | "purged")) {
                         if later.is_none() {
-                            std::fs::create_dir_all(later_path.parent().context("later")?)?;
-                            later = Some(std::io::BufWriter::new(std::fs::File::create(&later_path)?));
+                            private_dir(later_path.parent().context("later")?)?;
+                            later = Some(new_file(later_path)?);
                         }
                         let f = later.as_mut().context("later")?;
                         if !kept {
@@ -694,44 +840,201 @@ async fn fetch_rows(store: &dyn ObjectStore, hc: &HeadChain, key: &SetKey, tenan
             Ok(())
         })
         .await;
-        let res = res.and_then(|h| {
-            if let Some(f) = file.take() {
-                f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-                std::fs::rename(&tmp, &path)?;
-            }
-            Ok(h)
-        });
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        if let Some(f) = file.take() {
+            finish(f)?;
         }
         prev = res?;
         seq = m.last;
         r.verified_to = seq;
     }
+    let wrote_later = later.is_some();
     if let Some(f) = later {
-        f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        finish(f)?;
+    }
+    if dir.exists() {
+        sync_dir(dir);
     }
     anyhow::ensure!(prev == hc.last_entry, "the entries do not end at the signed hash");
     r.hash = prev;
     r.fetched_to = cut.unwrap_or(hc.last).min(hc.last);
-    Ok(contents.named)
+    Ok(wrote_later)
 }
 
 fn op_of(line: &str) -> Option<String> {
     serde_json::from_str::<Value>(line).ok()?["op"].as_str().map(String::from)
 }
 
-fn blob_path(out: &Path, sha: &str) -> std::path::PathBuf {
-    out.join("blobs").join(&sha[..2]).join(&sha[2..4]).join(sha)
+// ---- which contents the restore loads ---------------------------------------------------------
+
+/// The lines of a tenant's files under `changes/`, in order, without holding a file.
+fn each_line(dir: &Path, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "ndjson"))
+        .collect();
+    files.sort();
+    for p in files {
+        let r = std::io::BufReader::new(std::fs::File::open(&p)?);
+        for l in r.lines() {
+            f(&l.with_context(|| p.display().to_string())?)?;
+        }
+    }
+    Ok(())
 }
 
+/// A content row or a redaction's replacement content: object, version, SHA-256, size.
+enum ContentFact {
+    Opened {
+        object: String,
+        from: String,
+        sha: String,
+        size: u64,
+    },
+    Closed {
+        object: String,
+        from: String,
+    },
+    Replaced {
+        object: String,
+        sha: String,
+        size: u64,
+    },
+    Purged {
+        objects: Vec<String>,
+    },
+    /// A content row or replacement that names no SHA-256 and size.
+    Bad(String),
+}
+
+fn content_fact(line: &str) -> Option<(i64, ContentFact)> {
+    // a cheap test first; the table and op decide
+    if !line.contains("content") && !line.contains("purge_log") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let seq = v["seq"].as_i64()?;
+    let row = &v["row"];
+    let (table, op) = (v["table"].as_str()?, v["op"].as_str().unwrap_or_default());
+    let whole = |c: &Value| match (c["sha256"].as_str(), c["size"].as_u64()) {
+        (Some(s), Some(n)) if valid_sha(s) => Some((s.to_string(), n)),
+        _ => None,
+    };
+    let fact = match (table, op) {
+        ("content", "opened") => match (row["objectId"].as_str(), whole(row)) {
+            (Some(o), Some((sha, size))) => ContentFact::Opened {
+                object: o.into(),
+                from: row["validFrom"].to_string(),
+                sha,
+                size,
+            },
+            _ => ContentFact::Bad(format!("a content row at seq {seq} names no object, SHA-256 (64 lower case hex digits) and size")),
+        },
+        ("content", "closed") => ContentFact::Closed {
+            object: row["objectId"].as_str().unwrap_or_default().into(),
+            from: row["validFrom"].to_string(),
+        },
+        ("purge_log", "redacted") => {
+            let c = &row["summary"]["values"]["content"];
+            if c.is_null() {
+                return None;
+            }
+            match (row["target"].as_str(), whole(c)) {
+                (Some(o), Some((sha, size))) => ContentFact::Replaced { object: o.into(), sha, size },
+                _ => ContentFact::Bad(format!("the redaction at seq {seq} names no object, SHA-256 and size of its content")),
+            }
+        }
+        ("purge_log", "purged") => {
+            let mut objects: Vec<String> = row["summary"]["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+            objects.extend(row["target"].as_str().map(String::from));
+            ContentFact::Purged { objects }
+        }
+        _ => return None,
+    };
+    Some((seq, fact))
+}
+
+/// The contents a tenant's rows name, as the restore sees them, in two passes over its files.
+/// The first collects what holds at the end: the open versions (object, `validFrom`, the `seq`
+/// they opened at), the objects purged, and per object the last redaction that replaced its
+/// content. The second hands on every content: skipped when its object is purged or a later
+/// redaction replaced it (the restore never loads it), otherwise current when its version is
+/// still open. Memory grows with the open versions and the objects redacted or purged, not with
+/// the rows. Returns the rows that name no proper content.
+pub fn scan_contents(dir: &Path, tenant: &str, emit: &mut dyn FnMut(ContentLine) -> Result<()>) -> Result<Vec<String>> {
+    let mut open: HashMap<String, HashMap<String, i64>> = HashMap::new();
+    let mut purged: HashSet<String> = HashSet::new();
+    let mut replaced: HashMap<String, i64> = HashMap::new();
+    let mut bad = vec![];
+    each_line(dir, &mut |l| {
+        match content_fact(l) {
+            Some((seq, ContentFact::Opened { object, from, .. })) => {
+                open.entry(object).or_default().insert(from, seq);
+            }
+            Some((_, ContentFact::Closed { object, from })) => {
+                if let Some(m) = open.get_mut(&object) {
+                    m.remove(&from);
+                    if m.is_empty() {
+                        open.remove(&object);
+                    }
+                }
+            }
+            Some((seq, ContentFact::Replaced { object, .. })) => {
+                replaced.insert(object, seq);
+            }
+            Some((_, ContentFact::Purged { objects })) => purged.extend(objects),
+            Some((_, ContentFact::Bad(why))) => bad.push(why),
+            None => {}
+        }
+        Ok(())
+    })?;
+    each_line(dir, &mut |l| {
+        let (seq, object, sha, size, current) = match content_fact(l) {
+            Some((seq, ContentFact::Opened { object, from, sha, size })) => {
+                let cur = open.get(&object).is_some_and(|m| m.contains_key(&from));
+                (seq, object, sha, size, cur)
+            }
+            // the replacement stands for the versions opened before it
+            Some((seq, ContentFact::Replaced { object, sha, size })) => {
+                let cur = open.get(&object).is_some_and(|m| m.values().any(|&s| s < seq));
+                (seq, object, sha, size, cur)
+            }
+            _ => return Ok(()),
+        };
+        let reason = if purged.contains(&object) {
+            Some("purged")
+        } else if replaced.get(&object).is_some_and(|&r| r > seq) {
+            Some("replaced")
+        } else {
+            None
+        };
+        emit(ContentLine {
+            tenant: tenant.into(),
+            object,
+            seq,
+            sha256: sha,
+            size,
+            current: current && reason.is_none(),
+            state: if reason.is_some() { "skipped" } else { "pending" }.into(),
+            reason: reason.map(String::from),
+        })
+    })?;
+    Ok(bad)
+}
+
+// ---- phase contents ---------------------------------------------------------------------------
+
 /// What a set holds of a tenant: contents written and waived, by name, and its chain.
-type Held = (BTreeMap<String, ObjRef>, BTreeSet<String>, String);
+struct Held {
+    blobs: HashMap<String, ObjRef>,
+    waived: HashSet<String>,
+    chain: String,
+}
 
 /// Phase contents: the contents `shipper/contents.ndjson` names as pending, from the set phase
 /// rows read; current ones first, then the others from new to old. A content that cannot be
-/// fetched stays pending and is reported; the run goes on.
-async fn contents(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<VerifyReport> {
+/// fetched stays pending and is reported; the run goes on. Skipped contents are never fetched.
+async fn contents(root: Arc<dyn ObjectStore>, r: &Request<'_>, held: Option<DirLock>) -> Result<VerifyReport> {
     let out = &r.out;
     let rec: FetchRecord = match std::fs::read(out.join("shipper/fetch.json")) {
         Ok(b) => serde_json::from_slice(&b).context("shipper/fetch.json")?,
@@ -741,6 +1044,10 @@ async fn contents(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<VerifyR
     if let Some(s) = &r.set {
         anyhow::ensure!(*s == rec.set, "the directory holds set {}, not {s}", rec.set);
     }
+    let _held = match held {
+        Some(h) => h,
+        None => lock(out)?,
+    };
     let mut rep: VerifyReport = serde_json::from_slice(&std::fs::read(out.join("shipper/verify.json"))?).context("shipper/verify.json")?;
     let o = open(root, r, Some(&rec.set)).await?;
     for f in &o.findings {
@@ -748,109 +1055,140 @@ async fn contents(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<VerifyR
             rep.findings.push(f.clone());
         }
     }
-    let mut lines: Vec<ContentLine> = std::fs::read_to_string(out.join("shipper/contents.ndjson"))
-        .context("shipper/contents.ndjson")?
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()
-        .context("shipper/contents.ndjson")?;
-    // what the set holds per tenant: contents written and waived, by name
-    let mut listed: BTreeMap<String, Held> = BTreeMap::new();
-    let mut unread: BTreeMap<String, String> = BTreeMap::new();
+    // what the set holds per tenant
+    let mut listed: HashMap<String, Held> = HashMap::new();
+    let mut problems: BTreeMap<String, Vec<String>> = BTreeMap::new();
     match &o.heads {
         None => {
             rep.heads_ok = false;
             for t in &rec.tenants {
-                unread.insert(t.id.clone(), "no valid signed head state on the target".into());
+                problems.entry(t.id.clone()).or_default().push("no valid signed head state on the target".into());
             }
         }
         Some(h) => {
             for t in rec.tenants.iter().filter(|t| t.state > 0) {
                 let Some(hc) = h.body.chains.iter().find(|c| c.chain == t.pseudonym) else {
-                    unread.insert(t.id.clone(), "the head state has no chain for the tenant".into());
+                    problems.entry(t.id.clone()).or_default().push("the head state has no chain for the tenant".into());
                     continue;
                 };
                 match manifests(&o.store, hc).await {
                     Ok(walk) => {
-                        let mut blobs = BTreeMap::new();
-                        let mut waived = BTreeSet::new();
-                        for m in &walk {
+                        let mut held = Held {
+                            blobs: HashMap::new(),
+                            waived: HashSet::new(),
+                            chain: hc.chain.clone(),
+                        };
+                        for m in walk {
                             for b in &m.blobs {
-                                blobs.insert(b.name.clone(), b.obj(&hc.chain));
+                                held.blobs.insert(b.name.clone(), b.obj(&hc.chain));
                             }
-                            waived.extend(m.waived.iter().cloned());
+                            held.waived.extend(m.waived);
                         }
-                        listed.insert(t.id.clone(), (blobs, waived, hc.chain.clone()));
+                        listed.insert(t.id.clone(), held);
                     }
-                    Err(e) => {
-                        unread.insert(t.id.clone(), format!("{e:#}"));
-                    }
+                    Err(e) => problems.entry(t.id.clone()).or_default().push(format!("{e:#}")),
                 }
             }
         }
     }
-    let mut problems: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (t, e) in &unread {
-        problems.entry(t.clone()).or_default().push(e.clone());
-    }
-    // current ones first, then from new to old
-    let mut order: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].state == "pending").collect();
-    order.sort_by_key(|&i| (!lines[i].current, std::cmp::Reverse(lines[i].seq)));
-    let mut budget = r.max_contents.unwrap_or(usize::MAX);
-    for i in order {
-        let l = &lines[i];
-        if blob_path(out, &l.sha256).exists() {
-            lines[i].state = "present".into();
-            continue;
+    let list = out.join("shipper/contents.ndjson");
+    // the pending ones by place in the file: current first, then from new to old
+    let mut order: Vec<(bool, std::cmp::Reverse<i64>, u64)> = vec![];
+    {
+        let mut rd = std::io::BufReader::new(std::fs::File::open(&list).context("shipper/contents.ndjson")?);
+        let (mut at, mut buf) = (0u64, String::new());
+        loop {
+            buf.clear();
+            let n = rd.read_line(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let l: ContentLine = serde_json::from_str(buf.trim_end()).context("shipper/contents.ndjson")?;
+            if l.state != "skipped" && blob_path(out, &l.sha256).is_some_and(|p| !p.exists()) {
+                order.push((!l.current, std::cmp::Reverse(l.seq), at));
+            }
+            at += n as u64;
         }
-        let Some((blobs, waived, chain)) = listed.get(&l.tenant) else { continue };
-        let name = o.key.blob_name(&chain_of(&l.tenant), &l.sha256);
-        if let Some(obj) = blobs.get(&name) {
-            if budget == 0 {
+    }
+    order.sort();
+    let mut budget = r.max_contents.unwrap_or(usize::MAX);
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut rd = std::io::BufReader::new(std::fs::File::open(&list)?);
+        let mut buf = String::new();
+        for (_, _, at) in order {
+            rd.seek(SeekFrom::Start(at))?;
+            buf.clear();
+            rd.read_line(&mut buf)?;
+            let l: ContentLine = serde_json::from_str(buf.trim_end())?;
+            let Some(p) = blob_path(out, &l.sha256) else { continue };
+            if p.exists() {
                 continue;
             }
+            let Some(h) = listed.get(&l.tenant) else { continue };
+            let name = o.key.blob_name(&chain_of(&l.tenant), &l.sha256);
+            let Some(obj) = h.blobs.get(&name) else { continue };
+            if budget == 0 {
+                break;
+            }
             budget -= 1;
-            match download(&o.store, &o.key, obj, &layout::blob_context(chain, &name), out, &l.sha256, l.size).await {
-                Ok(()) => lines[i].state = "present".into(),
-                Err(e) => problems
+            if let Err(e) = download(&o.store, &o.key, obj, &layout::blob_context(&h.chain, &name), out, &l.sha256, l.size).await {
+                problems
                     .entry(l.tenant.clone())
                     .or_default()
-                    .push(format!("content of object {} at seq {}: {e:#}", l.object, l.seq)),
+                    .push(format!("content of object {} at seq {}: {e:#}", l.object, l.seq));
             }
-        } else if waived.contains(&name) {
-            lines[i].state = "waived".into();
         }
     }
-    write_contents(out, &lines)?;
+    // the states anew, line by line into a new list
+    let tmp = run_tmp(&out.join("shipper"), "contents.ndjson");
+    let mut w = new_file(&tmp)?;
+    let mut pending_left = false;
+    {
+        let rd = std::io::BufReader::new(std::fs::File::open(&list)?);
+        for l in rd.lines() {
+            let mut l: ContentLine = serde_json::from_str(&l?)?;
+            if l.state != "skipped" {
+                l.state = if blob_path(out, &l.sha256).is_some_and(|p| p.exists()) {
+                    "present"
+                } else if listed.get(&l.tenant).is_some_and(|h| h.waived.contains(&o.key.blob_name(&chain_of(&l.tenant), &l.sha256))) {
+                    "waived"
+                } else {
+                    pending_left = true;
+                    "pending"
+                }
+                .into();
+            }
+            serde_json::to_writer(&mut w, &l)?;
+            w.write_all(b"\n")?;
+        }
+    }
+    finish(w)?;
+    put_in_place(&tmp, &list)?;
+    refill_examples(out, &mut rep)?;
     for c in &mut rep.chains {
-        let Some(t) = c.tenant.clone() else { continue };
-        let of = |s: &str| -> Vec<String> {
-            let mut v: Vec<String> = lines.iter().filter(|l| l.tenant == t && l.state == s).map(|l| l.object.clone()).collect();
-            v.dedup();
-            v
-        };
-        c.pending = of("pending");
-        c.waived = of("waived");
-        c.content_problems = problems.remove(&t).unwrap_or_default();
+        let Some(t) = &c.tenant else { continue };
+        c.content_problems = problems.remove(t).unwrap_or_default();
     }
     let mut rec = rec;
     rec.phases.contents = Some(r.now);
-    rec.phases.complete = lines.iter().all(|l| l.state != "pending");
+    rec.phases.complete = !pending_left;
+    rec.phases.contents_heads_n = o.heads.as_ref().map(|h| h.body.n);
     write_json(&out.join("shipper/fetch.json"), &rec)?;
     settle(&mut rep);
     write_json(&out.join("shipper/verify.json"), &rep)?;
     Ok(rep)
 }
 
-/// One content, piece by piece into `shipper/tmp/`, checked against its row, then put in place.
+/// One content, piece by piece into a file of this run under `shipper/tmp/`, checked against its
+/// row, then put in place. The file is created new: no other run writes into it.
 async fn download(store: &dyn ObjectStore, key: &SetKey, obj: &ObjRef, ctx: &str, out: &Path, sha256: &str, size: u64) -> Result<()> {
     use sha2::Digest;
-    use std::io::Write;
-    anyhow::ensure!(sha256.len() == 64 && sha256.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')), "a row names no SHA-256");
-    let path = blob_path(out, sha256);
-    let tmp = out.join("shipper/tmp").join(format!("{sha256}.part"));
-    std::fs::create_dir_all(tmp.parent().context("tmp")?)?;
-    let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    let path = blob_path(out, sha256).context("a row names no SHA-256")?;
+    let tmp_dir = out.join("shipper/tmp");
+    private_dir(&tmp_dir)?;
+    let tmp = run_tmp(&tmp_dir, sha256);
+    let mut file = new_file(&tmp)?;
     let mut sha = sha2::Sha256::new();
     let mut n = 0u64;
     let res = crate::ship::read_record(store, key, obj, ctx, &mut |plain| {
@@ -860,12 +1198,11 @@ async fn download(store: &dyn ObjectStore, key: &SetKey, obj: &ObjRef, ctx: &str
         Ok(())
     })
     .await
-    .and_then(|()| Ok(file.into_inner().map_err(|e| e.into_error())?.sync_all()?))
+    .and_then(|()| finish(file))
     .and_then(|()| {
         anyhow::ensure!(hex::encode(sha.finalize()) == sha256 && n == size, "the content differs from its row");
-        std::fs::create_dir_all(path.parent().context("blob dir")?)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
+        private_dir(path.parent().context("blob dir")?)?;
+        put_in_place(&tmp, &path)
     });
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -873,17 +1210,10 @@ async fn download(store: &dyn ObjectStore, key: &SetKey, obj: &ObjRef, ctx: &str
     res
 }
 
+// ---- verify-export ----------------------------------------------------------------------------
+
 /// The operations of `changes` the restore knows.
 const OPS: [&str; 6] = ["opened", "closed", "object", "state", "purged", "redacted"];
-
-fn valid_sha(s: &str) -> bool {
-    s.len() == 64 && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
-}
-
-fn is_uuid(s: &str) -> bool {
-    let groups: Vec<&str> = s.split('-').collect();
-    groups.iter().map(|g| g.len()).collect::<Vec<_>>() == [8, 4, 4, 4, 12] && groups.iter().all(|g| g.chars().all(|c| c.is_ascii_hexdigit()))
-}
 
 /// SHA-256 and size of a file, read in pieces.
 fn file_digest(p: &Path) -> Result<(String, u64)> {
@@ -904,27 +1234,49 @@ fn file_digest(p: &Path) -> Result<(String, u64)> {
     Ok((hex::encode(sha.finalize()), n))
 }
 
+/// Findings, at most [`MAX_FINDINGS`] kept.
+struct Findings {
+    list: Vec<String>,
+    more: usize,
+}
+
+impl Findings {
+    fn push(&mut self, s: String) {
+        if self.list.len() < MAX_FINDINGS {
+            self.list.push(s);
+        } else {
+            self.more += 1;
+        }
+    }
+}
+
 /// Check a directory in the exchange format without a target, as the restore will read it:
-/// `export.json` with an id; `tenants.json` naming every tenant under `changes/` and each of
-/// them with transactions; per tenant gapless `seq` from 1, every file beginning with a whole
-/// transaction, named after it and ending with a whole line, ending at the state `fetch.json`
-/// names; every content named there (size and hash), pending or waived (with `complete`,
-/// pending is an error). Returns the findings.
+/// `export.json` with an id; `tenants.json` naming every tenant under `changes/` (by its id as a
+/// canonical UUID, with a name) and each of them with transactions; per tenant gapless `seq`
+/// from 1, every file beginning with a whole transaction, named after it and ending with a
+/// whole line, known operations, a row object on every row, an integer id on every head; the
+/// state `fetch.json` names; every content the restore loads there (size and hash), pending or
+/// waived (with `complete`, pending is an error). Contents of objects purged or replaced up to
+/// the state are not needed. Files are read line by line. Not checked: the tables and columns
+/// of the instance restored into, and its modules. Returns the findings (at most
+/// [`MAX_FINDINGS`], then their count).
 pub fn verify_export(dir: &Path, complete: bool) -> Result<Vec<String>> {
-    let mut problems = vec![];
+    let mut p = Findings { list: vec![], more: 0 };
     anyhow::ensure!(dir.is_dir(), "{} is no directory", dir.display());
     match std::fs::read(dir.join("export.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
-        None => problems.push("no readable export.json: the restore refuses the directory".into()),
+        None => p.push("no readable export.json: the restore refuses the directory".into()),
         Some(v) => {
-            if !v["exportId"].as_str().is_some_and(is_uuid) {
-                problems.push("export.json has no exportId (a UUID)".into());
+            if !v["exportId"].as_str().is_some_and(|s| canonical_uuid(s).is_some()) {
+                p.push("export.json has no exportId (a UUID)".into());
             }
             if !v["createdAt"].as_str().is_some_and(|s| DateTime::parse_from_rfc3339(s).is_ok()) {
-                problems.push("export.json has no createdAt".into());
+                p.push("export.json has no createdAt".into());
             }
         }
     }
-    let listed: BTreeSet<String> = match std::fs::read(dir.join("tenants.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+    // the tenants of tenants.json by canonical id
+    let mut listed: BTreeSet<String> = BTreeSet::new();
+    match std::fs::read(dir.join("tenants.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
         Some(v) => {
             let list = match &v {
                 Value::Array(a) => Some(a),
@@ -932,117 +1284,198 @@ pub fn verify_export(dir: &Path, complete: bool) -> Result<Vec<String>> {
                 _ => None,
             };
             if list.is_none() {
-                problems.push("tenants.json holds no list of tenants".into());
+                p.push("tenants.json holds no list of tenants".into());
             }
-            list.into_iter()
-                .flatten()
-                .filter(|t| t["purged"].as_bool() != Some(true))
-                .filter_map(|t| t["id"].as_str().map(String::from))
-                .collect()
+            for t in list.into_iter().flatten().filter(|t| t["purged"].as_bool() != Some(true)) {
+                match t["id"].as_str().and_then(canonical_uuid) {
+                    None => p.push(format!("tenants.json: a tenant without an id that is a UUID ({})", t["id"])),
+                    Some(id) => {
+                        if t["name"].as_str().is_none() {
+                            p.push(format!("tenants.json: tenant {id} without a name"));
+                        }
+                        listed.insert(id);
+                    }
+                }
+            }
         }
-        None => {
-            problems.push("no readable tenants.json".into());
-            BTreeSet::new()
-        }
-    };
+        None => p.push("no readable tenants.json".into()),
+    }
     let rec: Option<FetchRecord> = std::fs::read(dir.join("shipper/fetch.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    let states: BTreeMap<String, String> = std::fs::read_to_string(dir.join("shipper/contents.ndjson"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter_map(|v| Some((v["sha256"].as_str()?.to_string(), v["state"].as_str()?.to_string())))
-        .collect();
-    let mut tenants: Vec<_> = std::fs::read_dir(dir.join("changes"))
+    // waived and pending contents by tenant and hash (present ones are found on disk)
+    let mut states: HashMap<(String, String), String> = HashMap::new();
+    if let Ok(f) = std::fs::File::open(dir.join("shipper/contents.ndjson")) {
+        for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+            if let Ok(c) = serde_json::from_str::<ContentLine>(&l)
+                && matches!(c.state.as_str(), "waived" | "pending")
+            {
+                let tenant = canonical_uuid(&c.tenant).unwrap_or(c.tenant);
+                let e = states.entry((tenant, c.sha256)).or_insert_with(|| c.state.clone());
+                // pending for one row wins over waived for another
+                if c.state == "pending" {
+                    *e = c.state;
+                }
+            }
+        }
+    }
+    let mut tenants: Vec<PathBuf> = std::fs::read_dir(dir.join("changes"))
         .map(|r| r.filter_map(|e| e.ok()).map(|e| e.path()).collect())
         .unwrap_or_default();
     tenants.sort();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut checked: BTreeMap<String, bool> = BTreeMap::new();
+    // hashes checked once (up to a bound)
+    let mut checked: HashMap<String, bool> = HashMap::new();
     for t in tenants {
         let tenant = t.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+        if canonical_uuid(&tenant).as_deref() != Some(tenant.as_str()) {
+            p.push(format!(
+                "changes/{tenant}: not a tenant id in canonical form (lower case UUID); the restore does not read it"
+            ));
+            continue;
+        }
+        if !t.is_dir() {
+            p.push(format!("changes/{tenant}: not a directory"));
+            continue;
+        }
         if !listed.contains(&tenant) {
-            problems.push(format!("{tenant}: under changes/ but not in tenants.json"));
+            p.push(format!("{tenant}: under changes/ but not in tenants.json"));
         }
-        let mut files: Vec<_> = std::fs::read_dir(&t)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-        files.sort();
-        let mut seq = 0i64;
-        let mut named = vec![];
-        for f in files {
-            if f.extension().is_none_or(|x| x != "ndjson") {
-                problems.push(format!("{}: not a file of changes (a fetch cut short?)", f.display()));
-                continue;
-            }
-            let text = std::fs::read_to_string(&f)?;
-            let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-            let first: i64 = if stem.len() == 20 { stem.parse().unwrap_or(-1) } else { -1 };
-            if !text.ends_with('\n') {
-                problems.push(format!("{}: the last line is cut short", f.display()));
-            }
-            let mut head_first = true;
-            for l in text.lines() {
-                match crate::source::parse_line(l) {
-                    Ok(crate::source::Line::Head { seq: s, .. }) => {
-                        if head_first && s != first {
-                            problems.push(format!("{}: named {stem}, begins at {s}", f.display()));
-                        }
-                        if s != seq + 1 {
-                            problems.push(format!("{tenant}: gap after seq {seq}"));
-                        }
-                        seq = s;
-                        head_first = false;
-                    }
-                    Ok(crate::source::Line::Row { seq: s, op, .. }) if !head_first && s == seq => {
-                        if !OPS.contains(&op.as_str()) {
-                            problems.push(format!("{}: unknown op {op} at seq {s}", f.display()));
-                        }
-                        let mut c = Contents::default();
-                        c.line(&tenant, s, l);
-                        named.extend(c.named);
-                        if l.contains("\"content\"") && op == "opened" {
-                            let v: Value = serde_json::from_str(l).unwrap_or_default();
-                            if !v["row"]["sha256"].as_str().is_some_and(valid_sha) || v["row"]["size"].as_u64().is_none() {
-                                problems.push(format!("{}: a content row at seq {s} names no SHA-256 and size", f.display()));
-                            }
-                        }
-                    }
-                    Ok(crate::source::Line::End { .. }) => problems.push(format!("{}: the end line of the route", f.display())),
-                    Ok(_) => problems.push(format!("{}: a line out of place at seq {seq}", f.display())),
-                    Err(e) => problems.push(format!("{}: {e}", f.display())),
-                }
-            }
-        }
+        let seq = check_changes(&t, &tenant, &mut p);
         if seq == 0 {
-            problems.push(format!("{tenant}: no transactions"));
+            p.push(format!("{tenant}: no transactions"));
         }
-        if let Some(st) = rec.as_ref().and_then(|r| r.tenants.iter().find(|x| x.id == tenant)).map(|x| x.state)
+        if let Some(st) = rec
+            .as_ref()
+            .and_then(|r| r.tenants.iter().find(|x| canonical_uuid(&x.id).as_deref() == Some(tenant.as_str())))
+            .map(|x| x.state)
             && st != seq
         {
-            problems.push(format!("{tenant}: the rows end at seq {seq}, the state of the fetch is {st}"));
+            p.push(format!("{tenant}: the rows end at seq {seq}, the state of the fetch is {st}"));
         }
-        for n in named {
-            if !valid_sha(&n.sha256) {
-                continue;
+        let res = scan_contents(&t, &tenant, &mut |c| {
+            if c.reason.is_some() {
+                return Ok(());
             }
-            let p = blob_path(dir, &n.sha256);
-            if p.exists() {
-                let ok = *checked
-                    .entry(n.sha256.clone())
-                    .or_insert_with(|| file_digest(&p).is_ok_and(|(h, size)| h == n.sha256 && size == n.size));
+            let Some(path) = blob_path(dir, &c.sha256) else { return Ok(()) };
+            if path.exists() {
+                let ok = match checked.get(&c.sha256) {
+                    Some(&ok) => ok,
+                    None => {
+                        let ok = file_digest(&path).is_ok_and(|(h, size)| h == c.sha256 && size == c.size);
+                        if checked.len() < 1_000_000 {
+                            checked.insert(c.sha256.clone(), ok);
+                        }
+                        ok
+                    }
+                };
                 if !ok {
-                    problems.push(format!("{tenant}: content of object {} at seq {} differs from its row", n.object, n.seq));
+                    p.push(format!("{tenant}: content of object {} at seq {} differs from its row", c.object, c.seq));
                 }
-                continue;
+                return Ok(());
             }
-            match states.get(&n.sha256).map(String::as_str) {
+            match states.get(&(tenant.clone(), c.sha256.clone())).map(String::as_str) {
                 Some("waived") => {}
                 Some("pending") if !complete => {}
-                _ => problems.push(format!("{tenant}: content of object {} at seq {} is missing", n.object, n.seq)),
+                _ => p.push(format!("{tenant}: content of object {} at seq {} is missing", c.object, c.seq)),
             }
+            Ok(())
+        });
+        match res {
+            Ok(bad) => bad.into_iter().for_each(|b| p.push(format!("{tenant}: {b}"))),
+            Err(e) => p.push(format!("{tenant}: {e:#}")),
         }
         seen.insert(tenant);
     }
     for t in listed.difference(&seen) {
-        problems.push(format!("{t}: in tenants.json without transactions under changes/"));
+        p.push(format!("{t}: in tenants.json without transactions under changes/"));
     }
-    Ok(problems)
+    for t in rec.iter().flat_map(|r| &r.tenants).filter(|t| t.state > 0) {
+        let canon = canonical_uuid(&t.id).unwrap_or_else(|| t.id.clone());
+        if !seen.contains(&canon) && !listed.contains(&canon) {
+            p.push(format!("{}: fetch.json names its rows, but changes/ and tenants.json do not", t.id));
+        }
+    }
+    let mut out = p.list;
+    if p.more > 0 {
+        out.push(format!("… and {} more findings", p.more));
+    }
+    Ok(out)
+}
+
+/// The files of one tenant under `changes/`, line by line; returns the last `seq`.
+fn check_changes(t: &Path, tenant: &str, p: &mut Findings) -> i64 {
+    let mut files: Vec<PathBuf> = match std::fs::read_dir(t) {
+        Ok(r) => r.filter_map(|e| e.ok()).map(|e| e.path()).collect(),
+        Err(e) => {
+            p.push(format!("{tenant}: {e}"));
+            return 0;
+        }
+    };
+    files.sort();
+    let mut seq = 0i64;
+    for f in files {
+        if f.extension().is_none_or(|x| x != "ndjson") {
+            p.push(format!("{}: not a file of changes (a fetch cut short?)", f.display()));
+            continue;
+        }
+        let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        let first: i64 = if stem.len() == 20 { stem.parse().unwrap_or(-1) } else { -1 };
+        let mut rd = match std::fs::File::open(&f) {
+            Ok(x) => std::io::BufReader::new(x),
+            Err(e) => {
+                p.push(format!("{}: {e}", f.display()));
+                continue;
+            }
+        };
+        let mut head_first = true;
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match rd.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    p.push(format!("{}: {e}", f.display()));
+                    break;
+                }
+            }
+            if buf.last() != Some(&b'\n') {
+                p.push(format!("{}: the last line is cut short", f.display()));
+            }
+            let Ok(l) = std::str::from_utf8(&buf) else {
+                p.push(format!("{}: a line that is not UTF-8 after seq {seq}", f.display()));
+                continue;
+            };
+            let l = l.trim_end_matches('\n');
+            if l.trim().is_empty() {
+                continue;
+            }
+            match crate::source::parse_line(l) {
+                Ok(crate::source::Line::Head { seq: s, txn, .. }) => {
+                    if head_first && s != first {
+                        p.push(format!("{}: named {stem}, begins at {s}", f.display()));
+                    }
+                    if s != seq + 1 {
+                        p.push(format!("{tenant}: gap after seq {seq}"));
+                    }
+                    if txn.as_i64().is_none() {
+                        p.push(format!("{}: the head of seq {s} has no integer id", f.display()));
+                    }
+                    seq = s;
+                    head_first = false;
+                }
+                Ok(crate::source::Line::Row { seq: s, op, value, .. }) if !head_first && s == seq => {
+                    if !OPS.contains(&op.as_str()) {
+                        p.push(format!("{}: unknown op {op} at seq {s}", f.display()));
+                    }
+                    if !value["row"].is_object() {
+                        p.push(format!("{}: a row without its row object at seq {s}", f.display()));
+                    }
+                }
+                Ok(crate::source::Line::End { .. }) => p.push(format!("{}: the end line of the route", f.display())),
+                Ok(_) => p.push(format!("{}: a line out of place at seq {seq}", f.display())),
+                Err(e) => p.push(format!("{}: {e}", f.display())),
+            }
+        }
+    }
+    seq
 }

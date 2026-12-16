@@ -508,7 +508,7 @@ async fn one_large_backlog_does_not_hold_up_the_others() {
     assert_eq!(w.chain("inhouse", &s2).shipped_seq, 1);
     let first = w.chain("inhouse", &big).shipped_seq;
     assert!(first > 0 && first < 200);
-    for i in 0..10 {
+    for i in 0..14 {
         w.k.put_object(&s1, &format!("x{i}"), None);
         w.round(later(120 + 60 * i)).await;
         assert_eq!(w.chain("inhouse", &s1).shipped_seq, 2 + i, "the small one keeps its cadence");
@@ -737,7 +737,9 @@ async fn content_purged_before_download_is_waived_once_purged_is_read() {
     let rep = fetch::fetch(w.store("inhouse"), "inhouse", &trusted, &[], out.path(), &[], None, later(3600))
         .await
         .unwrap();
-    assert_eq!(rep.chains[0].waived, vec![o]);
+    // at the end of the set the object is purged: the restore never loads its content
+    assert_eq!((rep.chains[0].skipped_count, rep.chains[0].waived_count), (1, 0), "{:?}", rep.chains[0]);
+    assert!(rep.chains[0].skipped[0].contains(&o));
     assert!(fetch::verify_export(out.path(), true).unwrap().is_empty());
 }
 
@@ -1332,6 +1334,14 @@ async fn replica_copies_records_in_parts_and_acknowledges() {
         .await
         .unwrap();
     assert!(f.ok && f.chains[0].pending.is_empty(), "{:?}", f.chains);
+    // read under the replica's own name: the descriptor names the target it is filled from
+    for (via, ok) in [(vec![], false), (vec!["inhouse".to_string()], true)] {
+        let out = tempfile::tempdir().unwrap();
+        let mut r = fetch::Request::new("offsite", &trusted, &w.ids, out.path(), base + Duration::hours(1));
+        r.via = via.clone();
+        let f = fetch::run(off.clone(), &r).await.unwrap();
+        assert_eq!(f.ok, ok, "via {via:?}: {:?}", f.findings);
+    }
     // a second pass copies nothing
     let again = rp.round(base + Duration::seconds(20)).await.unwrap();
     assert_eq!((again.manifests, again.objects), (0, 0), "{again:?}");
@@ -2005,6 +2015,12 @@ async fn fetch_until_time_cuts_each_tenant_and_keeps_later_purges_aside() {
     assert_eq!(ch(&b).later, vec![purge]);
     assert_eq!((ch(&a).fetched_to, ch(&a).verified_to, ch(&a).head_seq), (1, redaction, redaction));
     assert_eq!(rec.filter.until_time, Some(at(15)));
+    // a transaction exactly at the time belongs to the state
+    let eq = tempfile::tempdir().unwrap();
+    let mut r = request(&w, "inhouse", eq.path());
+    r.until = Some(fetch::Until::Time(at(10)));
+    fetch::run(w.store("inhouse"), &r).await.unwrap();
+    assert_eq!(state_of(&record(eq.path()), &b), 2);
     assert!(fetch::verify_export(out.path(), true).unwrap().is_empty());
     // the kernel's reader takes it, and sees nothing after the state
     let read = kernel_reader::rows(out.path(), &[], None).unwrap();
@@ -2369,4 +2385,241 @@ async fn a_redaction_with_a_download_link_is_fetched_through_it() {
         // with the link the redaction's own address; without it the last link of the object
         assert_eq!(last, (o.clone(), Some(if links { txn } else { 1001 })), "links {links}: {asked:?}");
     }
+}
+
+/// Mode bits of every entry under a directory, the directory included.
+fn modes(dir: &std::path::Path) -> Vec<(String, u32, bool)> {
+    use std::os::unix::fs::PermissionsExt;
+    fn walk(d: &std::path::Path, out: &mut Vec<(String, u32, bool)>) {
+        let m = std::fs::metadata(d).unwrap();
+        out.push((d.display().to_string(), m.permissions().mode() & 0o777, m.is_dir()));
+        if m.is_dir() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                walk(&e.path(), out);
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(dir, &mut out);
+    out
+}
+
+#[tokio::test]
+async fn the_export_is_readable_by_its_owner_only() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (o, _) = w.k.put_object(&a, "x", Some(bytes(100, 1)));
+    let state = w.k.seq(&a);
+    w.k.purge_object(&a, &o);
+    w.round(later(60)).await;
+    let base = tempfile::tempdir().unwrap();
+    let out = base.path().join("export");
+    let mut r = request(&w, "inhouse", &out);
+    r.until = Some(fetch::Until::Seq(state));
+    r.phase = fetch::Phase::Rows;
+    fetch::run(w.store("inhouse"), &r).await.unwrap();
+    r.until = None;
+    r.phase = fetch::Phase::Contents;
+    fetch::run(w.store("inhouse"), &r).await.unwrap();
+    assert!(out.join("shipper/later").exists() && out.join("blobs").exists());
+    for (p, mode, dir) in modes(&out) {
+        assert_eq!(mode, if dir { 0o700 } else { 0o600 }, "{p}");
+    }
+}
+
+#[tokio::test]
+async fn a_content_row_without_a_proper_hash_is_a_finding() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (o, _) = w.k.put_object(&a, "x", None);
+    for sha in ["ab", "../../../../etc/passwd", &"A".repeat(64), "ä".repeat(32).as_str()] {
+        w.k.txn(
+            &a,
+            vec![mock::MockRow {
+                table: "content".into(),
+                op: "opened".into(),
+                row: serde_json::json!({"size": 1, "sha256": sha, "objectId": o, "validFrom": 1, "validTo": null}),
+                download: false,
+            }],
+        );
+    }
+    w.round(later(60)).await;
+    let out = tempfile::tempdir().unwrap();
+    let rep = fetch::run(w.store("inhouse"), &request(&w, "inhouse", out.path())).await.unwrap();
+    assert!(!rep.ok, "{rep:?}");
+    assert_eq!(rep.chains[0].problems.len(), 4, "{:?}", rep.chains[0].problems);
+    assert_eq!(fetch::verify_export(out.path(), false).unwrap().len(), 4);
+    assert!(!base_has_outside(out.path()));
+}
+
+/// Nothing was written beside the directory (its parent holds only it).
+fn base_has_outside(out: &std::path::Path) -> bool {
+    std::fs::read_dir(out.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .any(|e| e.path() != out && e.file_name().to_string_lossy().contains("passwd"))
+}
+
+#[tokio::test]
+async fn tenant_ids_become_canonical_paths_or_are_refused() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let upper = w.k.add_tenant_with_id("ABCDEF01-2345-4678-9ABC-DEF012345678", "upper");
+    let bad = w.k.add_tenant_with_id("abc-def", "bad");
+    w.k.put_object(&upper, "x", None);
+    w.k.put_object(&bad, "x", None);
+    w.round(later(60)).await;
+    let out = tempfile::tempdir().unwrap();
+    let rep = fetch::run(w.store("inhouse"), &request(&w, "inhouse", out.path())).await.unwrap();
+    assert!(!rep.ok, "the tenant whose id is no UUID is refused: {rep:?}");
+    let dirs: BTreeSet<String> = std::fs::read_dir(out.path().join("changes"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(dirs, BTreeSet::from([upper.to_lowercase()]));
+    assert!(rep.chains.iter().any(|c| c.tenant.as_deref() == Some(bad.as_str()) && !c.problems.is_empty()));
+    // verify-export finds a directory that is not a canonical id
+    std::fs::rename(out.path().join("changes").join(upper.to_lowercase()), out.path().join("changes").join(&upper)).unwrap();
+    assert!(fetch::verify_export(out.path(), false).unwrap().iter().any(|p| p.contains(&upper)));
+}
+
+#[tokio::test]
+async fn a_second_writer_on_the_directory_is_refused() {
+    use std::io::Write;
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", Some(bytes(100, 1)));
+    w.round(later(60)).await;
+    let out = tempfile::tempdir().unwrap();
+    let mut r = request(&w, "inhouse", out.path());
+    r.phase = fetch::Phase::Rows;
+    fetch::run(w.store("inhouse"), &r).await.unwrap();
+    // another run holds the directory
+    let held = std::fs::OpenOptions::new().write(true).open(out.path().join("shipper/lock")).unwrap();
+    held.try_lock().unwrap();
+    r.phase = fetch::Phase::Contents;
+    let before = tree(out.path());
+    assert!(fetch::run(w.store("inhouse"), &r).await.is_err());
+    assert_eq!(tree(out.path()), before, "nothing changed");
+    drop(held);
+    let rep = fetch::run(w.store("inhouse"), &r).await.unwrap();
+    assert!(rep.ok && rep.chains[0].complete, "{rep:?}");
+    // temporary files of a run carry their own names: a leftover of another is not taken
+    let tmp = out.path().join("shipper/tmp");
+    if tmp.exists() {
+        assert!(tree(&tmp).is_empty());
+    }
+    let _ = std::io::sink().write(b"");
+}
+
+#[tokio::test]
+async fn the_report_counts_and_names_a_few_examples() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    for i in 0..30u8 {
+        w.k.put_object(&a, "x", Some(bytes(10, i)));
+    }
+    w.round(later(60)).await;
+    let out = tempfile::tempdir().unwrap();
+    let mut r = request(&w, "inhouse", out.path());
+    r.phase = fetch::Phase::Rows;
+    let rep = fetch::run(w.store("inhouse"), &r).await.unwrap();
+    assert_eq!(rep.chains[0].pending_count, 30);
+    assert!(!rep.chains[0].pending.is_empty() && rep.chains[0].pending.len() <= 20, "{}", rep.chains[0].pending.len());
+    assert_eq!(contents_lines(out.path()).len(), 30, "every content in contents.ndjson");
+}
+
+#[tokio::test]
+async fn contents_replaced_or_purged_before_the_state_are_skipped() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (red, _) = w.k.put_object(&a, "secret", Some(bytes(120, 1)));
+    let (gone, _) = w.k.put_object(&a, "gone", Some(bytes(130, 2)));
+    let (keep, _) = w.k.put_object(&a, "keep", Some(bytes(140, 3)));
+    // the old contents reach the target before the redaction and the purge
+    w.round(later(60)).await;
+    w.k.redact(&a, &red, Some(bytes(60, 4)));
+    w.k.purge_object(&a, &gone);
+    w.round(later(120)).await;
+    let out = tempfile::tempdir().unwrap();
+    let rep = fetch::run(w.store("inhouse"), &request(&w, "inhouse", out.path())).await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    let cl = contents_lines(out.path());
+    let of = |o: &str, sha: &str| cl.iter().find(|c| c.object == o && c.sha256 == sha).cloned().unwrap();
+    let old = of(&red, &journal::sha256_hex(&bytes(120, 1)));
+    assert_eq!((old.state.as_str(), old.reason.as_deref()), ("skipped", Some("replaced")));
+    let purged = of(&gone, &journal::sha256_hex(&bytes(130, 2)));
+    assert_eq!((purged.state.as_str(), purged.reason.as_deref()), ("skipped", Some("purged")));
+    assert_eq!(of(&red, &journal::sha256_hex(&bytes(60, 4))).state, "present");
+    assert_eq!(of(&keep, &journal::sha256_hex(&bytes(140, 3))).state, "present");
+    let files = blob_files(out.path());
+    assert_eq!(files.len(), 2, "only what the restore loads: {files:?}");
+    assert_eq!(rep.chains[0].skipped_count, 2);
+    assert!(fetch::verify_export(out.path(), true).unwrap().is_empty());
+    let t = &kernel_reader::rows(out.path(), &[], None).unwrap()[0];
+    assert!(kernel_reader::contents(out.path(), t).1.is_empty());
+}
+
+#[tokio::test]
+async fn a_redaction_without_new_content_keeps_the_content_current() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (o, _) = w.k.put_object(&a, "x", Some(bytes(100, 1)));
+    w.k.redact(&a, &o, None);
+    w.round(later(60)).await;
+    let out = tempfile::tempdir().unwrap();
+    let mut r = request(&w, "inhouse", out.path());
+    r.phase = fetch::Phase::Rows;
+    fetch::run(w.store("inhouse"), &r).await.unwrap();
+    let cl = contents_lines(out.path());
+    assert_eq!(cl.len(), 1);
+    assert!(cl[0].current && cl[0].state == "pending", "{cl:?}");
+}
+
+#[tokio::test]
+async fn tenants_left_out_are_reported_and_failed_chains_leave_nothing() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    w.round(later(60)).await;
+    let t = Utc::now() + Duration::days(2);
+    w.k.set_clock(Some(t + Duration::hours(1)));
+    let b = w.k.add_tenant("beta");
+    w.k.put_object(&b, "y", None);
+    w.k.set_clock(None);
+    let c = w.k.add_tenant("gamma");
+    w.k.put_object(&c, "z", None);
+    w.round(later(120)).await;
+    // beta begins after the time: left out, and named it makes the export not ok
+    let out = tempfile::tempdir().unwrap();
+    let mut r = request(&w, "inhouse", out.path());
+    r.until = Some(fetch::Until::Time(t));
+    let rep = fetch::run(w.store("inhouse"), &r).await.unwrap();
+    assert!(rep.ok, "{rep:?}");
+    assert!(rep.left_out.iter().any(|l| l.tenant == b && !l.named), "{:?}", rep.left_out);
+    let out = tempfile::tempdir().unwrap();
+    let mut r = request(&w, "inhouse", out.path());
+    r.tenants = vec!["beta".into()];
+    r.until = Some(fetch::Until::Time(t));
+    let rep = fetch::run(w.store("inhouse"), &r).await.unwrap();
+    assert!(!rep.ok && rep.left_out.iter().any(|l| l.tenant == b && l.named), "{rep:?}");
+    // a chain that fails after its first segment leaves no rows behind
+    w.k.put_object(&a, "x2", None);
+    w.round(later(240)).await;
+    let out = tempfile::tempdir().unwrap();
+    let first = fetch::run(w.store("inhouse"), &request(&w, "inhouse", out.path())).await.unwrap();
+    assert!(out.path().join("changes").join(&c).exists());
+    let p = first.chains.iter().find(|x| x.tenant.as_deref() == Some(a.as_str())).unwrap().pseudonym.clone();
+    let last_seg = w.store("inhouse").keys().into_iter().filter(|k| k.contains(&format!("/c/{p}/s/"))).max().unwrap();
+    w.store("inhouse").tamper(&last_seg, |d| {
+        let i = d.len() / 2;
+        d[i] ^= 1;
+    });
+    let out = tempfile::tempdir().unwrap();
+    let rep = fetch::run(w.store("inhouse"), &request(&w, "inhouse", out.path())).await.unwrap();
+    assert!(!rep.ok);
+    let names: Vec<String> = std::fs::read_dir(out.path().join("changes"))
+        .map(|r| r.map(|e| e.unwrap().file_name().into_string().unwrap()).collect())
+        .unwrap_or_default();
+    assert!(!names.iter().any(|n| n.contains(&a)), "{names:?}");
+    assert!(!out.path().join("shipper/later").join(format!("{a}.ndjson")).exists());
 }
