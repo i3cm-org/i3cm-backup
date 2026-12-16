@@ -333,14 +333,20 @@ plain text of the tenants: `fetch` creates its directories with mode 0700 and it
   redaction up to the state replaced, is never loaded by the restore. `fetch` does not fetch it
   and lists it as `skipped` with the reason (`purged`, `replaced`); `verify-export` does not miss
   it. So the plain text an operator redacted or purged does not come back into an export at a
-  later state.
+  later state. Consequence: a restore with `--until` below the state of the export lacks them
+  and reports them lost (exit 8). To restore an earlier state, fetch with that state
+  (`--until`, `--until-time`); `verify-export` warns when an export has skipped contents.
+- **Runs cut short:** the run that holds `shipper/lock` removes what earlier runs left in
+  `shipper/tmp/` and their temporary files before it writes. A phase rows that did not finish
+  (no `export.json`) leaves a directory to delete before running again.
 - **Replicas:** a replica is read under its own name (`--target R`); its descriptors name the
   target it is filled from, which `fetch` takes from the replica's `via`.
 - **Findings** that block a restore without a decision (`ok: false`): a descriptor or head state
   that names another target or instance, a newer head state that does not verify, a chain that
   does not check out, a row naming a content without a proper SHA-256, a tenant asked for and
   left out.
-- **Output:** stdout gets counts per chain; object ids and problems are in `shipper/verify.json`
+- **Output:** problems in `verify.json` are counted in full and kept up to 20 per list; a
+  content that fails is not asked for again in the same run. stdout gets counts per chain; object ids and problems are in `shipper/verify.json`
   and `shipper/contents.ndjson`.
 - **`verify-export`** reads every file line by line and checks what the restore checks on the
   directory alone; it cannot check the tables, columns and modules of the instance restored into.

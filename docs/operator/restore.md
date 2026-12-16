@@ -32,8 +32,13 @@ i3cm-shipper verify-export export
   decision. `fetch` exits 1 in that case.
 - It works against any target: in house, a replica (read under its own name), or a tenant's own
   target.
-- The directory is plain text: `fetch` makes it readable by its owner only. Keep it like the
-  database.
+- The directory is plain text: `fetch` makes it readable by its owner only (directories 0700,
+  files 0600). Keep it like the database. Run the restore as the same user, or hand the
+  directory to the restore's user with `chown -R`; do not open it with `chmod -R a+r`.
+- To restore an earlier state, fetch with that state (`--until`, `--until-time`). `fetch` skips
+  contents of objects purged or replaced up to the state of the export, because the restore at
+  that state never loads them; a restore with `--until` below it would lack them and end with
+  exit 8. `verify-export` warns when an export has skipped contents.
 - Details of the format, the state, the phases and skipped contents:
   [../../shipper/README.md](../../shipper/README.md).
 
