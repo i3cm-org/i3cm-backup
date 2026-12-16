@@ -324,6 +324,157 @@ fn effects_of(entries: &[Entry], now: DateTime<Utc>) -> Vec<(i64, DateTime<Utc>,
     out
 }
 
+/// A transaction above `policy.flush.max_bytes`, written while it is read: one entry in a
+/// segment of its own, a record in parts. The plaintext is compressed as it comes, each part is
+/// sealed alone (its context names the part and whether it is the last) and uploaded; one part
+/// is held back until it is known whether another follows. The upload is completed only when the
+/// answer is complete; otherwise it is aborted and nothing is visible on the target.
+struct Streaming {
+    seq: i64,
+    txn: Value,
+    at: String,
+    store: Arc<dyn ObjectStore>,
+    key: SetKey,
+    seg: String,
+    part_size: usize,
+    lock: Lock,
+    upload: Option<String>,
+    enc: Option<zstd::stream::write::Encoder<'static, Vec<u8>>>,
+    held: Option<Vec<u8>>,
+    done: Vec<crate::store::Uploaded>,
+    hasher: Option<crate::journal::EntryHasher>,
+    hash: String,
+    effects: Vec<Effect>,
+}
+
+impl Streaming {
+    #[allow(clippy::too_many_arguments)]
+    fn new(live: &Live, env: &Env, tenant: &str, seq: i64, txn: Value, at: String, prev: &str, now: DateTime<Utc>) -> Result<Streaming> {
+        use std::io::Write;
+        let header = crate::journal::entry_header(seq, &txn, &at, prev);
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 3)?;
+        enc.write_all(crate::journal::segment_header(&chain_of(tenant), seq, seq).as_bytes())?;
+        enc.write_all(b"\n")?;
+        enc.write_all(header.as_bytes())?;
+        enc.write_all(b"\n")?;
+        Ok(Streaming {
+            seq,
+            txn,
+            at,
+            store: live.store.clone(),
+            key: live.key.clone(),
+            seg: layout::seg_key(&live.key.pseudonym(&chain_of(tenant)), seq, seq, &crypto::random_key_hex()[..8]),
+            part_size: env.part_size.max(1) as usize,
+            lock: env.lock(now),
+            upload: None,
+            enc: Some(enc),
+            held: None,
+            done: vec![],
+            hasher: Some(crate::journal::EntryHasher::new(&header)),
+            hash: String::new(),
+            effects: vec![],
+        })
+    }
+
+    async fn line(&mut self, l: &str) -> Result<()> {
+        use std::io::Write;
+        if let Some(h) = self.hasher.as_mut() {
+            h.line(l);
+        }
+        if let Some(e) = effect_of(l) {
+            self.effects.push(e);
+        }
+        let enc = self.enc.as_mut().context("segment already finished")?;
+        enc.write_all(l.as_bytes())?;
+        enc.write_all(b"\n")?;
+        let mut full = vec![];
+        while enc.get_ref().len() >= self.part_size {
+            let rest = enc.get_mut().split_off(self.part_size);
+            full.push(std::mem::replace(enc.get_mut(), rest));
+        }
+        for chunk in full {
+            self.push(chunk).await?;
+        }
+        Ok(())
+    }
+
+    /// Hold `chunk`; the one held before goes as a part that is not the last.
+    async fn push(&mut self, chunk: Vec<u8>) -> Result<()> {
+        if let Some(prev) = self.held.replace(chunk) {
+            self.upload_part(prev, false).await?;
+        }
+        Ok(())
+    }
+
+    async fn upload_part(&mut self, plain: Vec<u8>, last: bool) -> Result<()> {
+        if self.upload.is_none() {
+            self.upload = Some(self.store.multipart_start(&self.seg, self.lock).await?);
+        }
+        let n = self.done.len() as u32 + 1;
+        let sealed = self.key.seal(&layout::part_context(&self.seg, n, last), &plain)?;
+        drop(plain);
+        let up = self.upload.clone().expect("started");
+        let u = self.store.multipart_part(&self.seg, &up, n, sealed).await?;
+        self.done.push(u);
+        Ok(())
+    }
+
+    /// The transaction is complete: the last parts go; the upload stays open until `commit`.
+    async fn finish(&mut self) -> Result<()> {
+        let enc = self.enc.take().context("segment already finished")?;
+        let mut rest = enc.finish()?;
+        while rest.len() > self.part_size {
+            let tail = rest.split_off(self.part_size);
+            self.push(std::mem::replace(&mut rest, tail)).await?;
+        }
+        self.push(rest).await?;
+        if let Some(last) = self.held.take() {
+            self.upload_part(last, true).await?;
+        }
+        self.hash = self.hasher.take().context("segment already finished")?.finish();
+        Ok(())
+    }
+
+    /// Complete the record (put only new) and confirm it.
+    async fn commit(&mut self, env: &Env) -> Result<ObjRef> {
+        let up = self.upload.take().context("no upload")?;
+        let r = match self.store.multipart_complete(&self.seg, &up, &self.done).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self.store.multipart_abort(&self.seg, &up).await;
+                return Err(e);
+            }
+        };
+        env.confirm(&*self.store, &r).await?;
+        Ok(ObjRef {
+            key: self.seg.clone(),
+            size: r.size,
+            sha256: None,
+            parts: self.done.iter().map(|u| u.part.clone()).collect(),
+        })
+    }
+
+    async fn abort(&mut self) {
+        if let Some(up) = self.upload.take() {
+            let _ = self.store.multipart_abort(&self.seg, &up).await;
+        }
+    }
+
+    fn anchor(&self) -> Anchor {
+        Anchor {
+            txn: self.txn.clone(),
+            at: self.at.clone(),
+        }
+    }
+}
+
+/// What one answer of `changes` gave, in order: entries to collect, and transactions already
+/// written in parts that wait for their manifest.
+enum Item {
+    Small(Entry, u64),
+    Big(Box<Streaming>),
+}
+
 /// Entries read but not yet written, of one chain.
 #[derive(Debug, Default)]
 struct Collected {
@@ -468,8 +619,9 @@ impl Live {
 
     /// Read what is new of one tenant: after the position, starting one seq before it so the
     /// first transaction can be compared with the anchor. Complete transactions only; an answer
-    /// without its end line or with a gap adds nothing.
-    async fn read(&mut self, env: &Env, source: &dyn Source, t: &Tenant, limit: Option<i64>) -> Result<bool, ChainError> {
+    /// without its end line or with a gap adds nothing. A transaction above `flush.max_bytes`
+    /// is written in parts while it is read, and gets its manifest once the answer is complete.
+    async fn read(&mut self, env: &Env, source: &dyn Source, t: &Tenant, limit: Option<i64>, now: DateTime<Utc>) -> Result<bool, ChainError> {
         let tenant = t.id.as_str();
         let ch = self.st.chains.get(tenant).expect("chain exists").clone();
         let (pos, anchor, prev) = match self.collected.get(tenant) {
@@ -484,6 +636,83 @@ impl Live {
             self.chain(tenant).unread_at = None;
             return Ok(false);
         }
+        let mut items: Vec<Item> = vec![];
+        let mut big: Option<Box<Streaming>> = None;
+        let read = self.read_answers(env, source, tenant, (pos, &anchor, prev), limit, now, &mut items, &mut big).await;
+        let end = match read {
+            Ok(end) => end,
+            Err(e) => {
+                if let Some(b) = big.as_mut() {
+                    b.abort().await;
+                }
+                for i in items.iter_mut() {
+                    if let Item::Big(b) = i {
+                        b.abort().await;
+                    }
+                }
+                return Err(e);
+            }
+        };
+        let last_read = items.last().map(|i| match i {
+            Item::Small(e, _) => e.seq,
+            Item::Big(b) => b.seq,
+        });
+        let more = end.is_some_and(|e| e.1) || last_read.unwrap_or(pos) < highest;
+        let mut rest = items.into_iter();
+        while let Some(item) = rest.next() {
+            match item {
+                Item::Small(e, n) => {
+                    let c = self.collected.entry(tenant.into()).or_default();
+                    c.bytes += n;
+                    c.sizes.push(n);
+                    c.read_to = e.seq;
+                    c.anchor = Some(e.anchor());
+                    c.hash = e.hash();
+                    c.entries.push(e);
+                }
+                Item::Big(mut b) => {
+                    if let Err(e) = self.write_big(env, tenant, &mut b, now).await {
+                        b.abort().await;
+                        for i in rest.by_ref() {
+                            if let Item::Big(mut b) = i {
+                                b.abort().await;
+                            }
+                        }
+                        return Err(ChainError::Other(e));
+                    }
+                }
+            }
+        }
+        let last_at = self
+            .collected
+            .get(tenant)
+            .and_then(|c| c.entries.last())
+            .and_then(|e| e.time())
+            .or_else(|| self.chain_time(tenant));
+        self.chain(tenant).unread_at = if more { last_at } else { None };
+        Ok(more)
+    }
+
+    /// Commit time of the transaction at the position of a chain, if known.
+    fn chain_time(&self, tenant: &str) -> Option<DateTime<Utc>> {
+        self.st.chains.get(tenant)?.anchor.as_ref().and_then(|a| crate::journal::parse_time(&a.at))
+    }
+
+    /// The answers of one read: the first from one seq before the position (anchor), a second
+    /// after the position when the transaction at the position alone filled the first. Returns
+    /// the end line, or `None` when the snapshot point was passed.
+    #[allow(clippy::too_many_arguments, unused_assignments)]
+    async fn read_answers(
+        &mut self,
+        env: &Env,
+        source: &dyn Source,
+        tenant: &str,
+        (pos, anchor, mut prev): (i64, &Option<Anchor>, String),
+        limit: Option<i64>,
+        now: DateTime<Utc>,
+        items: &mut Vec<Item>,
+        big: &mut Option<Box<Streaming>>,
+    ) -> Result<Option<(i64, bool)>, ChainError> {
         struct Txn {
             seq: i64,
             txn: Value,
@@ -491,29 +720,49 @@ impl Live {
             lines: Vec<String>,
             bytes: u64,
         }
-        let mut done: Vec<Txn> = vec![];
-        let mut end: Option<(i64, bool)>;
-        let mut beyond = false;
-        // the first answer begins one seq before the position, so its first transaction can be
-        // compared with the anchor; when that transaction alone fills the answer, a second one
-        // continues after the position (the anchor is checked by then)
+        let max = env.policy.flush.max_bytes();
         let mut after = (pos - 1).max(0);
         let mut expect = after + 1;
         loop {
             let mut lines = changes_waiting(source, tenant, after, env.max_rows).await?;
             let mut cur: Option<Txn> = None;
-            end = None;
+            let mut end = None;
+            let mut beyond = false;
+            // the transaction before a head or the end line is complete
+            macro_rules! close {
+                () => {
+                    if let Some(x) = cur.take() {
+                        let e = Entry {
+                            seq: x.seq,
+                            txn: x.txn,
+                            at: x.at,
+                            prev: prev.clone(),
+                            lines: x.lines,
+                        };
+                        prev = e.hash();
+                        items.push(Item::Small(e, x.bytes + 96));
+                    }
+                    if let Some(mut b) = big.take() {
+                        if let Err(e) = b.finish().await {
+                            b.abort().await;
+                            return Err(ChainError::Other(e));
+                        }
+                        prev = b.hash.clone();
+                        items.push(Item::Big(b));
+                    }
+                };
+            }
             while let Some(l) = lines.next_line().await? {
                 match parse_line(&l)? {
                     Line::Head { seq, txn, at } => {
-                        done.extend(cur.take());
                         if seq != expect {
                             return Err(ChainError::Gap(format!("the answer goes from seq {} to {seq}", expect - 1)));
                         }
+                        close!();
                         expect = seq + 1;
                         if seq == pos {
                             // the transaction at the position: compared with the anchor, then dropped
-                            if let Some(a) = &anchor
+                            if let Some(a) = anchor
                                 && (a.txn != txn || a.at != at)
                             {
                                 return Err(ChainError::Rewound(format!(
@@ -536,7 +785,14 @@ impl Live {
                         });
                     }
                     Line::Row { seq, .. } => {
-                        if seq == pos && cur.is_none() {
+                        if seq == pos && cur.is_none() && big.is_none() {
+                            continue;
+                        }
+                        if let Some(b) = big.as_mut() {
+                            if seq != b.seq {
+                                return Err(ChainError::Gap(format!("a row of seq {seq} inside transaction {}", b.seq)));
+                            }
+                            b.line(&l).await?;
                             continue;
                         }
                         let x = cur.as_mut().ok_or_else(|| ChainError::Other(anyhow::anyhow!("a row before the head of its transaction")))?;
@@ -545,6 +801,15 @@ impl Live {
                         }
                         x.bytes += l.len() as u64 + 1;
                         x.lines.push(l);
+                        if x.bytes > max {
+                            // too large to collect: from here on it is written while it is read
+                            let x = cur.take().expect("present");
+                            let mut b = Box::new(Streaming::new(self, env, tenant, x.seq, x.txn, x.at, &prev, now)?);
+                            for l in &x.lines {
+                                b.line(l).await?;
+                            }
+                            *big = Some(b);
+                        }
                     }
                     Line::End { seq, more } => {
                         end = Some((seq, more));
@@ -553,52 +818,55 @@ impl Live {
                 }
             }
             if beyond {
-                break;
+                close!();
+                return Ok(None);
             }
             let Some((seq, more)) = end else { return Err(ChainError::Incomplete) };
-            done.extend(cur.take());
             if seq != expect - 1 {
                 return Err(ChainError::Gap(format!("the end line names seq {seq}, the answer ends at {}", expect - 1)));
             }
-            if pos > 0 && after < pos && seq == pos && more && done.is_empty() {
+            close!();
+            if pos > 0 && expect <= pos {
+                return Err(ChainError::Rewound(format!("the answer does not reach the position {pos}")));
+            }
+            if pos > 0 && after < pos && seq == pos && more && items.is_empty() {
                 after = pos;
                 continue;
             }
-            break;
+            return Ok(Some((seq, more)));
         }
-        if pos > 0 && expect <= pos {
-            return Err(ChainError::Rewound(format!("the answer does not reach the position {pos}")));
+    }
+
+    /// A transaction written in parts while it was read: the entries collected before it go
+    /// first, then its record is completed and its manifest written.
+    async fn write_big(&mut self, env: &Env, tenant: &str, b: &mut Streaming, now: DateTime<Utc>) -> Result<()> {
+        self.flush(env, tenant, now).await?;
+        let obj = b.commit(env).await?;
+        let at = crate::journal::parse_time(&b.at).unwrap_or(now);
+        let effects = std::mem::take(&mut b.effects).into_iter().map(|e| (b.seq, at, e)).collect();
+        self.ship_entry_run(env, tenant, effects, (b.seq, b.seq, b.hash.clone(), at, obj), now).await?;
+        let ch = self.chain(tenant);
+        ch.anchor = Some(b.anchor());
+        ch.seg_times.insert(b.seq, at);
+        while ch.seg_times.len() > SEG_TIMES_MAX {
+            ch.seg_times.pop_first();
         }
-        let more = end.is_some_and(|e| e.1) || done.last().map_or(pos, |x| x.seq) < highest;
-        let c = self.collected.entry(tenant.into()).or_insert_with(|| Collected {
-            read_to: pos,
-            anchor: anchor.clone(),
-            hash: prev.clone(),
-            ..Default::default()
-        });
-        let mut prev = c.hash.clone();
-        for x in done {
-            let e = Entry {
-                seq: x.seq,
-                txn: x.txn,
-                at: x.at,
-                prev,
-                lines: x.lines,
-            };
-            prev = e.hash();
-            c.bytes += x.bytes + 96;
-            c.sizes.push(x.bytes + 96);
-            c.read_to = e.seq;
-            c.anchor = Some(e.anchor());
-            c.entries.push(e);
+        self.segments += 1;
+        Ok(())
+    }
+
+    /// Write the largest collected chain at once (the buffer budget is reached); `false` when
+    /// nothing is collected.
+    async fn flush_largest(&mut self, env: &Env, now: DateTime<Utc>) -> bool {
+        let Some(t) = self.collected.iter().max_by_key(|(_, c)| c.bytes).map(|(t, _)| t.clone()) else {
+            return false;
+        };
+        tracing::info!(target = %env.name, tenant = %t, "buffer budget reached: writing the largest chain early");
+        if let Err(e) = self.flush(env, &t, now).await {
+            Shipper::chain_failed(self, &t, ChainError::Other(e));
+            self.collected.remove(&t);
         }
-        c.hash = prev;
-        let last_at = c.entries.last().and_then(|e| e.time());
-        if c.entries.is_empty() {
-            self.collected.remove(tenant);
-        }
-        self.chain(tenant).unread_at = if more { last_at } else { None };
-        Ok(more)
+        true
     }
 
     /// Write the collected entries of a chain as one segment with its manifest.
@@ -1469,11 +1737,18 @@ impl Shipper {
     }
 
     /// Read every tenant of the target into every set being written.
-    async fn collect(&mut self, source: &dyn Source, tenants: &[Tenant], now: DateTime<Utc>) {
+    /// `outside`: bytes collected by the drone's other targets; `budget`: the drone's
+    /// `buffer_budget`. Above it, the largest collected chains are written at once, also in the
+    /// middle of the round.
+    async fn collect(&mut self, source: &dyn Source, tenants: &[Tenant], now: DateTime<Utc>, outside: u64, budget: u64) {
         let env = self.env.clone();
         let mine: Vec<&Tenant> = tenants.iter().filter(|t| env.target.takes(&t.id)).collect();
         self.source = mine.iter().map(|t| (t.id.clone(), (*t).clone())).collect();
-        for live in self.lives() {
+        for which in [false, true] {
+            let other = if which { self.cur.as_ref() } else { self.next.as_ref() }.map_or(0, |l| l.collected_bytes());
+            let Some(live) = (if which { self.next.as_mut() } else { self.cur.as_mut() }) else {
+                continue;
+            };
             if live.st.sealed {
                 continue;
             }
@@ -1498,6 +1773,11 @@ impl Shipper {
                 match Self::collect_one(live, &env, source, t, now).await {
                     Ok(more) => live.behind |= more,
                     Err(e) => Self::chain_failed(live, &t.id, e),
+                }
+                while outside + other + live.collected_bytes() > budget {
+                    if !live.flush_largest(&env, now).await {
+                        break;
+                    }
                 }
             }
         }
@@ -1561,7 +1841,7 @@ impl Shipper {
             return Err(ChainError::Rewound(format!("the tenant was created anew ({a} to {b})")));
         }
         let limit = live.st.snapshot.as_ref().map(|s| s.get(tenant).copied().unwrap_or(0));
-        live.read(env, source, t, limit).await
+        live.read(env, source, t, limit, now).await
     }
 
     fn chain_failed(live: &mut Live, tenant: &str, e: ChainError) {
@@ -1957,6 +2237,7 @@ pub struct Drone {
     pub alerts: Alerts,
     pub buffer_budget: u64,
     pub downloads: usize,
+    pub part_size: u64,
     /// Since when the kernel cannot be reached.
     pub unreachable_since: Option<DateTime<Utc>>,
 }
@@ -1975,6 +2256,7 @@ impl Drone {
             alerts: cfg.alerts.clone(),
             buffer_budget: cfg.buffer_budget,
             downloads: cfg.downloads,
+            part_size: cfg.part_size,
             unreachable_since: None,
         })
     }
@@ -2051,12 +2333,25 @@ impl Drone {
                 }
             }
         }
-        for s in self.shippers.iter_mut().filter(|s| s.failed.is_none()) {
-            s.collect(&*self.source, &tenants, now).await;
+        for i in 0..self.shippers.len() {
+            if self.shippers[i].failed.is_some() {
+                continue;
+            }
+            let outside: u64 = self
+                .shippers
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .flat_map(|(_, s)| s.cur.iter().chain(s.next.iter()))
+                .map(|l| l.collected_bytes())
+                .sum();
+            let s = &mut self.shippers[i];
+            s.collect(&*self.source, &tenants, now, outside, self.buffer_budget).await;
             s.sync_lag(now).await;
         }
         self.keep_budget(now).await;
-        let mut cache = ContentCache::new(self.buffer_budget);
+        // contents fetched once for several targets: at most what the downloads may hold
+        let mut cache = ContentCache::new(self.downloads as u64 * self.part_size);
         for s in self.shippers.iter_mut().filter(|s| s.failed.is_none()) {
             s.write_due(now, false).await;
             s.send_contents(&*self.source, &mut cache, now).await;

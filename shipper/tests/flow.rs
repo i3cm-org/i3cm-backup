@@ -665,8 +665,19 @@ async fn oversized_transaction_goes_in_parts_and_the_budget_holds() {
     .await;
     let a = w.k.add_tenant("acme");
     w.k.put_object(&a, "before", None);
+    // the probes of the first round are done
+    w.round(later(1)).await;
+    let probed = *w.store("inhouse").parts_uploaded.lock().unwrap();
     w.k.big_txn(&a, 20_000, 40);
     w.k.put_object(&a, "after", None);
+    // the answer breaks off in the middle of the large transaction: nothing of it is visible
+    w.k.faults().truncate = 1;
+    w.round(later(1)).await;
+    assert_eq!(w.chain("inhouse", &a).shipped_seq, 0);
+    assert!(w.manifests("inhouse").is_empty());
+    assert!(*w.store("inhouse").parts_uploaded.lock().unwrap() > probed, "parts went while the answer was read");
+    assert_eq!(w.store("inhouse").open_uploads(), 0, "the upload begun while reading is aborted");
+    assert!(!w.store("inhouse").keys().iter().any(|k| k.contains("/s/")), "no segment");
     w.round(later(1)).await;
     let ch = w.chain("inhouse", &a);
     assert!(ch.shipped_seq >= 2, "the large one went at once, while it was read");
