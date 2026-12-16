@@ -273,15 +273,31 @@ fn write_secret_inner(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("cannot create {}", path.display()))?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    Ok(())
+    anyhow::ensure!(!path.exists(), "cannot create {}: it exists", path.display());
+    // written in full beside it, then linked under its name (which fails if the name was taken
+    // meanwhile): a crash never leaves half a key under the name
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("secret"),
+        hex::encode(rand::random::<[u8; 6]>())
+    ));
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("cannot create {}", tmp.display()))?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::hard_link(&tmp, path).with_context(|| format!("cannot create {}", path.display()))?;
+        if let Some(d) = path.parent().and_then(|p| std::fs::File::open(p).ok()) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    res
 }
 
 pub struct SigningKey {
