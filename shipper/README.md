@@ -300,33 +300,59 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 **Exchange format** (`fetch`), read by the kernel's `i3cm-server restore --from DIR`:
 `tenants.json` (the rows of the set's newest tenant list for the tenants fetched);
 `changes/<tenant>/<first seq, 20 digits>.ndjson` with the kernel's lines from seq 1 up to the
-state, without the end line; `blobs/aa/bb/<sha256>` (each content once, only whole and checked);
+state, without the end line (`<tenant>` is the tenant id as a lower case UUID, the form the
+restore reads); `blobs/aa/bb/<sha256>` (each content once, only whole and checked);
 `export.json` (`exportId`, a UUID, and `createdAt`). The shipper's own files lie under `shipper/`,
 which the restore does not read: `fetch.json` (instance, target, set, drone, filter, state per
-tenant, phases), `verify.json` (per chain: head, entries checked, state, hash, later redactions and
-purges, complete, pending and waived objects, problems; `ok`), `contents.ndjson` (per content:
-tenant, object, seq, SHA-256, size, current at the state, present / pending / waived),
+tenant, tenants left out, phases), `verify.json` (per chain: head, entries checked, state, hash,
+later redactions and purges, counts of pending, waived and skipped contents with a few examples,
+problems; tenants left out; `ok`), `contents.ndjson` (per content: tenant, object, seq, SHA-256,
+size, current at the state, present / pending / waived / skipped with the reason),
 `later/<tenant>.ndjson` (the head and the redaction or purge rows of each transaction after the
-state) and `tmp/`. `fetch` writes segments line by line and contents part by part; neither is
-held whole.
+state: the targets and the new values, never an old value), `tmp/` and `lock`. The directory is
+plain text of the tenants: `fetch` creates its directories with mode 0700 and its files with
+0600, and holds `shipper/lock` while it writes, so two runs never write into one directory.
 
 - **Tenants:** `--tenant` takes an id or a name of the tenant list, repeatable or comma
   separated; an unknown name, or one that more than one tenant carries, is refused before
-  anything is written. Without it, every tenant of the set.
+  anything is written. Without it, every tenant of the set. A tenant whose id is no UUID is
+  refused (`ok: false`).
 - **State:** `--until SEQ` for exactly one tenant; `--until-time T` per tenant the largest seq
-  up to which every transaction is no later than T. All entries are checked to the signed head
-  state either way. A tenant without a transaction up to the state is left out.
+  up to which every transaction is no later than T (a transaction at exactly T belongs to it).
+  All entries are checked to the signed head state either way.
+- **Left out:** a tenant without a transaction up to the state, or whose chain does not check
+  out, is not in the directory and is listed under `left_out` in `fetch.json` and `verify.json`.
+  A tenant named with `--tenant` that is left out makes the export not ok. A chain that fails
+  leaves no rows behind: its files appear only when the whole chain checked out.
 - **Phases:** `rows` writes everything but the contents and lists every content as pending; it
   runs once per directory. `contents` fetches what is pending into a directory of phase rows,
   current contents first, then the others from new to old; it can be cut short and run again,
   takes neither `--tenant` nor a state, and a content it cannot fetch stays pending. `all`
   (default) does both.
+- **Skipped contents:** a content whose object was purged up to the state, or which a later
+  redaction up to the state replaced, is never loaded by the restore. `fetch` does not fetch it
+  and lists it as `skipped` with the reason (`purged`, `replaced`); `verify-export` does not miss
+  it. So the plain text an operator redacted or purged does not come back into an export at a
+  later state.
+- **Replicas:** a replica is read under its own name (`--target R`); its descriptors name the
+  target it is filled from, which `fetch` takes from the replica's `via`.
 - **Findings** that block a restore without a decision (`ok: false`): a descriptor or head state
   that names another target or instance, a newer head state that does not verify, a chain that
-  does not check out.
+  does not check out, a row naming a content without a proper SHA-256, a tenant asked for and
+  left out.
+- **Output:** stdout gets counts per chain; object ids and problems are in `shipper/verify.json`
+  and `shipper/contents.ndjson`.
+- **`verify-export`** reads every file line by line and checks what the restore checks on the
+  directory alone; it cannot check the tables, columns and modules of the instance restored into.
+- **The restore's exit codes** (kernel): 0 restored; 1 a tenant failed; 8 restored, but contents
+  were missing in the directory and are lost (`content.lost`); 9 the `--report` file could not
+  be written.
 
 ## 10. Limits
 
+- `fetch` holds per tenant the content versions open at the end and the objects redacted or
+  purged, and per set the listing of its contents (from the manifests); rows and contents are
+  streamed.
 - Contents are fetched one after the other; `downloads` is checked but not yet used for
   parallel fetches.
 - Content shared between targets is fetched once per round only up to `downloads` ×
