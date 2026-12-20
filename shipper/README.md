@@ -11,10 +11,13 @@ account with read access to the backup routes; its token is read from a file. Un
 it runs as a drone in its own container and takes its configuration from the kernel and its
 credentials from secrets (section 6); by hand it runs with a configuration file.
 
+A test bench against a real kernel (two drones, restores with the kernel's `restore`, both
+phases, redaction) is in [bench/](bench/README.md).
+
 ## 1. What it does
 
 - **Reads** `GET /v1/backup/tenants` once per round and, per target and tenant,
-  `GET /v1/backup/changes/<tenant>?after=<n>&max_rows=<m>` (NDJSON: one head line per
+  `GET /v1/backup/tenants/<tenant>/changes?after=<n>&maxRows=<m>` (NDJSON: one head line per
   transaction, its rows, an end line). Contents come from the link a content row carries.
 - **Keeps its own position per target and tenant.** A target that fails does not hold up any
   other target; a tenant that fails does not hold up any other tenant.
@@ -431,3 +434,31 @@ plain text of the tenants: `fetch` creates its directories with mode 0700 and it
 - A lost state is rebuilt by reading the set's segments again, part by part; this takes time
   proportional to the set.
 - Every start leaves two small probe records under retention on each target.
+
+## 11. Store permissions and state files
+
+**Permissions on a target** (AWS names; other stores map them the same way). GetObjectAttributes
+has no action of its own: it runs under `s3:GetObject`. With SSE-KMS the key's `kms:Decrypt`
+and `kms:GenerateDataKey` are needed as well.
+
+| Who | Actions |
+|---|---|
+| the drone (`run`, `once`, `new-set`, `holder-add`) | `s3:PutObject` (also creating, uploading and completing records in parts), `s3:GetObject` (reads, ranges, HEAD, GetObjectAttributes for the parts of a record), `s3:ListBucket`, `s3:ListBucketMultipartUploads`, `s3:AbortMultipartUpload`, `s3:GetBucketObjectLockConfiguration`, `s3:PutObjectRetention` |
+| `replicate` | on the source as `fetch`; on the replica as the drone |
+| `fetch`, `watch`, `sets`, `set-key` | `s3:GetObject`, `s3:ListBucket` |
+| `retire-set` | `s3:ListBucketVersions`, `s3:DeleteObjectVersion` (and `s3:GetObject`, `s3:ListBucket`) |
+| `probe-lock` | the drone's, plus `s3:DeleteObject` and `s3:DeleteObjectVersion`: the probe checks that the store refuses the delete, so it needs credentials that could delete |
+| `init-bucket` | `s3:CreateBucket` with Object Lock |
+
+The drone never deletes. A record in parts is confirmed after writing by reading its parts
+(GetObjectAttributes, page by page); a store that does not keep a SHA-256 per part cannot hold
+records in parts, and the drone says so at its start check. Tested against MinIO; AWS S3 and
+other stores are not tested yet.
+
+**State files** below `state_dir` (one volume with `keys_dir`; neither holds plaintext of
+tenants): `t-<target>.json` (position, anchors and pending contents per chain),
+`links-<target>.ndjson` (index of content links), `t-<target>.lock` (one process per target),
+`replica-<replica>.json` and `.lock` (`replicate`), `watch-<target>.json` and
+`watch-<target>.outbox.json` (`watch`). `<target>` is a hash of the target's name. `keys_dir`
+holds the data key of each set (`<target>/<set>.key`). A lost state is rebuilt from the target;
+a lost key makes the drone begin a new set.

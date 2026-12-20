@@ -91,3 +91,4 @@ retired; see [sets-and-erasure.md](sets-and-erasure.md).
 - Restore: [restore.md](restore.md)
 - Infrastructure backup beside this one: [infrastructure-backup.md](infrastructure-backup.md)
 - Configuration, commands and limits: [shipper/README.md §6](../../shipper/README.md#6-configuration), [§9](../../shipper/README.md#9-commands), [§10](../../shipper/README.md#10-limits)
+- Required store permissions and state files: [shipper/README.md §11](../../shipper/README.md#11-store-permissions-and-state-files)

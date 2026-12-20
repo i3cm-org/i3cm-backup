@@ -188,7 +188,7 @@ impl Replicator {
             return self.copy(src, dst, &o.key, sha, None, now).await;
         }
         let sum = o.stored_checksum();
-        if let Some(m) = dst.head(&o.key).await? {
+        if let Some(m) = dst.head_full(&o.key).await? {
             if m.checksum().as_deref() == Some(sum.as_str()) {
                 return Ok(false);
             }
@@ -226,7 +226,7 @@ impl Replicator {
             }
         }
         let r = dst.multipart_complete(&o.key, &up, &parts).await?;
-        let m = dst.head(&o.key).await?.with_context(|| format!("{} not on the replica right after writing", o.key))?;
+        let m = dst.head_full(&o.key).await?.with_context(|| format!("{} not on the replica right after writing", o.key))?;
         anyhow::ensure!(
             m.checksum().as_deref() == Some(r.sha256.as_str()) && r.sha256 == sum,
             "replica holds other content for {} than written",

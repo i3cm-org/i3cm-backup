@@ -762,7 +762,7 @@ async fn redaction_writes_an_entry_and_the_replacement() {
         let s = w.store("inhouse");
         let mut m = BTreeMap::new();
         for k in s.keys() {
-            m.insert(k.clone(), s.head(&k).await.unwrap().unwrap().checksum());
+            m.insert(k.clone(), s.head_full(&k).await.unwrap().unwrap().checksum());
         }
         m
     };
@@ -770,7 +770,7 @@ async fn redaction_writes_an_entry_and_the_replacement() {
     w.round(later(120)).await;
     let s = w.store("inhouse");
     for (k, sum) in &before {
-        assert_eq!(&s.head(k).await.unwrap().unwrap().checksum(), sum, "{k} unchanged");
+        assert_eq!(&s.head_full(k).await.unwrap().unwrap().checksum(), sum, "{k} unchanged");
     }
     assert_eq!(w.blob_keys("inhouse").len(), 2, "the replacement lies beside the old content");
     let lines = w.fetched("inhouse", &a).await;
@@ -1310,7 +1310,7 @@ async fn replica_copies_records_in_parts_and_acknowledges() {
     // everything of the set lies on the replica, the records in parts with the same checksums
     let src = w.store("inhouse");
     for k in src.keys().into_iter().filter(|k| k.starts_with("sets/") && !k.contains("/acks/")) {
-        let (a, b) = (src.head(&k).await.unwrap().unwrap(), off.head(&k).await.unwrap());
+        let (a, b) = (src.head_full(&k).await.unwrap().unwrap(), off.head_full(&k).await.unwrap());
         let b = b.unwrap_or_else(|| panic!("{k} not on the replica"));
         assert_eq!(a.checksum(), b.checksum(), "{k}");
         assert!(b.retain_until.is_some(), "{k} has no retention on the replica");
