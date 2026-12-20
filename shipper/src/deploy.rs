@@ -10,12 +10,18 @@
 //!   empty). A target without its keys raises `backup.target_not_ready`; the others run.
 //! * **Volume:** only `<data>` is written: `state/`, `keys/`, `signing.key`. The signing key is
 //!   created at the first start; its public part is logged and shown by `status`.
+//! * **Module `backup`:** when it is installed in the operator tenant, targets and holders come from
+//!   its objects ([`crate::discovery`]), the drone writes records of its runs
+//!   ([`crate::runlog`]) and attaches tasks to targets that need a person ([`crate::tasks`]).
 //! * **Token:** a token the kernel refuses is waited on for 120 s (the file read after 1, 2, 4, 8
 //!   s, then every 15 s); then the drone ends with exit 4. A refusal of the account itself
 //!   (another `auth.*` id) ends it at once with exit 3.
 
 use crate::alerts::{Alerter, Queued, alert};
 use crate::config::{Config, Target};
+use crate::discovery::ModuleState;
+use crate::objects::{ApiError, Objects};
+use crate::runlog::RunLog;
 use crate::source::{HttpSource, Reload, SourceError};
 use crate::state::Alert;
 use crate::store::{ObjectStore, S3Keys};
@@ -223,6 +229,8 @@ pub struct Loaded {
     pub config: Config,
     /// The egress names of the deployment (`egressHosts`), when the kernel names them.
     pub egress: Option<Vec<String>>,
+    /// The module `backup` in the operator tenant, when it is installed.
+    pub module: Option<ModuleState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,7 +256,11 @@ pub struct FileConfig(pub PathBuf);
 impl ConfigSource for FileConfig {
     async fn load(&self) -> Result<Loaded, ConfigError> {
         Config::load(&self.0)
-            .map(|config| Loaded { config, egress: None })
+            .map(|config| Loaded {
+                config,
+                egress: None,
+                module: None,
+            })
             .map_err(|e| ConfigError::Invalid(format!("{e:#}")))
     }
 }
@@ -273,7 +285,7 @@ pub fn from_entry(me: &Value, layout: &Layout) -> Result<Loaded, ConfigError> {
     let egress = me["config"]["egressHosts"]
         .as_array()
         .map(|a| a.iter().filter_map(|h| h.as_str().map(String::from)).collect());
-    Ok(Loaded { config, egress })
+    Ok(Loaded { config, egress, module: None })
 }
 
 #[async_trait]
@@ -286,7 +298,13 @@ impl ConfigSource for KernelConfig {
             Err(SourceError::Denied(m)) => return Err(ConfigError::Invalid(format!("the kernel refused the drone's own entry ({m})"))),
             Err(e) => return Err(ConfigError::Unavailable(e.to_string())),
         };
-        from_entry(&me, &self.layout)
+        let mut loaded = from_entry(&me, &self.layout)?;
+        let objects = Objects::new(self.source.clone());
+        if let Some((mut state, targets)) = crate::discovery::read(&objects, loaded.config.buffer_budget).await? {
+            crate::discovery::merge(&mut loaded.config, &mut state, targets);
+            loaded.module = Some(state);
+        }
+        Ok(loaded)
     }
 }
 
@@ -351,6 +369,16 @@ pub struct Runner {
     alerts: DroneAlerts,
     stalled: u32,
     waiting: bool,
+    /// The module `backup`, when it is installed: its room, target objects, invalid targets.
+    pub module: Option<ModuleState>,
+    objects: Objects,
+    /// What the records of runs said last.
+    pub runlog: RunLog,
+    pub tasks: crate::tasks::Tasks,
+    /// Targets that could not be written to, since when and the first error.
+    pub failing: BTreeMap<String, (DateTime<Utc>, String)>,
+    /// What the tasks did since the start (for the tests).
+    pub task_log: Vec<crate::tasks::Done>,
 }
 
 /// The scope of the drone's own alerts that belong to no target.
@@ -366,6 +394,8 @@ impl Runner {
             tracing::info!(public_key = %public, "signing key");
         }
         let alerts = std::fs::read(alerts_path(&layout)).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+        let runlog = RunLog::load(&layout.state_dir());
+        let objects = Objects::new(source.clone());
         Ok(Runner {
             layout,
             source,
@@ -385,6 +415,12 @@ impl Runner {
             alerts,
             stalled: 0,
             waiting: false,
+            module: None,
+            objects,
+            runlog,
+            tasks: Default::default(),
+            failing: BTreeMap::new(),
+            task_log: vec![],
         })
     }
 
@@ -418,13 +454,16 @@ impl Runner {
             self.refresh(now).await?;
         }
         let until_config = self.next_config.map(|t| (t - now).to_std().unwrap_or_default()).unwrap_or(CONFIG_EVERY);
+        let mut reports = vec![];
         let pause = match (self.drone.as_mut(), self.config.as_ref()) {
             (Some(d), Some(cfg)) => match d.round(now).await {
                 Ok(reps) => {
                     for r in reps.iter().filter(|r| !r.errors.is_empty()) {
                         tracing::error!(target = %r.target, "{}", r.errors.join("; "));
                     }
-                    crate::ship::next_pause(&reps, cfg.poll(), &mut self.stalled)
+                    let p = crate::ship::next_pause(&reps, cfg.poll(), &mut self.stalled);
+                    reports = reps;
+                    p
                 }
                 Err(e) => match crate::source::unauthorized_in(&e) {
                     Some(u) => {
@@ -441,6 +480,7 @@ impl Runner {
             _ => until_config,
         };
         self.sync_alerts(now).await;
+        self.module_work(now, &reports).await;
         if let Err(e) = self.write_status(now) {
             tracing::warn!("status file: {e:#}");
         }
@@ -451,8 +491,19 @@ impl Runner {
     async fn refresh(&mut self, now: DateTime<Utc>) -> Result<(), Stop> {
         self.next_config = Some(now + chrono::Duration::from_std(CONFIG_EVERY).unwrap_or_default());
         match self.configs.load().await {
-            Ok(loaded) => {
+            Ok(mut loaded) => {
                 self.waiting = false;
+                if let Some(m) = loaded.module.take() {
+                    for h in &m.hints {
+                        tracing::warn!("{h}");
+                    }
+                    for (t, why) in &m.invalid {
+                        tracing::warn!(target = %t, "backup.config_invalid: {why}");
+                    }
+                    self.module = Some(m);
+                } else if self.module.take().is_some() {
+                    tracing::warn!("the module backup is gone from the operator tenant; targets come from base:settings again");
+                }
                 match self.apply(loaded, now) {
                     Ok(()) => self.config_alert = None,
                     Err(m) => self.config_alert = Some(self.config_invalid(now, m)),
@@ -670,6 +721,9 @@ impl Runner {
         for (t, why) in &self.not_ready {
             found.push(alert("backup.target_not_ready", "warn", t, None, now, why.clone()));
         }
+        for (t, why) in self.module.iter().flat_map(|m| m.invalid.iter()) {
+            found.push(alert("backup.config_invalid", "warn", t, None, now, why.clone()));
+        }
         let mut scopes: BTreeSet<String> = self.alerts.active.values().map(|a| a.target.clone()).collect();
         scopes.extend(found.iter().map(|a| a.target.clone()));
         for scope in scopes {
@@ -696,8 +750,145 @@ impl Runner {
             "not_ready": self.not_ready,
             "warnings": self.warnings,
             "alerts": self.alerts.active.values().collect::<Vec<_>>(),
+            "module": self.module.as_ref().map(|m| serde_json::json!({
+                "room": m.room,
+                "targets": m.targets.iter().map(|(n, o)| (n.clone(), serde_json::json!({"object": o.id, "task": o.task.as_ref().map(|t| &t.subject)}))).collect::<serde_json::Map<_, _>>(),
+                "invalid": m.invalid,
+                "hints": m.hints,
+                "task_role": self.tasks.role,
+            })),
+            "runs": self.runlog.targets.iter().map(|(n, l)| (n.clone(), serde_json::json!({"last_at": l.last_at, "last_full_at": l.last_full_at}))).collect::<serde_json::Map<_, _>>(),
         });
         crate::state::write_atomic(&self.layout.status_file(), &serde_json::to_vec_pretty(&v)?)
+    }
+}
+
+impl Runner {
+    /// The view of a target for its record of a run: its set and tenants from the shipper, if it
+    /// runs, and its open alerts (the shipper's, the drone's for it, and the drone's own).
+    fn target_view(&self, name: &str, hints: &[String]) -> crate::runlog::TargetView {
+        use crate::runlog::{TargetView, TenantView};
+        let mut v = TargetView {
+            name: name.to_string(),
+            hints: hints.to_vec(),
+            ..Default::default()
+        };
+        v.alerts = self.alerts.active.values().filter(|a| a.target == name || a.target == DRONE_SCOPE).cloned().collect();
+        let Some(s) = self.drone.as_ref().and_then(|d| d.shippers.iter().find(|s| s.name() == name)) else {
+            return v;
+        };
+        v.alerts.extend(s.state.alerts.values().filter(|a| a.target == name).cloned());
+        let Some(live) = s.cur.as_ref() else { return v };
+        v.set = Some(live.st.set.clone());
+        v.set_started_at = Some(live.st.created_at);
+        v.sealed = live.st.sealed;
+        let src = s.source_tenants();
+        for (id, ch) in &live.st.chains {
+            let row = src.get(id);
+            let complete = ch.complete_seq();
+            v.tenants.push(TenantView {
+                id: id.clone(),
+                name: row
+                    .map(|t| t.name.clone())
+                    .or_else(|| ch.row.as_ref().and_then(|r| r["name"].as_str().map(String::from)))
+                    .unwrap_or_default(),
+                shipped: ch.shipped_seq,
+                complete,
+                foreign: ch.foreign_seq,
+                shipped_at: ch
+                    .anchor
+                    .as_ref()
+                    .filter(|_| complete == ch.shipped_seq && complete > 0)
+                    .and_then(|a| crate::journal::parse_time(&a.at)),
+                redacted: ch.redacted,
+                purged: ch.purged,
+                head_seq: row.map(|t| t.seq),
+                head_at: row.and_then(|t| t.last_seq_at),
+            });
+        }
+        v
+    }
+
+    /// With the module: records of runs, tasks on targets, and the retention of records.
+    async fn module_work(&mut self, now: DateTime<Utc>, reports: &[crate::ship::RoundReport]) {
+        let (Some(module), Some(cfg)) = (self.module.as_ref(), self.config.as_ref()) else {
+            return;
+        };
+        let (room, hints) = (module.room.clone(), module.hints.clone());
+        let (drone, interval, retention, warn) = (cfg.drone_name(), cfg.run_interval, cfg.run_retention, cfg.alerts.warn);
+        // targets that cannot be written to: since when, and the first error
+        for r in reports {
+            let failed = self.drone.as_ref().and_then(|d| d.shippers.iter().find(|s| s.name() == r.target)).and_then(|s| s.failure());
+            let failing = (failed.is_some_and(|f| f != "source denied") || r.errors.iter().any(|e| e.starts_with("backup.ship_error") || e.starts_with("backup.heads_error")))
+                && !r.heads
+                && r.segments == 0
+                && r.contents == 0;
+            if failing {
+                let first = failed.map(String::from).or_else(|| r.errors.first().cloned()).unwrap_or_default();
+                self.failing.entry(r.target.clone()).or_insert((now, first));
+            } else {
+                self.failing.remove(&r.target);
+            }
+        }
+        // the targets of the records: those that run, are not ready, or are invalid
+        let mut names: BTreeSet<String> = cfg.shipping_targets().map(|t| t.name.clone()).collect();
+        names.extend(self.not_ready.keys().cloned());
+        names.extend(module.invalid.keys().cloned());
+        self.failing.retain(|n, _| names.contains(n));
+        let mut changed = false;
+        for name in &names {
+            let v = self.target_view(name, &hints);
+            let log = self.runlog.targets.get(name);
+            let Some((full, forced)) = crate::runlog::due(log, &v, now, interval) else { continue };
+            let attrs = crate::runlog::record(log, &v, &drone, now, full);
+            match crate::runlog::write(&self.objects, &room, attrs).await {
+                Ok(id) => {
+                    tracing::info!(target = %name, full, run = %id, "record of the run written");
+                    crate::runlog::written(self.runlog.targets.entry(name.clone()).or_default(), &v, now, full, forced);
+                    changed = true;
+                }
+                Err(e) => tracing::warn!(target = %name, "the record of the run could not be written: {e}"),
+            }
+        }
+        self.runlog.targets.retain(|n, _| names.contains(n));
+        // tasks: a target that is invalid, not ready, or cannot be written to after the retries
+        let mut want = BTreeMap::new();
+        if let Some(m) = self.module.as_ref() {
+            for name in m.targets.keys() {
+                let msg = if let Some(why) = m.invalid.get(name) {
+                    Some(format!("Backup target {name} is invalid: {why}"))
+                } else if let Some(why) = self.not_ready.get(name) {
+                    Some(format!("Backup target {name} is not ready: {why}"))
+                } else {
+                    self.failing
+                        .get(name)
+                        .filter(|(since, _)| (now - *since).to_std().unwrap_or_default() >= warn)
+                        .map(|(since, e)| format!("Backup target {name} cannot be written to since {}: {e}", since.format("%Y-%m-%d %H:%M UTC")))
+                };
+                if let Some(m) = msg {
+                    want.insert(name.clone(), m);
+                }
+            }
+        }
+        if let Some(m) = self.module.as_mut() {
+            let done = self.tasks.sync(&self.objects, m, &want).await;
+            self.task_log.extend(done);
+        }
+        // the retention, at most every hour (or every run_retention when shorter)
+        let every = retention.min(Duration::from_secs(3600));
+        if self.runlog.retention_at.is_none_or(|t| (now - t).to_std().unwrap_or_default() >= every) {
+            self.runlog.retention_at = Some(now);
+            changed = true;
+            match crate::runlog::retention(&self.objects, &drone, retention, now).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(deleted = n, "records of runs older than run_retention deleted"),
+                Err(ApiError::Source(e)) => tracing::warn!("retention of the records of runs: {e}"),
+                Err(e) => tracing::warn!("retention of the records of runs: {e}"),
+            }
+        }
+        if changed && let Err(e) = self.runlog.save(&self.layout.state_dir()) {
+            tracing::warn!("records of runs: {e:#}");
+        }
     }
 }
 

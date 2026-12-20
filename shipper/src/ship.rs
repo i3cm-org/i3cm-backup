@@ -911,6 +911,8 @@ impl Live {
         self.ship_entry_run(env, tenant, effects, (b.seq, b.seq, b.hash.clone(), at, obj), now).await?;
         let ch = self.chain(tenant);
         ch.anchor = Some(b.anchor());
+        // a transaction this large is never a record of a run
+        ch.foreign_seq = ch.foreign_seq.max(b.seq);
         ch.seg_times.insert(b.seq, at);
         while ch.seg_times.len() > SEG_TIMES_MAX {
             ch.seg_times.pop_first();
@@ -1034,9 +1036,13 @@ impl Live {
                 parts: vec![],
             }
         };
+        let foreign = c.entries.iter().filter(|e| !crate::runlog::only_run_records(&e.lines)).map(|e| e.seq).max();
         self.ship_entry_run(env, tenant, effects_of(&c.entries, now), (first, last, last_entry, last_committed, seg), now)
             .await?;
         let ch = self.chain(tenant);
+        if let Some(f) = foreign {
+            ch.foreign_seq = ch.foreign_seq.max(f);
+        }
         if let Some(t) = first_at {
             ch.seg_times.insert(last, t);
             while ch.seg_times.len() > SEG_TIMES_MAX {
@@ -2538,6 +2544,16 @@ impl Shipper {
         self.save()?;
         self.drop_old_keys()?;
         Ok(true)
+    }
+
+    /// The tenants of this round's tenant list the target takes: highest seq, its time, name.
+    pub fn source_tenants(&self) -> &BTreeMap<String, Tenant> {
+        &self.source
+    }
+
+    /// The target failed in this round (store not reachable or refused).
+    pub fn failure(&self) -> Option<&str> {
+        self.failed.as_deref()
     }
 
     pub fn current_set(&self) -> Option<&SetKey> {
