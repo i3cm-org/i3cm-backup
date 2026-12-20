@@ -6,8 +6,8 @@ Object Lock, `fetch` brings the sets back into the exchange format, and the kern
 source over the API, version by version, with the hashes of every content and text.
 
 It needs a Docker host with network access (images, the kernel's source and its module
-packages), Rust (unless `SHIPPER` names a built binary), git and Python 3 (standard library
-only). Nothing is installed on the host. Run it on a host you do not share with untrusted
+packages), Rust (unless `SHIPPER` names a built binary), git, OpenSSL (the CA of a run) and
+Python 3 (standard library only). Nothing is installed on the host. Run it on a host you do not share with untrusted
 users: the secrets of a run are random and live only as long as the run, but the containers
 see them while it lasts (PostgreSQL and the kernel's database address from files in a volume of
 the run; MinIO and the kernel's operator secret from env files of mode 0600 in the work
@@ -22,8 +22,11 @@ sh shipper/bench/run.sh
 `run.sh` builds the shipper (`cargo build --release`), makes sure the kernel image is there
 (`kernel-image.sh`) and starts `bench.py`. The first run builds the kernel image from the tag
 `v0.12.8` of the kernel repository; later runs reuse it (image `i3cm-shipper-bench/kernel:<tag>`).
-A run takes a few minutes after that and ends with a line `N passed, M failed`; the exit code
-is 0 only when every check passed.
+A run takes about 7 minutes after that (the first one also builds the drone image, a few
+minutes more) and ends with a line `N passed, M failed`; the exit code is 0 only when every
+check passed. It needs about 2 GiB of disk beside the images while it runs, most of it for the
+large content (the source's files, MinIO, the export, the restore target); `BENCH_LARGE=0`
+leaves that out.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -34,13 +37,21 @@ is 0 only when every check passed.
 | `PG_IMAGE` | PostgreSQL 16.16, pinned by digest | database |
 | `MINIO_IMAGE` | MinIO RELEASE.2026-12-14, pinned by digest | S3 target with Object Lock |
 | `BENCH_TEXT_TYPE` | `dms:txt` | the text type written on documents (the run stops if it does not work) |
+| `BENCH_LARGE` | `1` | `0` leaves out the case with one large content |
+| `BENCH_LARGE_MIB` | `256` | size of that content |
+| `BENCH_RSS_MAX_MIB` | `256` | the most resident memory the shipper (drone and `fetch`) may reach in that case |
+| `BENCH_DRONE` | `1` | `0` leaves out the case with the drone image |
+| `BENCH_DRONE_IMAGE` | (built) | the drone image to run; otherwise `shipper/Dockerfile` is built as `i3cm-shipper-bench/drone:local` (cached by Docker, kept like the kernel image) |
+| `BENCH_SWEEP_HOURS` | `6` | at its start a run removes what runs of this bench that began longer ago left behind (killed with SIGKILL, host gone down); `0` removes nothing |
 | `BENCH_KEEP` | unset | `1` keeps containers, volumes and the work directory |
 | `BENCH_WORK` | `$TMPDIR` | parent of the work directory (keys, state, exports) |
 
-Every container, volume and network of a run carries the label `i3cm.bench=bkbench-<random>`
-and has that prefix in its name; the run removes exactly those at its end, also after a
-failure, Ctrl-C, SIGTERM or SIGHUP. Nothing else on the host is touched. To remove the
-leftovers of a run killed with SIGKILL:
+Every container, volume and network of a run carries the label
+`i3cm.bench=bkbench-<start time>-<random>` and has that prefix in its name; the run removes
+exactly those at its end, also after a failure, Ctrl-C, SIGTERM, SIGHUP or a dropped terminal
+(every docker command is bounded in time), and a later run removes those of runs that began more
+than `BENCH_SWEEP_HOURS` ago. Nothing else on the host is touched. To remove the leftovers of a
+run killed with SIGKILL at once:
 
 ```sh
 docker ps -aq --filter label=i3cm.bench=<prefix> | xargs -r docker rm -f -v
@@ -62,6 +73,8 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
   encrypted target with one holder, `bench-b` to a plain one, each its own bucket.
 - Restores run the kernel image's `restore` against the second instance, from a copy of the
   fetched directory in a volume.
+- A second MinIO behind TLS on port 443, with a certificate of a CA made for the run (OpenSSL,
+  valid two days, removed with the work directory), known in the network as `s3.bench.test`.
 
 ## Cases
 
@@ -76,8 +89,11 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
    seq both drones shipped, and the kernel wrote nothing after it but its own background
    transactions; the rows under `changes/` equal the kernel's `changes` route byte for byte,
    and every row `state` of the route lies in the export (such a row moves to the transaction
-   that writes it last, so the export may also hold where it was before); `restore --tenant beta` under its id; two phases
-   under a new name: `fetch --phase rows`, `restore --phase rows` (content answers
+   that writes it last, so the export may also hold where it was before), and every row
+   `state` of the export is one of the route's; the operator tenant is restored first, as for a
+   whole instance: into an instance without one it comes back as the operator tenant, under its
+   id, with its drone accounts; `restore --tenant beta` under its id; two phases under a new
+   name: `fetch --phase rows`, `restore --phase rows` (content answers
    `503 content.not_restored`), `fetch --phase contents`, `restore --phase contents` (found by
    origin), `--complete`, a further run refused. Meanwhile a third drone with `allTenants` runs
    on the restore target: it reads the restored tenant whole as a new chain and holds its
@@ -98,3 +114,52 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
 6. **New set after a redaction:** raising `policy.set.generation` makes the drone build a new
    set; a fetch of it holds neither the old title nor the old content's hash, a fetch of the old
    set holds both, and `retire-set` of the old set is refused during its retention.
+7. **Selecting tenants:** `fetch --tenant` by name and by id give the same rows; an unknown name
+   is refused before anything is written. `restore --tenant <id>` selects by id; an unknown
+   name (`restore.tenant_unknown`) and a name two tenants of `tenants.json` carry
+   (`restore.tenant_ambiguous`, from a list edited by hand: the kernel keeps names unique) are
+   refused with exit 2 and write nothing. Two tenants of one name in a set's list are covered by
+   the flow tests only.
+8. **Never over an existing tenant:** `--as acme=<an existing name>` beside `--tenant beta`
+   refuses acme (`restore.tenant_exists`) and restores beta, the report names both, exit 3
+   (kernels before 0.12.10: 1); the
+   existing tenant is unchanged. The same without `--as` where the id exists, and where only the
+   name exists; after `purge-tenant` of the other tenant the same call succeeds.
+9. **Phase contents by origin:** `restore --phase rows --as acme=acme-b` while `acme` exists;
+   the report names the export id, and the tenant list says `contentsPending: true`.
+   `--phase contents --tenant acme` narrows to `acme-b`; a
+   tenant of no origin here is an error. A directory fetched again (another export id) is refused
+   without `--export-id` (`restore.not_pending`) and taken with it; `acme-b` then equals the
+   source, and `acme` of the instance is untouched.
+10. **Damaged directory:** one blob with other bytes, one missing. `--phase rows`, then
+    `--phase contents` loads everything else and names both without stopping; both answer `503
+    content.not_restored`; once the directory is set right a further run loads them. Counter-check
+    on a second copy: `--complete` before setting it right ends with exit 8, `lost` is the number
+    of versions that hold the two contents (the kernel counts per version), in the report and for
+    the tenant, the report file names the lost contents with their hashes, stdout names the objects without hashes, and both answer
+    `404 content.lost`.
+11. **Waived content:** a drone whose contents go only in a window hours away ships the rows of
+    a new object, which is purged before its content goes: the set waives it. `fetch --until`
+    the state before the purge marks it `waived`; `verify-export --complete` takes it; `restore`
+    (phase all) ends with exit 8 and `lost` 1, the content answers `404 content.lost`, the other
+    contents are there and no marker stays. A drone on the restore target raises
+    `backup.content_unavailable` for that object; after `purge/object` there the alert ends and
+    the chain is complete.
+12. **TLS:** a drone ships to MinIO behind TLS (`ca_file` with the run's CA) and `fetch` reads
+    it back; `init-bucket`, `probe-lock` and `watch` work over TLS, and `watch` reaches a webhook
+    over https with the same CA. Without `ca_file` the store's certificate is refused.
+13. **The drone image** (`BENCH_DRONE`): the image runs as a container in drone mode with the
+    fixed command (`--server http://kern:8480 --token-file /run/secrets/token`), read-only, user
+    10001, its secrets as files (`token`, `secret.s3-credentials`, `secret.ca-bundle`,
+    `secret.webhook`), its settings as `base:DroneConfig` with the text `base:settings` attached
+    over the kernel's API. It ships to MinIO behind TLS by name on port 443. Then the kernel is
+    paused while the drone asks it and `docker stop` comes: the round is cut off after the grace
+    (20 s) and the drone ends with exit 0 before the 30 s after which the deployment would kill
+    it. `fetch` reads its set back with the key it logged.
+14. **A large content** (`BENCH_LARGE`): one content of 256 MiB (an upload session in parts) is
+    shipped, fetched and restored with its hash; the peak resident memory of the drone and of
+    `fetch` stays within `BENCH_RSS_MAX_MIB`.
+
+Not covered here: the audit lines of a restore (the kernel has no route to read them), the
+answer `object.not_found` for an account without read right on a lost content, and a crash of
+`restore --phase all` between rows and contents.

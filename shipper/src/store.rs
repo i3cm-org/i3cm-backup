@@ -53,6 +53,17 @@ impl Meta {
     }
 }
 
+/// Whether a HEAD answer names a record written in parts: an ETag `<md5>-<n>` (with or without
+/// quotes, `n` digits only), a SHA-256 checksum `<base64>-<n>`, or a composite checksum type. A
+/// record written whole has a plain ETag and carries its own `sha256` mark instead.
+pub fn is_in_parts(etag: &str, checksum_sha256: Option<&str>, composite: bool) -> bool {
+    let counted = |s: &str| {
+        s.rsplit_once('-')
+            .is_some_and(|(a, n)| !a.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    counted(etag.trim_matches('"')) || checksum_sha256.is_some_and(counted) || composite
+}
+
 /// One page of the parts of a record, as a store lists them.
 #[derive(Debug, Clone, Default)]
 pub struct PartsPage {
@@ -130,6 +141,10 @@ pub trait ObjectStore: Send + Sync {
         let Some(mut m) = self.head(key).await? else { return Ok(None) };
         if m.sha256.is_none() && m.in_parts {
             m.parts = self.parts(key, m.size).await?;
+            anyhow::ensure!(
+                !m.parts.is_empty() || m.size == 0,
+                "{key}: the store says the record was written in parts but lists none of its parts"
+            );
         }
         Ok(Some(m))
     }
@@ -327,6 +342,8 @@ pub struct MemStore {
     pub parts_page: usize,
     /// The listing of parts ends after the first page without saying so (a store that cuts it).
     pub cut_parts: bool,
+    /// The listing of parts is empty (a store that names a record in parts but not its parts).
+    pub no_parts: bool,
 }
 
 impl MemStore {
@@ -474,7 +491,11 @@ impl ObjectStore for MemStore {
     }
     async fn parts(&self, key: &str, size: u64) -> Result<Vec<PartRef>> {
         self.up(key)?;
-        let all = self.objects.lock().unwrap().get(key).map(|o| o.parts.clone()).unwrap_or_default();
+        let all = if self.no_parts {
+            vec![]
+        } else {
+            self.objects.lock().unwrap().get(key).map(|o| o.parts.clone()).unwrap_or_default()
+        };
         let per = if self.parts_page == 0 { 2 } else { self.parts_page };
         collect_parts(key, size, |marker| {
             let from: usize = marker.and_then(|m| m.parse().ok()).unwrap_or(0);
@@ -890,10 +911,11 @@ impl ObjectStore for S3Store {
                 // A record in parts carries no sha256 mark. HeadObject names the count of parts
                 // only when one part is asked for; the ETag (`<md5>-<n>`) and a composite checksum
                 // tell it without that. Its parts come from `parts` (`head_full`).
-                let etag = out.e_tag().unwrap_or_default().trim_matches('"');
-                let in_parts = etag.rsplit_once('-').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                    || out.checksum_sha256().is_some_and(|c| c.contains('-'))
-                    || out.checksum_type() == Some(&aws_sdk_s3::types::ChecksumType::Composite);
+                let in_parts = is_in_parts(
+                    out.e_tag().unwrap_or_default(),
+                    out.checksum_sha256(),
+                    out.checksum_type() == Some(&aws_sdk_s3::types::ChecksumType::Composite),
+                );
                 Ok(Some(Meta {
                     size: out.content_length().unwrap_or(0) as u64,
                     sha256,
@@ -1233,6 +1255,33 @@ impl ObjectStore for S3Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_in_parts_are_told_by_etag_or_checksum() {
+        for e in ["abc-3", "\"abc-3\"", "d41d8cd98f00b204e9800998ecf8427e-12"] {
+            assert!(is_in_parts(e, None, false), "{e}");
+        }
+        for e in ["abc", "\"abc\"", "abc-", "a-b", "-3", "", "abc-3x"] {
+            assert!(!is_in_parts(e, None, false), "{e}");
+        }
+        assert!(is_in_parts("abc", Some("qUiQTy8PR5uPgZdpSzAYSw0u0cHNKh7A+4XSmaGSpEc=-2"), false));
+        assert!(!is_in_parts("abc", Some("qUiQTy8PR5uPgZdpSzAYSw0u0cHNKh7A+4XSmaGSpEc="), false));
+        assert!(is_in_parts("abc", None, true));
+    }
+
+    #[tokio::test]
+    async fn a_record_in_parts_without_parts_is_refused() {
+        let s = MemStore {
+            lock: true,
+            no_parts: true,
+            ..Default::default()
+        };
+        let up = s.multipart_start("k", None).await.unwrap();
+        let p = s.multipart_part("k", &up, 1, b"xyz".to_vec()).await.unwrap();
+        s.multipart_complete("k", &up, &[p]).await.unwrap();
+        let e = s.head_full("k").await.unwrap_err().to_string();
+        assert!(e.contains("lists none of its parts"), "{e}");
+    }
 
     #[tokio::test]
     async fn put_only_new() {

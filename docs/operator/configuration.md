@@ -57,6 +57,11 @@ it should be, the drone's own signing key among `trusted_ack_keys`, `signing_key
 replica), or the drone cannot be built with it (for example a target another process holds),
 the drone keeps running with the configuration in effect and raises
 `backup.config_invalid` with the reason; at the start it runs nothing until a valid one comes.
+A configuration that could not be built is tried again when the settings or the secrets change,
+otherwise only after 5 minutes, then 10, 20, 40 and at most every 60 minutes (each try lets go of
+the targets for a moment); the alert names the earliest time of the next try (it comes with the
+first reading after it). Once the cause is removed (for example the other process let go of the
+target), change a setting or a secret, or restart the drone, to have it tried at once.
 The alert ends with the next valid configuration. A file `/data/config.toml` is not read in the
 drone; while it is there, `backup.config_invalid` says so.
 
