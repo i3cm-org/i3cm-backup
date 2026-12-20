@@ -61,9 +61,11 @@ jobs:
         run: |
           set -eu
           img=localhost/i3cm-shipper:test
+          # a fresh named volume takes owner and mode of /data from the image (10001, 0700)
+          podman volume create shipper-data
           run() {
             timeout 15 podman run --rm --read-only --network none --user 10001:10001 \
-              --tmpfs /tmp:rw,size=8m --tmpfs /data:rw,uid=10001,gid=10001,mode=0700 \
+              --tmpfs /tmp:rw,size=8m -v shipper-data:/data \
               "$img" "$@" > "$RUNNER_TEMP/out.txt" 2>&1 || echo "exit $?" >> "$RUNNER_TEMP/out.txt"
             cat "$RUNNER_TEMP/out.txt"
           }
