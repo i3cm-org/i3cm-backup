@@ -383,6 +383,8 @@ pub struct Runner {
     pub retention_alert: Option<String>,
     /// Readings in a row without the module while it was there (two switch back to the settings).
     module_gone: u32,
+    /// Since when the module's objects could not be read, while that lasts.
+    module_unavailable: Option<DateTime<Utc>>,
 }
 
 /// The scope of the drone's own alerts that belong to no target.
@@ -427,6 +429,7 @@ impl Runner {
             task_log: vec![],
             retention_alert: None,
             module_gone: 0,
+            module_unavailable: None,
         })
     }
 
@@ -499,11 +502,18 @@ impl Runner {
         match self.configs.load().await {
             Ok(mut loaded) => {
                 self.waiting = false;
-                if loaded.module.is_none() && self.module.is_some() && self.module_gone == 0 {
+                self.module_unavailable = None;
+                // the module gone, or no target object readable after there were some
+                let lost = match (&loaded.module, &self.module) {
+                    (None, Some(_)) => true,
+                    (Some(new), Some(old)) => new.unreadable && !old.unreadable,
+                    _ => false,
+                };
+                if lost && self.module_gone == 0 {
                     // one reading without the module (a kernel restarting, a partial answer)
                     // changes nothing yet; the next one decides
                     self.module_gone = 1;
-                    tracing::warn!("the module backup was not found in the operator tenant; the configuration in effect stays until the next reading");
+                    tracing::warn!("the module backup or its targets were not found in the operator tenant; the configuration in effect stays until the next reading");
                     return Ok(());
                 }
                 self.module_gone = 0;
@@ -529,6 +539,14 @@ impl Runner {
                 }
             }
             Err(ConfigError::Unavailable(m)) => {
+                // the module's objects unreadable for long (a holder without the right to read it,
+                // say): an alert, the configuration in effect stays
+                if m.starts_with("the module backup") {
+                    let since = *self.module_unavailable.get_or_insert(now);
+                    if now - since >= chrono::Duration::minutes(10) {
+                        self.config_alert = Some(self.config_invalid(now, format!("the targets of the module cannot be read since {since}: {}", crate::runlog::cut(&m))));
+                    }
+                }
                 self.waiting = self.drone.is_none();
                 if self.waiting {
                     // nothing to run yet: ask again soon
@@ -744,7 +762,9 @@ impl Runner {
             found.push(alert("backup.config_invalid", "warn", t, None, now, why.clone()));
         }
         for (k, why) in self.module.iter().flat_map(|m| m.alerts.iter()) {
-            found.push(alert("backup.config_invalid", "warn", DRONE_SCOPE, Some(k), now, why.clone()));
+            // nothing backed up at all is the worst state
+            let level = if k == "nothing-runs" { "alarm" } else { "warn" };
+            found.push(alert("backup.config_invalid", level, DRONE_SCOPE, Some(k), now, why.clone()));
         }
         if let Some(why) = &self.retention_alert {
             found.push(alert("backup.config_invalid", "warn", DRONE_SCOPE, Some("run-retention"), now, why.clone()));
@@ -864,7 +884,9 @@ impl Runner {
         for name in &names {
             let v = self.target_view(name, &hints);
             let log = self.runlog.targets.get(name);
-            let Some((full, forced)) = crate::runlog::due(log, &v, now, interval) else { continue };
+            let Some((full, forced)) = crate::runlog::due(log, &v, now, interval, crate::runlog::full_every(retention)) else {
+                continue;
+            };
             let attrs = crate::runlog::record(log, &v, &drone, now, full);
             match crate::runlog::write(&self.objects, &room, attrs).await {
                 Ok(id) => {
@@ -926,6 +948,12 @@ impl Runner {
                         }
                         _ => None,
                     };
+                }
+                // the kernel not reachable for a moment: no alert, another try in five minutes
+                Err(e @ crate::objects::ApiError::Source(_)) => {
+                    tracing::warn!("retention of the records of runs: {e}; tried again in 5 minutes");
+                    let back = chrono::Duration::from_std(every).unwrap_or_default() - chrono::Duration::minutes(5);
+                    self.runlog.retention_at = Some(now - back.max(chrono::Duration::zero()));
                 }
                 Err(e) => {
                     tracing::warn!("retention of the records of runs: {e}");
