@@ -26,6 +26,7 @@ import sys
 import tempfile
 import time
 import traceback
+import uuid
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -50,6 +51,15 @@ DOC = "dms:Document"
 TEXT = os.environ.get("BENCH_TEXT_TYPE", "dms:txt")
 # transactions the kernel writes by itself (schedules of modules), allowed after a drone's state
 BACKGROUND = {"generator", "escalate"}
+
+# the most bytes of one upload request; larger contents go in an upload session
+UPLOAD_PART = 64 << 20
+# optional cases: a content of 256 MiB with the shipper's memory measured; the drone image
+LARGE = os.environ.get("BENCH_LARGE", "1") == "1"
+LARGE_MIB = int(os.environ.get("BENCH_LARGE_MIB", "256"))
+RSS_MAX_MIB = int(os.environ.get("BENCH_RSS_MAX_MIB", "256"))
+DRONE_IMAGE = os.environ.get("BENCH_DRONE_IMAGE", "")
+DRONE = os.environ.get("BENCH_DRONE", "1") == "1"
 
 RESULTS = []  # (name, ok, detail)
 PROCS = []
@@ -123,10 +133,10 @@ def cleanup():
     log(f"cleaned up {len(ids)} containers, {len(vols)} volumes, {len(nets)} networks")
 
 
-def put_secret(name, value, uid):
+def put_secret(name, value, uid, vol=None):
     """A file in the secrets volume, owned by `uid` with mode 0400; the value goes over stdin."""
     docker("run", "--rm", "-i", "--label", LABEL, "--network", "none", "--user", "0", "--entrypoint", "sh",
-           "-v", f"{SECRETS}:/s", KERNEL_IMAGE, "-c", f"cat > /s/{name} && chown {uid} /s/{name} && chmod 0400 /s/{name}",
+           "-v", f"{vol or SECRETS}:/s", KERNEL_IMAGE, "-c", f"cat > /s/{name} && chown {uid} /s/{name} && chmod 0400 /s/{name}",
            input=value)
 
 
@@ -147,7 +157,7 @@ def port_of(container, inner):
 # ---------------------------------------------------------------- http
 
 
-def http(method, url, token=None, body=None, headers=None, scheme="Bearer", timeout=120):
+def http(method, url, token=None, body=None, headers=None, scheme="Bearer", timeout=120, ctx=None):
     h = dict(headers or {})
     if token:
         h["Authorization"] = f"{scheme} {token}"
@@ -160,7 +170,7 @@ def http(method, url, token=None, body=None, headers=None, scheme="Bearer", time
             h.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, method=method, headers=h)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
             return r.status, dict(r.headers), r.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read()
@@ -266,9 +276,25 @@ class Tenant:
         st, t = self.api("POST", "/v1/upload-tokens", {})
         need(st in (200, 201), "upload token", t)
         url = t["url"] if t["url"].startswith("http") else self.k.base + t["url"]
+        if len(data) > UPLOAD_PART:
+            return self.upload_parts(url, t["token"], data, filename, media)
         st, _, b = http("POST", f"{url}?single=1&mediaType={media}", t["token"], data, {"X-Filename": filename}, scheme="Upload")
         r = js(b)
         need(st in (200, 201) and r.get("sha256") == sha(data), f"upload {filename}", r)
+        return r["ticket"]
+
+    def upload_parts(self, url, token, data, filename, media):
+        """A content above the limit of one request: an upload session, part by part."""
+        st, _, b = http("POST", f"{url}/sessions", token, b"", scheme="Upload")
+        sid = js(b).get("id")
+        need(st in (200, 201) and sid, f"upload session for {filename}", js(b))
+        for n, i in enumerate(range(0, len(data), UPLOAD_PART), start=1):
+            st, _, b = http("PUT", f"{url}/sessions/{sid}/parts/{n}", token, data[i:i + UPLOAD_PART], scheme="Upload", timeout=600)
+            need(st in (200, 201), f"upload part {n} of {filename}", js(b))
+        st, _, b = http("POST", f"{url}/sessions/{sid}/complete", token, {"sha256": sha(data), "mediaType": media},
+                        {"X-Filename": filename}, scheme="Upload", timeout=900)
+        r = js(b)
+        need(st in (200, 201) and r.get("ticket"), f"upload {filename} in parts", r)
         return r["ticket"]
 
     def order(self, ops, what):
@@ -369,8 +395,11 @@ def keygen(kind, name):
 class Drone:
     """One shipper in manual mode: its token file, configuration and one target."""
 
-    def __init__(self, name, token, target, bucket, encrypt, holder_pub, signing, minio):
+    def __init__(self, name, token, target, bucket, encrypt, holder_pub, signing, minio, ca_file=None, webhook=None, binaries=None):
         self.name = name
+        self.ca_file, self.webhook, self.binaries = ca_file, webhook, binaries
+        self.endpoint = None  # another S3 endpoint than MinIO's plain one
+        self.trusted = []  # more keys trusted for head states (another drone's)
         self.dir = os.path.join(WORK, name)
         os.makedirs(self.dir, mode=0o700)
         self.token_file = os.path.join(self.dir, "token")
@@ -386,8 +415,14 @@ class Drone:
     def write_config(self):
         sk, spub = self.signing
         holders = f'holders = ["{self.holder_pub}"]' if self.encrypt else ""
+        ca = f'ca_file = "{self.ca_file}"' if self.ca_file else ""
+        hook = f'webhook = "{self.webhook}"' if self.webhook else ""
+        binaries = ""
+        if self.binaries:
+            binaries = "[target.policy.binaries]\n" + "".join(f'{k} = "{v}"\n' for k, v in self.binaries.items())
         with open(self.config, "w") as f:
             f.write(f"""instance = "bench"
+{ca}
 drone = "{self.name}"
 state_dir = "{self.dir}/state"
 keys_dir = "{self.dir}/keys"
@@ -397,8 +432,9 @@ poll_interval = "2s"
 max_rows = 40
 inline_max = "1MiB"
 part_size = "5MiB"
-trusted_heads_keys = ["{spub}"]
+trusted_heads_keys = [{", ".join(f'"{k}"' for k in [spub, *self.trusted])}]
 [alerts]
+{hook}
 warn = "1h"
 alarm = "24h"
 dead = "15m"
@@ -408,7 +444,7 @@ encrypt = {str(self.encrypt).lower()}
 {holders}
 location = "bench"
 [target.s3]
-endpoint = "{self.minio}"
+endpoint = "{self.endpoint or self.minio}"
 bucket = "{self.bucket}"
 prefix = "i3cm/bench/"
 access_key_file = "{WORK}/secrets/minio-user"
@@ -419,7 +455,7 @@ max_age = "1s"
 days = 1
 [target.policy.set]
 generation = {self.generation}
-""")
+{binaries}""")
 
     def args(self, k):
         return ["--server", k.base, "--token-file", self.token_file, "--insecure-http"]
@@ -553,6 +589,340 @@ def grep_dir(d, needles):
                     if n.encode() in line:
                         hits[n].append(line[:700].decode(errors="replace"))
     return hits
+
+
+def optional(what, f, *args):
+    """A case whose failure is recorded and does not stop the cases after it."""
+    try:
+        f(*args)
+    except Fatal as e:
+        log(f"{what} stopped: {e}")
+        if not any(n == str(e) and not ok for n, ok, _ in RESULTS):
+            RESULTS.append((f"{what}: {str(e)[:300]}", False, ""))
+
+
+def tenant_exists(k, name):
+    """Whether the instance has a tenant of this name (a token can be made in it)."""
+    return k.cli("create-token", name, "admin", "--ttl", "1", "--json", check_rc=False).returncode == 0
+
+
+def copy_export(d, name):
+    """A copy of an export directory under a new export id, as a second fetch would write it."""
+    out = os.path.join(WORK, "exports", name)
+    shutil.copytree(d, out)
+    p = os.path.join(out, "export.json")
+    with open(p) as f:
+        e = json.load(f)
+    e["exportId"] = str(uuid.uuid4())
+    with open(p, "w") as f:
+        json.dump(e, f)
+    return out
+
+
+def blob_file(d, h):
+    return os.path.join(d, "blobs", h[0:2], h[2:4], h)
+
+
+def restore_blobs(good, d, hashes):
+    for h in hashes:
+        os.makedirs(os.path.dirname(blob_file(d, h)), exist_ok=True)
+        shutil.copyfile(blob_file(good, h), blob_file(d, h))
+
+
+def read_ndjson(path):
+    try:
+        with open(path) as f:
+            return [json.loads(l) for l in f if l.strip()]
+    except OSError:
+        return []
+
+
+def peak_rss_mib(pid):
+    """The most resident memory a running process had so far (VmHWM), in MiB."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) / 1024
+    except OSError:
+        pass
+    return None
+
+
+def run_measured(args):
+    """A command to its end, with its exit code, output and its peak resident memory in MiB, read
+    from /proc while it runs (the rusage of a child would count the memory of this process
+    before the program was started in it)."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(args, stdout=out, stderr=err)
+        peak = 0.0
+        while p.poll() is None:
+            peak = max(peak, peak_rss_mib(p.pid) or 0.0)
+            time.sleep(0.02)
+        out.seek(0)
+        err.seek(0)
+        return p.returncode, out.read().decode(errors="replace"), err.read().decode(errors="replace"), peak
+
+
+# ---------------------------------------------------------------- TLS
+
+
+def openssl(*args):
+    sh(["openssl", *args])
+
+
+def make_ca(d, names):
+    """A CA of this run and a server certificate for `names` (DNS names and 127.0.0.1)."""
+    os.makedirs(d, mode=0o700)
+    ca_key, ca, key, csr, crt = (os.path.join(d, n) for n in ("ca.key", "ca.pem", "server.key", "server.csr", "server.pem"))
+    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", ca_key, "-out", ca,
+            "-days", "2", "-subj", f"/CN=bench CA {PFX}", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", key, "-out", csr,
+            "-subj", f"/CN={names[0]}")
+    ext = os.path.join(d, "ext.cnf")
+    with open(ext, "w") as f:
+        f.write("basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"
+                "subjectAltName=" + ",".join([f"DNS:{n}" for n in names] + ["IP:127.0.0.1"]) + "\n")
+    openssl("x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-out", crt, "-days", "2", "-extfile", ext)
+    # MinIO reads them as public.crt and private.key, as the user it runs as
+    shutil.copyfile(crt, os.path.join(d, "public.crt"))
+    shutil.copyfile(key, os.path.join(d, "private.key"))
+    for n in os.listdir(d):
+        os.chmod(os.path.join(d, n), 0o644 if n != "ca.key" else 0o600)
+    os.chmod(d, 0o755)
+    return ca, crt, key
+
+
+class Hook:
+    """An https endpoint on the host that keeps what the webhook posts."""
+
+    def __init__(self, crt, key):
+        import http.server
+        import ssl
+        import threading
+        self.posts = []
+        hook = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                hook.posts.append((self.path, self.rfile.read(n)))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(crt, key)
+        self.srv.socket = ctx.wrap_socket(self.srv.socket, server_side=True)
+        self.url = f"https://localhost:{self.srv.server_address[1]}/hook/bench"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+
+
+TLS_NAME = "s3.bench.test"  # the name of MinIO behind TLS in the network of the run
+
+
+def start_minio_tls(certs):
+    """MinIO behind TLS on port 443 with the certificate of this run's CA; its host port."""
+    name = f"{PFX}-minio-tls"
+    docker("run", "-d", "--name", name, "--network", NET, "--network-alias", TLS_NAME, "--label", LABEL, "--user", "0",
+           "--env-file", os.path.join(WORK, "secrets", "minio.env"), "-v", f"{certs}:/certs:ro", "--tmpfs", "/data",
+           "-p", "127.0.0.1::443", MINIO_IMAGE, "server", "/data", "--address", ":443", "--certs-dir", "/certs")
+    return port_of(name, 443)
+
+
+def tls_case(src, ops, beta, reader, holder_pub, minio):
+    """MinIO behind TLS with a CA of the run: the shipper trusts it through ca_file, the webhook
+    goes over https as well; without the CA the shipper refuses the store."""
+    global TLS
+    certs = os.path.join(WORK, "tls")
+    ca, crt, key = make_ca(certs, [TLS_NAME, "localhost"])
+    TLS = (certs, ca)
+    port = start_minio_tls(certs)
+    ctx = __import__("ssl").create_default_context(cafile=ca)
+    ready = False
+    for _ in range(60):
+        try:
+            if http("GET", f"https://localhost:{port}/minio/health/ready", timeout=3, ctx=ctx)[0] == 200:
+                ready = True
+                break
+        except Exception:
+            pass
+        time.sleep(1)
+    need(ready, "MinIO answers over TLS with the run's CA", docker("logs", "--tail", "20", f"{PFX}-minio-tls", check_rc=False).stderr[-800:])
+    hook = Hook(crt, key)
+    try:
+        _, tok = reader("bench-t", {"tenants": [beta.id]})
+        t = Drone("bench-t", tok, "tls", "bench-t", True, holder_pub, keygen("signing-keygen", "sign-t.key"), minio,
+                  ca_file=ca, webhook=hook.url)
+        t.endpoint = f"https://localhost:{port}"
+        t.write_config()
+        p = sh([SHIPPER, "init-bucket", "--config", t.config, "--target", t.target], check_rc=False)
+        check(p.returncode == 0, "init-bucket over TLS with ca_file", p.stderr[-400:])
+        p = sh([SHIPPER, "probe-lock", "--config", t.config, "--target", t.target], check_rc=False)
+        check(p.returncode == 0, "probe-lock over TLS", p.stderr[-400:])
+        # nothing shipped yet: watch finds no head state and alerts the webhook over https
+        p = sh([SHIPPER, "watch", "--config", t.config, "--target", t.target], check_rc=False, quiet=True)
+        end = time.time() + 30
+        while time.time() < end and not hook.posts:
+            time.sleep(0.5)
+        bodies = [js(b) for _, b in hook.posts]
+        check(p.returncode == 2 and any("backup." in json.dumps(b) for b in bodies),
+              "the webhook is reached over https with the run's CA (watch alerts a target without head states)",
+              f"exit {p.returncode} posts {len(hook.posts)} {p.stderr[-300:]}")
+        t.start(src)
+        t.caught_up(src, {beta.id})
+        t.stop()
+        d, rc, rep, err = t.fetch("tls", "--tenant", "beta")
+        check(rc == 0 and rep.get("ok"), "a drone ships to MinIO behind TLS and fetch reads it back", f"exit {rc} {err[-400:]}")
+        rc, out = verify_export(d)
+        check(rc == 0, "verify-export --complete of the set over TLS", out[-300:])
+        # without the CA the store's certificate is refused
+        t.ca_file = None
+        t.write_config()
+        p = sh([SHIPPER, "sets", "--config", t.config, "--target", t.target], check_rc=False, quiet=True)
+        check(p.returncode != 0 and ("certificate" in p.stderr.lower() or "unknown" in p.stderr.lower()),
+              "without the CA the shipper refuses the store's certificate", f"exit {p.returncode} {p.stderr[-400:]}")
+    finally:
+        hook.close()
+
+
+TLS = None  # (directory of the certificates, CA file) once the TLS case ran
+
+
+# ---------------------------------------------------------------- the drone image
+
+
+def drone_image():
+    """The image of shipper/Dockerfile: BENCH_DRONE_IMAGE, or built here (the build is cached)."""
+    if DRONE_IMAGE:
+        return DRONE_IMAGE
+    crate = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    image = "i3cm-shipper-bench/drone:local"
+    log(f"building {image} from {crate}/Dockerfile (cached after the first time)")
+    p = sh(["docker", "build", "--quiet", "-f", os.path.join(crate, "Dockerfile"), "-t", image, crate], check_rc=False)
+    need(p.returncode == 0, "the drone image builds", p.stderr[-1500:])
+    return image
+
+
+def drone_image_case(src, ops, beta, reader):
+    """The image as a container in drone mode: the fixed command with --token-file, secrets as
+    files, its configuration as base:DroneConfig at the kernel; it ships to MinIO behind TLS by
+    name on port 443 and ends with exit 0 on SIGTERM."""
+    if TLS is None:
+        check(False, "the drone image case needs MinIO behind TLS")
+        return
+    certs, ca = TLS
+    image = drone_image()
+    did, tok = reader("bench-d", {"tenants": [beta.id]})
+    settings = {
+        "instance": "bench", "heads_interval": "1s", "poll_interval": "2s", "max_rows": 40,
+        "alerts": {"warn": "1h", "alarm": "24h", "dead": "15m"},
+        "target": [{"name": "tlsd", "encrypt": False, "location": "bench",
+                    "s3": {"endpoint": f"https://{TLS_NAME}", "bucket": "bench-d", "prefix": "i3cm/bench/"},
+                    "policy": {"flush": {"max_age": "1s"}, "lock": {"days": 1}}}],
+    }
+    r = ops.order([{"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"pollSeconds": 60}},
+                   {"op": "text", "id": did, "textType": "base:settings", "content": json.dumps(settings)}],
+                  "attach base:DroneConfig with base:settings to the drone account")
+    st, _, b = http("GET", src.base + "/v1/drones/me", tok)
+    check(st == 200 and js(b).get("config", {}).get("settings") == settings, "GET /v1/drones/me gives the drone its settings",
+          json.dumps(js(b))[:400])
+    # the bucket, from the host (the name of the store resolves only inside the network)
+    with open(os.path.join(WORK, "secrets", "minio-user")) as f:
+        mu = f.read()
+    with open(os.path.join(WORK, "secrets", "minio-password")) as f:
+        mp = f.read()
+    host = Drone("bench-d-host", tok, "tlsd", "bench-d", False, None, keygen("signing-keygen", "sign-dh.key"), None, ca_file=ca)
+    host.endpoint = f"https://localhost:{port_of(f'{PFX}-minio-tls', 443)}"
+    host.write_config()
+    p = sh([SHIPPER, "init-bucket", "--config", host.config, "--target", "tlsd"], check_rc=False)
+    need(p.returncode == 0, "bucket of the drone image", p.stderr[-400:])
+    vol = volume("drone-secrets")
+    for name, value in (("token", tok), ("secret.s3-credentials", json.dumps({"tlsd": {"access_key": mu, "secret_key": mp}})),
+                        ("secret.ca-bundle", open(ca).read()), ("secret.webhook", "")):
+        put_secret(name, value, 10001, vol=vol)
+    data = volume("drone-data")
+    kern = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", src.container).stdout.strip()
+    name = f"{PFX}-drone"
+    docker("run", "-d", "--name", name, "--label", LABEL, "--network", NET, "--add-host", f"kern:{kern}", "--read-only",
+           "--user", "10001:10001", "--cap-drop=ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,size=8m",
+           "-v", f"{data}:/data", "-v", f"{vol}:/run/secrets:ro", image,
+           "/i3cm/i3cm-drone", "--server", "http://kern:8480", "--token-file", "/run/secrets/token")
+    want = {t["id"]: t["seq"] for t in host.tenants(src)}
+    end, ch, stv = time.time() + 180, {}, {}
+    while time.time() < end:
+        p = docker("exec", name, "/i3cm/i3cm-drone", "status", check_rc=False, quiet=True)
+        if p.returncode == 0 and p.stdout.strip():
+            stv = json.loads(p.stdout)
+            ch = (((stv.get("state") or {}).get("tlsd") or {}).get("cur") or {}).get("chains", {}).get(beta.id) or {}
+            if ch.get("complete_seq", 0) >= want.get(beta.id, 1) and ch.get("pending", 1) == 0:
+                break
+        if docker("inspect", "-f", "{{.State.Running}}", name, check_rc=False, quiet=True).stdout.strip() != "true":
+            break
+        time.sleep(2)
+    logs = docker("logs", "--tail", "40", name, check_rc=False)
+    check(ch.get("complete_seq", 0) >= want.get(beta.id, 1), "the drone image ships beta to MinIO behind TLS by name on port 443",
+          f"{json.dumps(stv)[:600]} {logs.stderr[-1200:]}")
+    t0 = time.time()
+    docker("stop", "-t", "30", name, check_rc=False)
+    took = time.time() - t0
+    code = docker("inspect", "-f", "{{.State.ExitCode}}", name, check_rc=False, quiet=True).stdout.strip()
+    logs = docker("logs", name, check_rc=False)
+    check(code == "0" and took < 25 and "stop signal" in logs.stderr + logs.stdout,
+          "SIGTERM ends the drone container with exit 0, well within its grace", f"exit {code} after {took:.1f}s")
+    host.trusted = [stv.get("signing_key", "")]
+    host.write_config()
+    d, rc, rep, err = host.fetch("drone-image", "--tenant", "beta")
+    check(rc == 0 and rep.get("ok"), "fetch reads the drone container's set back, trusting the key it logged", f"exit {rc} {err[-400:]}")
+
+
+# ---------------------------------------------------------------- a large content
+
+
+def large_case(src, dst, reader, holder_pub, minio):
+    """One content of BENCH_LARGE_MIB (256 MiB): shipped, fetched and restored, with the peak
+    resident memory of the shipper's drone and of fetch held to BENCH_RSS_MAX_MIB."""
+    big_t = src.init_tenant("big")
+    data = os.urandom(LARGE_MIB << 20)
+    want = sha(data)
+    oid = big_t.create("Large", (data, "large.bin", "application/octet-stream"))
+    del data
+    _, tok = reader("bench-l", {"tenants": [big_t.id]})
+    l = Drone("bench-l", tok, "large", "bench-l", True, holder_pub, keygen("signing-keygen", "sign-l.key"), minio)
+    sh([SHIPPER, "init-bucket", "--config", l.config, "--target", l.target])
+    t0 = time.time()
+    l.start(src)
+    l.caught_up(src, {big_t.id}, timeout=900)
+    rss = peak_rss_mib(l.proc.pid)
+    log(f"large content: shipped in {time.time() - t0:.0f}s, peak RSS {rss} MiB")
+    l.stop()
+    check(rss is not None and rss <= RSS_MAX_MIB, f"shipping {LARGE_MIB} MiB keeps the drone's peak memory within {RSS_MAX_MIB} MiB",
+          f"{rss} MiB")
+    out = os.path.join(WORK, "exports", "large")
+    rc, so, se, frss = run_measured([SHIPPER, "fetch", "--config", l.config, "--target", l.target, "--identities", HOLDER_KEY,
+                                     "--out", out, "--tenant", "big"])
+    log(f"large content: fetch peak RSS {frss:.0f} MiB")
+    p = blob_file(out, want)
+    check(rc == 0 and os.path.exists(p) and os.path.getsize(p) == LARGE_MIB << 20,
+          f"fetch brings the {LARGE_MIB} MiB content back", f"exit {rc} {se[-400:]}")
+    check(frss <= RSS_MAX_MIB, f"fetch of {LARGE_MIB} MiB stays within {RSS_MAX_MIB} MiB", f"{frss:.0f} MiB")
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            h.update(chunk)
+    check(h.hexdigest() == want, "the fetched content has its hash")
+    rc, report, o = restore(dst, out, "--as", "big=big-r", name="large")
+    check(rc == 0, "restore of the large content", o[-400:])
+    br = Tenant(dst, "big-r", dst.token("big-r"))
+    c, _, body = br.raw(f"/v1/objects/{oid}/content")
+    check(c == 200 and sha(body) == want, "the restored content has its hash", c)
 
 
 # ---------------------------------------------------------------- the bench
@@ -725,6 +1095,7 @@ def main():
         check(all(h.get("function") in BACKGROUND for h in beyond),
               f"{t.name}: after the export's state only the kernel's background transactions",
               json.dumps([(h["seq"], h.get("function"), h.get("module")) for h in beyond])[:800])
+        rt_all = rt
         rt = [(l, j) for l, j in rt if j["seq"] <= last]
         ex_ns = [l for l, j in ex if j.get("op") != "state"]
         rt_ns = [l for l, j in rt if j.get("op") != "state"]
@@ -741,11 +1112,31 @@ def main():
         missing = rt_st - ex_st
         check(not missing, f"export of {t.name} holds every state row of the route",
               f"{sum(rt_st.values())} in the route, {sum(missing.values())} missing: {list(missing)[:3]}")
+        # ... and nothing else: each state row of the export is one of the route's, at an older
+        # place at most (the same row with another seq)
+        unseq = lambda j: canon({k: v for k, v in j.items() if k != "seq"})
+        rt_rows = {unseq(j) for _, j in rt_all if j.get("op") == "state"}
+        foreign = [canon(j) for _, j in ex if j.get("op") == "state" and unseq(j) not in rt_rows]
+        check(not foreign, f"export of {t.name}: every state row is one of the route's",
+              f"{len(foreign)} rows the route does not hold: {foreign[:3]}")
     with open(os.path.join(d_all, "tenants.json")) as f:
         tj = json.load(f)
     names = sorted(t.get("name") for t in tj.get("tenants", []))
     check(names == ["acme", "beta", "ops"], "tenants.json names the three tenants", names)
-    dst_ops = dst.init_tenant("ops", operator=True)
+    # the operator tenant first, as for a whole instance: into an instance that has none it comes
+    # back as the operator tenant, under its id
+    rc, report, out = restore(dst, d_all, "--tenant", "ops", name="ops")
+    tr = tenant_report(report, "ops")
+    if check(rc == 0 and tr.get("operator") is True and not tr.get("error"),
+             "restore --tenant ops: the operator tenant comes back as such into an instance without one",
+             f"exit {rc} operator {tr.get('operator')} {json.dumps(tr.get('error'))[:300]} {out[-600:]}"):
+        dst_ops = Tenant(dst, "ops", dst.token("ops"))
+        check(dst_ops.id == ops.id, "the operator tenant keeps its id")
+        st, dl = dst_ops.api("GET", "/v1/drones")
+        names = sorted(d.get("name", "") for d in (dl if isinstance(dl, list) else dl.get("drones", [])))
+        check(st == 200 and any("bench-a" in n for n in names), "its drone accounts came back with it", f"{st} {names}")
+    else:
+        dst_ops = dst.init_tenant("ops", operator=True)
     rc, report, out = restore(dst, d_all, "--tenant", "beta", name="beta")
     check(rc == 0, "restore --tenant beta (same id) into another instance", out[-800:])
     beta_d = Tenant(dst, "beta", dst.token("beta"))
@@ -915,7 +1306,214 @@ def main():
     p = sh([SHIPPER, "retire-set", "--config", a.config, "--target", a.target, "--set", old_set], check_rc=False, quiet=True)
     check(p.returncode != 0, "retire-set of the old set is refused during its retention", f"exit {p.returncode}")
 
-    log("dst ops tenant kept for reference: " + dst_ops.id)
+    # the drones of the source are not needed any more; the cases below run their own
+    a.stop()
+    b.stop()
+
+    # ---- case 7: selecting tenants by name or id; unknown and ambiguous names
+    d_byid, rc1, _, err1 = b.fetch("byid", "--phase", "rows", "--tenant", acme.id)
+    d_byname, rc2, _, err2 = b.fetch("byname", "--phase", "rows", "--tenant", "acme")
+    check(rc1 == 0 and rc2 == 0 and export_lines(d_byid, acme.id) == export_lines(d_byname, acme.id) != [],
+          "fetch --tenant: the name selects the same tenant as the id", f"exit {rc1}/{rc2} {err1[-300:]} {err2[-300:]}")
+    d_unk, rc, _, err = b.fetch("unknown", "--tenant", "nosuch")
+    check(rc != 0 and "nosuch" in err and not os.path.exists(os.path.join(d_unk, "export.json"))
+          and not os.path.isdir(os.path.join(d_unk, "changes")),
+          "fetch --tenant with an unknown name is refused before anything is written", f"exit {rc} {err[-300:]}")
+    rc, report, out = restore(dst, d_all, "--tenant", acme.id, "--as", f"{acme.id}=acme-byid", name="byid")
+    tr = tenant_report(report)
+    check(rc == 0 and tr.get("id") == acme.id and (tr.get("as") or {}).get("name") == "acme-byid",
+          "restore --tenant <id> --as <id>=acme-byid selects the tenant by id", f"exit {rc} {json.dumps(tr)[:300]} {out[-400:]}")
+    rc, report, out = restore(dst, d_all, "--json", "--tenant", "nosuch", "--as", "nosuch=x", name="unknown")
+    check(rc == 2 and "restore.tenant_unknown" in out and not tenant_exists(dst, "x"),
+          "restore --tenant with an unknown name: refused (restore.tenant_unknown, exit 2), nothing written", f"exit {rc} {out[-400:]}")
+    # two tenants of one name can only come from a list edited by hand: the kernel keeps names unique
+    d_amb = copy_export(d_all, "ambiguous")
+    with open(os.path.join(d_amb, "tenants.json")) as f:
+        tj2 = json.load(f)
+    twin = dict(next(t for t in tj2["tenants"] if t["name"] == "beta"), id=str(uuid.uuid4()))
+    tj2["tenants"].append(twin)
+    with open(os.path.join(d_amb, "tenants.json"), "w") as f:
+        json.dump(tj2, f)
+    rc, report, out = restore(dst, d_amb, "--json", "--tenant", "beta", "--as", "beta=beta-twin", name="ambiguous")
+    check(rc == 2 and "restore.tenant_ambiguous" in out and not tenant_exists(dst, "beta-twin"),
+          "restore --tenant with a name two tenants carry: refused (restore.tenant_ambiguous, exit 2), nothing written",
+          f"exit {rc} {out[-400:]}")
+
+    # ---- case 8: never over an existing tenant
+    snap_fast = fast.snapshot([x, q])
+    rc, report, out = restore(dst, d_all, "--tenant", "acme", "--tenant", "beta", "--as", "acme=acme-fast", "--as", "beta=beta-other",
+                              name="clash-as")
+    ra, rb = tenant_report(report, "acme"), tenant_report(report, "beta")
+    check(rc == 1 and "restore.tenant_exists" in json.dumps(ra.get("error")) and not rb.get("error")
+          and len(report.get("tenants", [])) == 2,
+          "--as acme=<an existing name> beside --tenant beta: acme refused (restore.tenant_exists), beta restored, the report names both, exit 1",
+          f"exit {rc} acme {json.dumps(ra)[:300]} beta {json.dumps(rb.get('error'))[:200]}")
+    check(tenant_exists(dst, "beta-other"), "beta-other is there")
+    d = diff(snap_fast, fast.snapshot([x, q]))
+    check(not d, "the existing acme-fast is unchanged", "; ".join(d))
+    rc, report, out = restore(dst, d_all, "--tenant", "beta", name="clash-id")
+    check(rc == 1 and "restore.tenant_exists" in json.dumps(tenant_report(report).get("error")),
+          "restore without --as onto an instance that holds the tenant's id: refused (restore.tenant_exists)", f"exit {rc} {out[-400:]}")
+    same("beta on the restore target is unchanged", snap_beta_s2, beta_d, beta_ids)
+    other_acme = dst.init_tenant("acme")
+    rc, report, out = restore(dst, d_all, "--tenant", "acme", name="clash-name")
+    check(rc == 1 and "restore.tenant_exists" in json.dumps(tenant_report(report).get("error")),
+          "restore without --as onto an instance that holds the tenant's name only: refused (restore.tenant_exists)", f"exit {rc} {out[-400:]}")
+    st, _ = other_acme.api("GET", f"/v1/objects/{x}")
+    check(st == 404 and other_acme.id != acme.id, "the other acme holds nothing of the backup", st)
+    p = dst.cli("purge-tenant", "acme", "--confirm", "acme", check_rc=False)
+    need(p.returncode == 0, "purge-tenant acme on the restore target", p.stderr[-400:])
+    rc, report, out = restore(dst, d_all, "--tenant", "acme", name="after-purge")
+    check(rc == 0, "after the other acme is purged the same restore succeeds", f"exit {rc} {out[-400:]}")
+    acme_d = Tenant(dst, "acme", dst.token("acme"))
+    check(acme_d.id == acme.id, "acme came back under its id")
+
+    # ---- case 9: phase contents found by origin; a replacement directory with --export-id
+    repl, rc, _, err = b.fetch("repl", "--phase", "rows", "--tenant", "acme")
+    need(rc == 0, "fetch --phase rows for the replacement case", err[-400:])
+    with open(os.path.join(repl, "export.json")) as f:
+        exp_repl = json.load(f)["exportId"]
+    snap_acme_d = acme_d.snapshot([x, q])
+    rc, report, out = restore(dst, repl, "--phase", "rows", "--as", "acme=acme-b", name="repl-rows")
+    tr = tenant_report(report)
+    check(rc == 0 and tr.get("exportId") == exp_repl, "restore --phase rows --as acme=acme-b: the report names the export's id",
+          f"exit {rc} {tr.get('exportId')} vs {exp_repl} {out[-300:]}")
+    acme_b = Tenant(dst, "acme-b", dst.token("acme-b"))
+    rc, report, out = restore(dst, repl, "--phase", "contents", "--tenant", "acme", name="repl-narrow")
+    names = [t.get("tenant") for t in report.get("tenants", [])]
+    check(rc == 0 and names == ["acme-b"], "--phase contents --tenant acme narrows to acme-b (by origin), not the acme of the instance",
+          f"exit {rc} {names} {out[-300:]}")
+    rc, report, out = restore(dst, repl, "--json", "--phase", "contents", "--tenant", "nosuch", name="repl-foreign")
+    check(rc != 0, "--phase contents --tenant <a tenant of no origin here> is an error", f"exit {rc} {out[-300:]}")
+    c, _, _ = acme_b.raw(f"/v1/objects/{x}/content")
+    check(c == 503, "acme-b still waits for its contents (the directory has none)", c)
+    repl2, rc, _, err = b.fetch("repl2", "--tenant", "acme")
+    need(rc == 0, "fetch of a replacement directory", err[-400:])
+    rc, report, out = restore(dst, repl2, "--json", "--phase", "contents", name="repl2-refused")
+    check(rc != 0 and "restore.not_pending" in out, "a directory with another export id is refused without --export-id (restore.not_pending)",
+          f"exit {rc} {out[-300:]}")
+    rc, report, out = restore(dst, repl2, "--phase", "contents", "--complete", "--export-id", exp_repl, name="repl2")
+    check(rc == 0 and [t.get("tenant") for t in report.get("tenants", [])] == ["acme-b"],
+          "with --export-id <the old id> the replacement directory is taken for acme-b", f"exit {rc} {out[-400:]}")
+    same("acme-b equals acme now (after the redactions and the purge)", snap_acme_s5, acme_b, acme_ids)
+    d = diff(snap_acme_d, acme_d.snapshot([x, q]))
+    check(not d, "the acme of the instance is untouched by the contents runs", "; ".join(d))
+
+    # ---- case 10: a blob with other bytes and a missing blob in the directory
+    cur = lambda snap, oid: snap[oid]["states"][max(snap[oid]["states"], key=int)]["content"]
+    sha_x, sha_q = cur(snap_acme_s2, x), cur(snap_acme_s2, q)
+    bad = {"x": sha_x, "q": sha_q}
+    def damaged(name):
+        d = copy_export(d_all, name)
+        os.remove(blob_file(d, sha_x))
+        with open(blob_file(d, sha_q), "r+b") as f:
+            f.write(b"other bytes")
+        return d
+    bad1 = damaged("bad1")
+    rc, report, out = restore(dst, bad1, "--phase", "rows", "--tenant", "acme", "--as", "acme=acme-bad1", name="bad1-rows")
+    check(rc == 0, "restore --phase rows from a directory with a damaged and a missing blob", f"exit {rc} {out[-300:]}")
+    t_bad1 = Tenant(dst, "acme-bad1", dst.token("acme-bad1"))
+    rc, report, out = restore(dst, bad1, "--phase", "contents", name="bad1-c1")
+    c1 = tenant_report(report).get("contents") or {}
+    probs = {p.get("objectId") for p in c1.get("problems", [])}
+    check(rc == 0 and probs == {x, q} and c1.get("loaded", 0) > 0 and c1.get("lost") == 0,
+          "phase contents loads everything else and names the damaged and the missing content, without stopping",
+          f"exit {rc} {json.dumps(c1)[:600]}")
+    codes = {k: t_bad1.raw(f"/v1/objects/{o}/content")[0] for k, o in (("x", x), ("q", q), ("y", y))}
+    check(codes == {"x": 503, "q": 503, "y": 200}, "both answer 503 content.not_restored, the others are there", codes)
+    restore_blobs(d_all, bad1, bad.values())
+    rc, report, out = restore(dst, bad1, "--phase", "contents", "--complete", name="bad1-c2")
+    c2 = tenant_report(report).get("contents") or {}
+    check(rc == 0 and c2.get("missing") == 0 and c2.get("lost") == 0, "after the directory is set right a further run loads both",
+          f"exit {rc} {json.dumps(c2)[:400]}")
+    same("acme-bad1 equals acme at S2", snap_acme_s2, t_bad1, acme_ids)
+    # the counter-check: --complete before the directory is set right
+    bad2 = damaged("bad2")
+    rc, report, out = restore(dst, bad2, "--phase", "rows", "--tenant", "acme", "--as", "acme=acme-bad2", name="bad2-rows")
+    need(rc == 0, "restore --phase rows of acme-bad2", out[-300:])
+    t_bad2 = Tenant(dst, "acme-bad2", dst.token("acme-bad2"))
+    rc, report, out = restore(dst, bad2, "--phase", "contents", "--complete", name="bad2-c")
+    tr = tenant_report(report)
+    lost_ids = {p.get("objectId") for p in (tr.get("contents") or {}).get("problems", [])}
+    check(rc == 8 and report.get("lost", 0) >= 2 and lost_ids == {x, q},
+          "--complete with a damaged and a missing blob: exit 8, the report names lost contents of both objects",
+          f"exit {rc} lost {report.get('lost')} {sorted(lost_ids)} {out[-300:]}")
+    check(x in out and q in out and sha_x not in out and sha_q not in out and sha_x in json.dumps(report),
+          "stdout names the objects but no hash; the hashes are only in the report file", out[-600:])
+    c, _, bd = t_bad2.raw(f"/v1/objects/{x}/content")
+    c2_, _, bd2 = t_bad2.raw(f"/v1/objects/{q}/content")
+    check(c == 404 and b"content.lost" in bd and c2_ == 404 and b"content.lost" in bd2,
+          "both answer 404 content.lost to an account that may read them", f"{c} {bd[:120]!r} {c2_} {bd2[:120]!r}")
+
+    # ---- case 11: a content waived in the backup, restored with a state before its purge
+    wav = src.init_tenant("wav")
+    _, tok_w = reader("bench-w", {"tenants": [wav.id]})
+    w = Drone("bench-w", tok_w, "waived", "bench-w", False, holder_pub, keygen("signing-keygen", "sign-w.key"), minio)
+    sh([SHIPPER, "init-bucket", "--config", w.config, "--target", w.target])
+    kept = wav.create("K kept", (b"kept " + os.urandom(3000), "k.bin", "application/octet-stream"))
+    w.start(src)
+    w.caught_up(src, {wav.id})
+    # contents only in a window hours away: the next content waits in the drone
+    w.stop()
+    later_h = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=6)).strftime("%H:%M")
+    end_h = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=7)).strftime("%H:%M")
+    w.binaries = {"when": "window", "window": f"{later_h}-{end_h}"}
+    w.write_config()
+    gone = wav.create("W waived", (b"waived " + os.urandom(3000), "w.bin", "application/octet-stream"))
+    snap_wav = wav.snapshot([kept, gone])
+    S_W = {t["id"]: t for t in w.tenants(src)}[wav.id]["seq"]
+    w.start(src)
+    end = time.time() + 120
+    while time.time() < end:
+        ch = ((w.status().get("cur") or {}).get("chains") or {}).get(wav.id) or {}
+        if ch.get("shipped_seq", 0) >= S_W:
+            break
+        time.sleep(1)
+    check(ch.get("shipped_seq", 0) >= S_W and ch.get("complete_seq", 0) < S_W, "the drone shipped the rows of W, its content waits",
+          json.dumps(ch)[:300])
+    st, pu = src.op("POST", "/v1/operator/purge/object", {"tenant": "wav", "id": gone, "confirm": "wav"})
+    need(st == 200, "purge W", pu)
+    w.caught_up(src, {wav.id})
+    w.stop()
+    waived_dir, rc, rep, err = w.fetch("waived_dir", "--tenant", "wav", "--until", str(S_W))
+    waived = [c for c in read_ndjson(os.path.join(waived_dir, "shipper", "contents.ndjson")) if c.get("state") == "waived"]
+    check(rc == 0 and len(waived) == 1, "fetch --until before the purge: the content of W is waived in the set",
+          f"exit {rc} {json.dumps(waived)[:300]} {err[-300:]}")
+    rc, out = verify_export(waived_dir)
+    check(rc == 0, "verify-export --complete takes a waived content", out[-400:])
+    cdr.start(dst)
+    rc, report, out = restore(dst, waived_dir, "--as", "wav=wav-r", name="waived_dir")
+    tr = tenant_report(report)
+    check(rc == 8 and tr.get("lost") == 1 and report.get("lost") == 1, "restore --phase all with a waived content: exit 8, lost 1",
+          f"exit {rc} {json.dumps(tr)[:400]} {out[-300:]}")
+    sha_w = snap_wav[gone]["states"][max(snap_wav[gone]["states"], key=int)]["content"]
+    check(gone in out and sha_w not in out, "stdout names W but not its hash", out[-400:])
+    wr = Tenant(dst, "wav-r", dst.token("wav-r"))
+    c, _, bd = wr.raw(f"/v1/objects/{gone}/content")
+    ck, _, bk = wr.raw(f"/v1/objects/{kept}/content")
+    check(c == 404 and b"content.lost" in bd and ck == 200, "W answers 404 content.lost, the other content is there",
+          f"{c} {bd[:120]!r} {ck}")
+    rows = {t["id"]: t for t in cdr.tenants(dst)}
+    # the kernel leaves contentsPending out while it is false
+    check(wr.id in rows and not rows[wr.id].get("contentsPending"), "no marker stays (contentsPending is not set)", rows.get(wr.id))
+    def unavailable():
+        return [a_ for a_ in (cdr.status().get("alerts") or {}).values() if "content_unavailable" in json.dumps(a_) and gone in json.dumps(a_)]
+    end, al = time.time() + 120, []
+    while time.time() < end and not al:
+        al = unavailable()
+        time.sleep(1)
+    check(al, "the restore target's drone raises backup.content_unavailable for W", json.dumps(cdr.status().get("alerts"))[:600])
+    st, pu = dst.op("POST", "/v1/operator/purge/object", {"tenant": "wav-r", "id": gone, "confirm": "wav-r"})
+    need(st == 200, "purge W on the restore target", pu)
+    stc = cdr.caught_up(dst, {wr.id}, timeout=180)
+    check(not unavailable(), "after the purge the alert ends and wav-r is complete", json.dumps(stc.get("alerts"))[:400])
+    cdr.stop()
+
+    optional("MinIO behind TLS", tls_case, src, ops, beta, reader, holder_pub, minio)
+    if DRONE:
+        optional("the drone image", drone_image_case, src, ops, beta, reader)
+    if LARGE:
+        optional("a large content", large_case, src, dst, reader, holder_pub, minio)
 
 
 def run():
@@ -936,6 +1534,9 @@ def run():
         traceback.print_exc()
         RESULTS.append(("unexpected error (traceback above)", False, ""))
     finally:
+        # a second signal must not break off the cleaning up
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
         try:
             for d in os.listdir(WORK):
                 lp = os.path.join(WORK, d, "run.log")
