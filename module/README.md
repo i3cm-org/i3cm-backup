@@ -65,7 +65,7 @@ All rights act at the module's room `backup`.
 | `backup:admin` | the tenant administrator (in the operator tenant: the operator) | read, create, change, delete `backup:Target` and `backup:Holder`; read and delete `tasks:Task` |
 | `backup:instanceAdmin` | the operator, in the operator tenant | `backup:admin`, and read `backup:Run` (the page "Backup") |
 | `backup:owner` | the responsible role ("backup owner") | read targets, holders and records; read and write `tasks:Task` |
-| `backup:drone` | the shipper drone's account, in the operator tenant only, beside `base:backupReader` | read `backup:Target` and `backup:Holder`; create and delete `backup:Run`; read, create, write, delete `tasks:Task` |
+| `backup:drone` | the shipper drone's account, in the operator tenant only, beside `base:backupReader` | read `backup:Target` and `backup:Holder`; read, create and delete `backup:Run` (the retention lists them); read, create, write, delete `tasks:Task` |
 
 Detaching a part type needs `delete` on it, so the drone holds `delete` on `tasks:Task`. Profiles
 carry no conditions: the drone could delete any task in the room `backup`, not only those it
@@ -86,6 +86,12 @@ a target stays unreachable after the retries, a new set has no holder), the dron
 part type `tasks:Task` to the `backup:Target` with `role: "backup:owner"`, `status: "open"` and the
 message in `subject`, and detaches it once the cause is gone. Whoever holds `backup:owner` finds it
 in the views of the module `tasks`.
+
+A kernel before 0.12.9 bundles `tasks` 0.6, which has no attribute `role` (`attribute.unknown`),
+and with `tasks` 0.7 reserves the role for the module's own carrier (`tasks.role_reserved`). The
+drone then attaches the task without a role while it runs and logs this once; such a task is
+found in the target's room, not by the role. Unreachable after the retries means: no write to
+the target succeeded for `alerts.warn`.
 
 ## The page "Backup"
 

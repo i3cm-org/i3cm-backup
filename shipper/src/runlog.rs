@@ -38,26 +38,35 @@ pub const DELETE_BATCH: usize = 100;
 const DETAIL_MAX: usize = 1000;
 
 /// Whether a transaction (its lines as the kernel delivered them) only created, changed or
-/// deleted records of runs: every object it changed (`object_change`) carries `backup:Run` in its
-/// rows of `object_type`. A transaction that changed no object is not one.
+/// deleted records of runs: its rows are only of the tables of objects (`object`,
+/// `object_change`, `object_state`, `object_room`, `object_type`) and of the type table of
+/// `backup:Run`, and every object they name is shown a record by a row of `object_type`
+/// (`backup:Run`) or of that type table. A transaction that names no object is not one.
 pub fn only_run_records(lines: &[String]) -> bool {
-    let mut changed = BTreeSet::new();
+    let mut touched = BTreeSet::new();
     let mut runs = BTreeSet::new();
+    let table = format!("t_{}", objects::RUN.replace(':', "_").to_ascii_lowercase());
     for l in lines {
-        let change = l.contains("\"table\":\"object_change\"");
-        let types = l.contains("\"table\":\"object_type\"");
-        if !change && !types {
-            continue;
-        }
         let Ok(v) = serde_json::from_str::<Value>(l) else { return false };
-        let Some(id) = v["row"]["objectId"].as_str() else { continue };
-        if change {
-            changed.insert(id.to_string());
-        } else if v["row"]["typeName"] == objects::RUN {
+        // the head of the transaction names no table
+        let Some(t) = v["table"].as_str() else { continue };
+        let row = &v["row"];
+        let id = match t {
+            "object" => row["id"].as_str(),
+            "object_change" | "object_state" | "object_room" | "object_type" => row["objectId"].as_str(),
+            t if t == table => row["objectId"].as_str(),
+            // any other table (another type, references, contents, texts, module state)
+            _ => return false,
+        };
+        let Some(id) = id else { return false };
+        if t == table || (t == "object_type" && row["typeName"] == objects::RUN) {
             runs.insert(id.to_string());
+        } else if t == "object_type" {
+            return false;
         }
+        touched.insert(id.to_string());
     }
-    !changed.is_empty() && changed.is_subset(&runs)
+    !touched.is_empty() && touched.is_subset(&runs)
 }
 
 /// What the last record said of a tenant.
@@ -302,33 +311,21 @@ pub fn to_delete(found: &[Found], newer_full: &BTreeSet<String>) -> Vec<String> 
 /// the number deleted.
 pub async fn retention(objects: &Objects, drone: &str, retention: Duration, now: DateTime<Utc>) -> Result<usize, ApiError> {
     let cut = now - chrono::Duration::from_std(retention).unwrap_or_default();
-    let mine = format!("drone = {}", objects::literal(drone));
-    let q = format!("where={}&attr=at&to={}", objects::enc(&mine), objects::enc(&objects::time(cut)));
+    // the simple filter on `at`; the drone is checked on the objects read. The drone needs `read`
+    // on `backup:Run` (the profile `backup:drone`): without it the list is empty
+    let q = format!("attr=at&to={}", objects::enc(&objects::time(cut)));
     let (ids, _) = objects.list(objects::RUN, &q, RETENTION_MAX).await?;
     if ids.is_empty() {
         return Ok(0);
     }
-    let mut found = vec![];
-    for o in objects.batch(&ids).await? {
-        let Some(a) = objects::part(&o, objects::RUN) else { continue };
-        // only the drone's own, whatever the list said
-        if a["drone"].as_str() != Some(drone) {
-            continue;
-        }
-        found.push(Found {
-            id: o["id"].as_str().unwrap_or_default().to_string(),
-            target: a["target"].as_str().unwrap_or_default().to_string(),
-            at: a["at"].as_str().unwrap_or_default().to_string(),
-            full: a["full"] == true,
-        });
-    }
+    let found = runs_of(objects, &ids, drone).await?;
     let mut newer_full = BTreeSet::new();
     let targets: BTreeSet<String> = found.iter().filter(|f| f.full).map(|f| f.target.clone()).collect();
     for t in targets {
         let w = format!("drone = {} and target = {} and full = true", objects::literal(drone), objects::literal(&t));
-        let q = format!("where={}&attr=at&from={}", objects::enc(&w), objects::enc(&objects::time(cut)));
-        let (newer, _) = objects.list(objects::RUN, &q, 1).await?;
-        if !newer.is_empty() {
+        let (full, _) = objects.list(objects::RUN, &format!("where={}", objects::enc(&w)), FULL_MAX).await?;
+        let newer = runs_of(objects, &full, drone).await?.iter().any(|f| f.target == t && at_of(&f.at).is_some_and(|a| a > cut));
+        if newer {
             newer_full.insert(t);
         }
     }
@@ -339,6 +336,31 @@ pub async fn retention(objects: &Objects, drone: &str, retention: Duration, now:
         n += chunk.len();
     }
     Ok(n)
+}
+
+/// The most full records of one target read to find one after the cut-off.
+const FULL_MAX: usize = 1000;
+
+fn at_of(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
+}
+
+/// The drone's own records among `ids`.
+async fn runs_of(objects: &Objects, ids: &[String], drone: &str) -> Result<Vec<Found>, ApiError> {
+    let mut found = vec![];
+    for o in objects.batch(ids).await? {
+        let Some(a) = objects::part(&o, objects::RUN) else { continue };
+        if a["drone"].as_str() != Some(drone) {
+            continue;
+        }
+        found.push(Found {
+            id: o["id"].as_str().unwrap_or_default().to_string(),
+            target: a["target"].as_str().unwrap_or_default().to_string(),
+            at: a["at"].as_str().unwrap_or_default().to_string(),
+            full: a["full"] == true,
+        });
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -394,6 +416,20 @@ mod tests {
             ]
         };
         assert!(only_run_records(&run("a")));
+        // as the kernel writes a create: no row of object_change, a head without a table
+        let id = "e8b78f0c";
+        let created = vec![
+            r#"{"seq":34,"txn":{"id":62,"seq":34}}"#.to_string(),
+            format!(r#"{{"seq":34,"table":"object","op":"object","row":{{"id": "{id}", "createdTxn": 62}}}}"#),
+            format!(r#"{{"seq":34,"table":"object_state","op":"opened","row":{{"objectId": "{id}", "validFrom": 62}}}}"#),
+            format!(r#"{{"seq":34,"table":"object_type","op":"opened","row":{{"objectId": "{id}", "typeName": "backup:Run"}}}}"#),
+            format!(r#"{{"seq":34,"table":"t_backup_run","op":"opened","row":{{"objectId": "{id}", "full": true}}}}"#),
+            format!(r#"{{"seq":34,"table":"object_room","op":"opened","row":{{"objectId": "{id}", "roomId": "r"}}}}"#),
+        ];
+        assert!(only_run_records(&created));
+        let mut with_link = created.clone();
+        with_link.push(r#"{"seq":34,"table":"r_x_y","op":"opened","row":{"id": "l"}}"#.into());
+        assert!(!only_run_records(&with_link));
         // a deletion closes and opens its type rows
         let mut del = run("a");
         del.push(r#"{"seq":5,"table":"object_type","op":"closed","row":{"objectId":"a","typeName":"backup:Run","validFrom":3}}"#.into());

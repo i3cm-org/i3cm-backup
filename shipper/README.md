@@ -189,6 +189,8 @@ part_size = "16MiB"                # 5 MiB to 1 GiB
 buffer_budget = "128MiB"
 trusted_heads_keys = []            # replicate, watch, fetch, sets
 trusted_ack_keys = []              # acknowledgements of replicas
+run_interval = "5m"                # drone with the module backup: records of runs at most this often (10s to 1d)
+run_retention = "30d"              # drone with the module backup: own records kept this long (1m to 3650d)
 
 [alerts]
 webhook = "https://alerts.example.org/hook"
@@ -309,6 +311,51 @@ Started with `--token-file` and without `--config` (the fixed command of a deplo
   system, the CA roots at `/etc/ssl/certs/ca-certificates.crt`; no shell. The manifest of the
   kind of drone is `drone-manifest.json`.
 
+### Drone with the module `backup`
+
+When the module `backup` is installed (the operator tenant has a room `backup`), the drone reads
+its targets from objects instead of the settings, every 60 s with the rest of its configuration.
+
+- **Targets and holders:** each `backup:Target` in the room `backup` is a target; its holders are
+  the `backup:Holder` objects at its end `holders` (their `recipient`). The object maps to the
+  file form: `encrypt = !plaintext`, `s3.path_style = !virtualHost`, `policy` is the JSON text of
+  `[target.policy]`; the profile fills what it leaves out. The drone needs the profile
+  `backup:drone` to read them (besides the right to read the change streams).
+- **Precedence:** with the module, the objects rule. Instance targets in the settings are ignored,
+  with a hint in the log and in `status`; tenant targets and replicas of the settings stay. A
+  replica whose `via` target is gone is left out. Without the module (no room `backup`, or the
+  type unknown) the settings rule as before.
+- **Checks the kernel cannot make**, by the drone: the name (`[a-z0-9-]`, at most 40 characters,
+  unique), `https://<host>` on port 443, `scope = "instance"` only (the operator tenant backs up
+  the instance), `tenants` only with `scope = "instance"`, a prefix only here, the policy limits
+  (`flush.max_bytes` 1 MiB to 64 MiB and at most `buffer_budget`, `flush.max_age` 10 s to 1 h,
+  `lock.days` 7 to 400, `set.max_age` at least 1 d), at least one holder when encrypted, and at
+  most 5 targets (the oldest by creation win). An object that fails makes only its own target
+  `backup.config_invalid`; the others run. A target without keys in `s3-credentials` is
+  `backup.target_not_ready` as before.
+- **Unreadable objects:** when the object API cannot be reached the configuration in effect stays.
+  When no target is readable the drone notes that it may lack the profile `backup:drone`.
+- **Records of runs:** the drone writes a `backup:Run` per target into the room `backup` when
+  the state advanced (a tenant's shipped or complete `seq`, a new set, a sealed set) at most every
+  `run_interval`, and at once when the alerts of the target changed, unless the last such record
+  is younger than `run_interval`. A record names the tenants that changed (`name`, `shippedSeq`,
+  `completeSeq`, `shippedAt`, `headSeq`, `headAt`, `redacted`, `purged`), its alerts, events and
+  hints. At least every 24 h a record is `full: true` with every tenant of the scope. Transactions
+  of the operator tenant that only wrote records of runs count as no progress, so records beget
+  no records. The drone deletes its own records older than `run_retention`, never the newest full
+  record of a target. `/data/state/runlog.json` remembers what was last recorded.
+- **Tasks:** when a person must act, the drone attaches the part type `tasks:Task` to the
+  `backup:Target` (`subject` says what, `status: open`, `origin: backup`, `role: backup:owner`):
+  the object is invalid (a new set without a holder included), the target is not ready, or the
+  target cannot be written to for `alerts.warn`. When the cause is gone the drone detaches it,
+  after ending the links at the task's ends (assignees, parent and the others). Where the kernel
+  or `tasks` refuses the role (`attribute.unknown` for `role`, `tasks.role_reserved`,
+  `tasks.role_invalid`), the drone attaches without it while it runs and logs that once. An
+  attach after a detach starts afresh. A task the drone did not attach is left alone.
+- **Tenant targets** from the change streams of the tenants (a `backup:Target` with
+  `scope = "tenant"` in a tenant's own room `backup`) are not read yet; such targets come from
+  the settings as before.
+
 ## 7. What lies on a target
 
 Below `s3.prefix`; `<p>` is a chain's pseudonym in the set (the chain of tenant `<id>` is
@@ -354,6 +401,7 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 | `backup.snapshot_complete` | (info) a snapshot set is sealed |
 | `backup.config_invalid` | (drone) the configuration or a secret cannot be read or is not allowed; the one in effect stays. Also while a `/data/config.toml` lies on the volume |
 | `backup.target_not_ready` | (drone) a target has no matching keys in `s3-credentials`; the other targets run |
+| `backup.config_invalid` per target | (drone with the module `backup`) a `backup:Target` object fails a check; the other targets run |
 | `backup.target_dead` | (`watch`, `replicate`) no head state for `dead`; not for sealed sets or sets whose chains are all closed |
 | `backup.set_invalid`, `backup.set_without_heads`, `backup.heads_invalid`, `backup.heads_rollback` | (`replicate`, `watch`) a descriptor or head state does not verify, two sets run at once, a set has no head state |
 | `backup.replica_behind`, `backup.replica_error` | (`replicate`) |

@@ -29,6 +29,7 @@ import time
 import traceback
 import uuid
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 
@@ -66,6 +67,7 @@ LARGE_MIB = int(os.environ.get("BENCH_LARGE_MIB", "256"))
 RSS_MAX_MIB = int(os.environ.get("BENCH_RSS_MAX_MIB", "256"))
 DRONE_IMAGE = os.environ.get("BENCH_DRONE_IMAGE", "")
 DRONE = os.environ.get("BENCH_DRONE", "1") == "1"
+MODULE = os.environ.get("BENCH_MODULE", "1") == "1"
 
 RESULTS = []  # (name, ok, detail)
 PROCS = []
@@ -230,9 +232,10 @@ def sha(b):
 class Kernel:
     """A kernel server on its own database, with its volumes."""
 
-    def __init__(self, name, db):
+    def __init__(self, name, db, env=None):
         self.name = name
         self.db = db
+        self.env = env  # a further env file (switches of the instance)
         self.container = f"{PFX}-{name}"
         self.modules = volume(f"{name}-modules")
         self.data = volume(f"{name}-data")
@@ -242,7 +245,7 @@ class Kernel:
         return ["--network", NET, "--label", LABEL, "--read-only", "--cap-drop=ALL", "--security-opt", "no-new-privileges",
                 "--user", "10001:10001", "--tmpfs", "/tmp", "-v", f"{self.modules}:/var/lib/i3cm/modules",
                 "-v", f"{self.data}:/var/lib/i3cm/data", "-v", f"{SECRETS}:/run/bench:ro",
-                "-e", f"I3CM_DATABASE_URL_FILE=/run/bench/db-{self.name}"]
+                "-e", f"I3CM_DATABASE_URL_FILE=/run/bench/db-{self.name}", *(["--env-file", self.env] if self.env else [])]
 
     def start(self):
         docker("run", "-d", "--name", self.container, *self.common(), "--env-file", OP_ENV,
@@ -267,6 +270,9 @@ class Kernel:
             raise Fatal(f"kernel {self.name} did not start: {logs.stdout[-2000:]}{logs.stderr[-2000:]}")
         st, _, b = http("GET", self.base + "/v1/version")
         log(f"kernel {self.name} at {self.base}: {js(b).get('version')}")
+
+    def stop(self):
+        docker("rm", "-f", self.container, check_rc=False, quiet=True)
 
     def running(self):
         return docker("inspect", "-f", "{{.State.Running}}", self.container, check_rc=False, quiet=True).stdout.strip() == "true"
@@ -937,6 +943,252 @@ def drone_image_case(src, ops, beta, reader):
     check(rc == 0 and rep.get("ok"), "fetch reads the drone container's set back, trusting the key it logged", f"exit {rc} {err[-400:]}")
 
 
+# ---------------------------------------------------------------- the module backup
+
+
+def module_package():
+    """The package of module/ as module/check.sh packs it (unsigned): its directory and file name."""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    p = sh(["sh", os.path.join(root, "module", "check.sh")], check_rc=False, quiet=True)
+    need(p.returncode == 0, "module/check.sh packs the module backup", (p.stdout + p.stderr)[-1500:])
+    dist = os.path.join(root, "module", ".out", "dist")
+    pkgs = [f for f in os.listdir(dist) if f.startswith("backup-") and f.endswith(".tar.gz")]
+    need(len(pkgs) == 1, "one package of the module backup", pkgs)
+    return dist, pkgs[0]
+
+
+def module_case(holder_pub):
+    """The drone image with the module backup on a kernel of its own (development with unsigned
+    packages): targets and holders from objects, records of runs, their retention, a task on a
+    target that is not ready, and the page's list queries against the real kernel."""
+    if TLS is None:
+        check(False, "the module case needs MinIO behind TLS")
+        return
+    certs, ca = TLS
+    image = drone_image()
+    dist, pkg = module_package()
+    docker("exec", f"{PFX}-pg", "psql", "-U", "postgres", "-c", "CREATE DATABASE mod")
+    k = Kernel("mod", "mod", env=env_file("mod.env", {"I3CM_ALLOW_DEVELOPMENT": "true", "I3CM_ALLOW_UNSIGNED_PACKAGES": "true"}))
+    k.start()
+    ops = k.init_tenant("ops", operator=True)
+    acme = k.init_tenant("acme")
+    k.stop()
+    p = k.cli("module", "install", f"/pkg/{pkg}", extra=["-v", f"{dist}:/pkg:ro"], check_rc=False)
+    need(p.returncode == 0, "i3cm-server module install of the unsigned package", (p.stdout + p.stderr)[-800:])
+    k.start()
+    ops = Tenant(k, "ops", k.token("ops"))
+    st, r = ops.api("POST", "/v1/modules/backup/activate")
+    need(st in (200, 201), "activate the module backup in the operator tenant", r)
+    st, rooms = ops.api("GET", "/v1/rooms")
+    need(st == 200 and "backup" in rooms, "the room backup exists", rooms)
+    room = rooms["backup"]
+    st, me = ops.api("GET", "/v1/me")
+    admin_id = (me.get("account") or {}).get("id") or me.get("id") or (me.get("_account") or {}).get("id")
+    st, a = ops.api("POST", "/v1/assignments", {"profile": "backup:instanceAdmin", "carrier": admin_id})
+    need(st in (200, 201), "assign backup:instanceAdmin to the operator's admin", {"me": me, "r": a})
+    # a person with backup:owner
+    r = ops.order([{"op": "create", "ref": "p", "types": {"base:Person": {"lastName": "Owner"}, "base:PersonAccount": {"login": "owner1"}}}],
+                  "a person owner1")
+    owner_id = r["created"]["p"]
+    st, a = ops.api("POST", "/v1/assignments", {"profile": "backup:owner", "carrier": owner_id})
+    need(st in (200, 201), "assign backup:owner to owner1", a)
+    owner = Tenant(k, "ops", k.token("ops", "owner1"))
+    # the drone: base:backupReader and backup:drone, scope ops and acme
+    st, d = ops.api("POST", "/v1/drones", {"name": "bench-m", "profiles": ["base:backupReader", "backup:drone"], "ttl": 30})
+    need(st in (200, 201), "drone account with base:backupReader and backup:drone", d)
+    did = d.get("id") or d.get("drone", {}).get("id")
+    tok = d["token"]["token"] if isinstance(d.get("token"), dict) else d["token"]
+    st, sc = k.op("PUT", f"/v1/operator/backup-scopes/{did}", {"tenants": [ops.id, acme.id]})
+    need(st == 200, "scope of the module's drone", sc)
+    # holder and targets as objects, by the operator
+    endpoint = f"https://{TLS_NAME}"
+    policy = json.dumps({"flush": {"max_age": "10s"}, "lock": {"days": 7}})
+    r = ops.order([
+        {"op": "create", "ref": "h", "room": room, "types": {"backup:Holder": {"name": "bench holder", "recipient": holder_pub}}},
+        {"op": "create", "ref": "t", "room": room, "types": {"backup:Target": {
+            "name": "mods", "scope": "instance", "endpoint": endpoint, "bucket": "bench-m", "prefix": "i3cm/m1/",
+            "location": "bench", "policy": policy}}},
+        {"op": "create", "ref": "u", "room": room, "types": {"backup:Target": {
+            "name": "modlate", "scope": "instance", "endpoint": endpoint, "bucket": "bench-m", "prefix": "i3cm/m2/",
+            "plaintext": True, "location": "bench", "policy": policy}}},
+        {"op": "link", "reference": "backup:Target.holders", "from": "t", "to": "h"},
+    ], "create a holder and two targets in the room backup")
+    t_mods, t_late = r["created"]["t"], r["created"]["u"]
+    # settings with a target of their own: ignored while the module is there
+    settings = {
+        "instance": "bench", "heads_interval": "1s", "poll_interval": "2s", "max_rows": 40, "run_interval": "10s",
+        "run_retention": "1m", "alerts": {"warn": "1h", "alarm": "24h", "dead": "15m"},
+        "target": [{"name": "fromsettings", "encrypt": False, "s3": {"endpoint": endpoint, "bucket": "bench-m"}}],
+    }
+    ops.order([{"op": "attach", "id": did, "type": "base:DroneConfig", "values": {"pollSeconds": 60}},
+               {"op": "text", "id": did, "textType": "base:settings", "content": json.dumps(settings)}],
+              "attach base:DroneConfig to the module's drone")
+    with open(os.path.join(WORK, "secrets", "minio-user")) as f:
+        mu = f.read()
+    with open(os.path.join(WORK, "secrets", "minio-password")) as f:
+        mp = f.read()
+    host = Drone("bench-m-host", tok, "mods", "bench-m", False, None, keygen("signing-keygen", "sign-mh.key"), None, ca_file=ca)
+    host.endpoint = f"https://localhost:{port_of(f'{PFX}-minio-tls', 443)}"
+    host.write_config()
+    p = sh([SHIPPER, "init-bucket", "--config", host.config, "--target", "mods"], check_rc=False)
+    need(p.returncode == 0, "bucket of the module's drone", p.stderr[-400:])
+    with open(ca) as f:
+        ca_pem = f.read()
+    keys = {"access_key": mu, "secret_key": mp}
+    vol = volume("mod-secrets")
+    # modlate has no keys yet: not ready
+    for name, value in (("token", tok), ("secret.s3-credentials", json.dumps({"mods": keys, "fromsettings": keys})),
+                        ("secret.ca-bundle", ca_pem), ("secret.webhook", "")):
+        put_secret(name, value, 10001, vol=vol)
+    data = volume("mod-data")
+    kern = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", k.container).stdout.strip()
+    name = f"{PFX}-mod-drone"
+    docker("run", "-d", "--name", name, "--label", LABEL, "--network", NET, "--add-host", f"kern:{kern}", "--read-only",
+           "--user", "10001:10001", "--cap-drop=ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,size=8m",
+           "-v", f"{data}:/data", "-v", f"{vol}:/run/secrets:ro", image,
+           "/i3cm/i3cm-drone", "--server", "http://kern:8480", "--token-file", "/run/secrets/token")
+
+    def status():
+        p = docker("exec", name, "/i3cm/i3cm-drone", "status", check_rc=False, quiet=True)
+        return json.loads(p.stdout) if p.returncode == 0 and p.stdout.strip() else {}
+
+    def logs():
+        p = docker("logs", "--tail", "60", name, check_rc=False)
+        return (p.stdout + p.stderr)[-2500:]
+
+    def ids(who, query, limit=1000):
+        st, r = who.api("GET", f"/v1/types/backup:Run/objects?{query}&limit={limit}")
+        need(st == 200, f"list backup:Run ?{query}", r)
+        return [x["id"] for x in r]
+
+    def objects(who, idl):
+        out = []
+        for i in range(0, len(idl), 200):
+            st, r = who.api("POST", "/v1/objects/batch", {"ids": idl[i:i + 200]})
+            need(st == 200, "batch read", r)
+            out += r["objects"]
+        return out
+
+    def attrs(o, ty):
+        return next((p_["attributes"] for p_ in o.get("parts", []) if p_["type"] == ty), None)
+
+    def runs():
+        return [dict(attrs(o, "backup:Run"), _id=o["id"], _created=o.get("created_at")) for o in objects(ops, ids(ops, "attr=at"))]
+
+    def wait(f, what, timeout=150):
+        end, v = time.time() + timeout, None
+        while time.time() < end:
+            v = f()
+            if v:
+                return v
+            if docker("inspect", "-f", "{{.State.Running}}", name, check_rc=False, quiet=True).stdout.strip() != "true":
+                break
+            time.sleep(3)
+        check(False, what, f"{json.dumps(v)[:600] if v is not None else ''} {logs()}")
+        return None
+
+    # targets from the objects, the settings' target ignored with a hint
+    stv = wait(lambda: (lambda s_: s_ if s_.get("targets") == ["mods"] else None)(status()), "the drone takes its targets from the objects (mods)")
+    if stv:
+        check(True, "the drone takes its targets from the objects (mods)")
+        hints = json.dumps((stv.get("module") or {}).get("hints"))
+        check("fromsettings" in hints and "ignored" in hints, "the target of the settings is ignored with a hint", hints[:400])
+        check("modlate" in json.dumps(stv.get("not_ready") or stv), "modlate without keys is not ready", json.dumps(stv)[:600])
+    # a full record with the fields of the type
+    full = wait(lambda: [r_ for r_ in runs() if r_.get("target") == "mods" and r_.get("full")], "a full record of mods")
+    if full:
+        r0 = full[0]
+        log(f"the first full record of mods: {json.dumps(r0)[:900]}")
+    # a record after shipping: the tenants with every field (shippedAt once complete up to shippedSeq)
+    shipped = wait(lambda: [r_ for r_ in runs() if r_.get("target") == "mods" and any(
+        t_.get("tenant") == acme.id and t_.get("shippedSeq", 0) > 0 and t_.get("shippedAt") for t_ in r_.get("tenants") or [])],
+        "a record of mods after shipping acme")
+    if full and shipped:
+        r0 = dict(full[0], tenants=shipped[0]["tenants"])
+        ten = {t_["tenant"]: t_ for t_ in r0.get("tenants") or []}
+        a_ = ten.get(acme.id) or {}
+        check(r0.get("drone") == "bench-m" and r0.get("set") and r0.get("setStartedAt") and ops.id in ten and acme.id in ten
+              and a_.get("name") == "acme" and all(k_ in a_ for k_ in ("shippedSeq", "completeSeq", "shippedAt", "headSeq", "headAt", "redacted", "purged")),
+              "the full record names drone, set and every tenant of the scope; a later record gives every field", json.dumps(r0)[:800])
+    # the task on the target that is not ready
+    def task_of(tid):
+        o = objects(ops, [tid])
+        return attrs(o[0], "tasks:Task") if o else None
+    task = wait(lambda: task_of(t_late), "a task is attached to modlate (not ready)")
+    if task:
+        check(task.get("status") == "open" and "not ready" in (task.get("subject") or ""), "the task is open and says why",
+              json.dumps(task))
+        log(f"task on modlate: {json.dumps(task)}; role {'set' if task.get('role') else 'not set (fallback)'}")
+        check("without a role" in logs() or task.get("role") == "backup:owner", "the role or the fallback without it, logged",
+              logs()[-600:])
+    # progress in acme: further records that are not full
+    for i in range(3):
+        acme_t = Tenant(k, "acme", k.token("acme"))
+        acme_t.create(f"module bench {i}")
+        time.sleep(12)
+    later = wait(lambda: [r_ for r_ in runs() if r_.get("target") == "mods" and not r_.get("full")], "records that are not full follow progress")
+    # the page's list queries
+    st, r = ops.api("GET", "/v1/types/backup:Run/objects?where=" + urllib.parse.quote("full = true") + "&limit=500")
+    check(st == 200 and full and any(x["id"] == full[0]["_id"] for x in r), "where=full = true finds the full record", json.dumps(r)[:300])
+    all_ids = ids(ops, "attr=at")
+    start = "2000-01-01T00:00:00Z"
+    q = "attr=at&desc=true&from=" + urllib.parse.quote(start)
+    st, p1 = ops.api("GET", f"/v1/types/backup:Run/objects?{q}&limit=2")
+    st2, p2 = ops.api("GET", f"/v1/types/backup:Run/objects?{q}&limit=1000&after={p1[-1]['id'] if p1 else ''}")
+    paged = [x["id"] for x in p1 + (p2 if st2 == 200 else [])]
+    at = {r_["_id"]: r_.get("at") for r_ in runs()}
+    ordered = [at.get(i) for i in paged]
+    check(st == 200 and st2 == 200 and sorted(paged) == sorted(set(paged)) and set(paged) == set(all_ids)
+          and ordered == sorted(ordered, reverse=True),
+          "attr=at&from=…&desc=true pages with after, newest first, every record once",
+          f"{st} {st2} {len(paged)} of {len(all_ids)} {ordered[:6]}")
+    if full:
+        st, r = ops.api("DELETE", f"/v1/objects/{full[0]['_id']}?dry_run=true")
+        check(st == 200, "DELETE ?dry_run=true of a record: the operator (backup:instanceAdmin) may", json.dumps(r)[:300])
+        st, r = owner.api("DELETE", f"/v1/objects/{full[0]['_id']}?dry_run=true")
+        log(f"DELETE ?dry_run=true of a record by backup:owner: {st} {json.dumps(r)[:200]}")
+        check(st in (403, 404), "DELETE ?dry_run=true of a record: backup:owner may not", f"{st} {json.dumps(r)[:300]}")
+    # does a detach need delete on tasks:Task? backup:owner may read and write tasks, not delete them
+    if task:
+        st, r = owner.api("POST", "/v1/orders", {"ops": [{"op": "detach", "id": t_late, "type": "tasks:Task"}], "dry_run": True})
+        log(f"detach of tasks:Task by backup:owner (dry run): {st} {json.dumps(r)[:300]}")
+        check(st in (403, 404, 422) and "rights.denied" in json.dumps(r) and '"delete"' in json.dumps(r), "a detach needs delete on tasks:Task (backup:owner is refused)",
+              f"{st} {json.dumps(r)[:300]}")
+    # the fix: keys for modlate; the target runs, the task is detached
+    put_secret("secret.s3-credentials", json.dumps({"mods": keys, "modlate": keys, "fromsettings": keys}), 10001, vol=vol)
+    gone = wait(lambda: "modlate" in (status().get("targets") or []) and task_of(t_late) is None, "after the fix modlate runs and its task is detached", 200)
+    if gone:
+        check(True, "after the fix modlate runs and its task is detached")
+    # retention: records older than run_retention (1 min) go, the newest full one of a target stays
+    if later and full:
+        old = {r_["_id"] for r_ in later}
+        left = wait(lambda: (lambda now_: now_ if not (old & {r_["_id"] for r_ in now_}) else None)(runs()),
+                    "records older than run_retention are deleted", 200)
+        p_ = docker("logs", name, check_rc=False)
+        log("retention in the drone's log: " + " | ".join(l_ for l_ in (p_.stdout + p_.stderr).splitlines() if "retention" in l_)[-1500:])
+        if left:
+            check(True, "records older than run_retention are deleted")
+            check(any(r_["_id"] == full[0]["_id"] for r_ in left), "the newest full record of mods stays",
+                  json.dumps([(r_["target"], r_["full"], r_["at"]) for r_ in left])[:600])
+    # what a transaction that wrote one record of a run looks like in the change stream
+    st_, _, b_ = http("GET", f"{k.base}/v1/backup/tenants/{ops.id}/changes?after=0&maxRows=100000", tok)
+    lines_ = b_.decode(errors="replace").splitlines()
+    rid = (full or [{}])[0].get("_id", "")
+    seqs = {json.loads(l_).get("seq") for l_ in lines_ if rid and rid in l_ and l_.startswith("{")}
+    log("change lines of the transaction of the first record: " + " ".join(l_ for l_ in lines_ if any(f'"seq":{q_}' in l_.replace(" ", "") for q_ in seqs))[:3000])
+    if later:
+        did_ = later[0]["_id"]
+        lines_ = http("GET", f"{k.base}/v1/backup/tenants/{ops.id}/changes?after=0&maxRows=100000", tok)[2].decode(errors="replace").splitlines()
+        log("change lines naming a deleted record: " + " ".join(l_ for l_ in lines_ if did_ in l_)[-3000:])
+    # deletions and records beget no records: the count settles
+    n1 = len(runs())
+    time.sleep(45)
+    n2 = len(runs())
+    check(n2 <= n1 + 2, "records of runs and their deletion beget no records", f"{n1} then {n2}")
+    docker("stop", "-t", "30", name, check_rc=False, timeout=90)
+    k.stop()
+
+
 # ---------------------------------------------------------------- a large content
 
 
@@ -1580,6 +1832,8 @@ def main():
     optional("MinIO behind TLS", tls_case, src, ops, beta, reader, holder_pub, minio)
     if DRONE:
         optional("the drone image", drone_image_case, src, ops, beta, reader)
+    if MODULE:
+        optional("the module backup", module_case, holder_pub)
     if LARGE:
         optional("a large content", large_case, src, dst, reader, holder_pub, minio)
 

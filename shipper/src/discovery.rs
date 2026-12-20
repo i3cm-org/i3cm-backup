@@ -207,7 +207,10 @@ pub async fn read(objects: &Objects, buffer_budget: u64) -> Result<Option<(Modul
             continue;
         }
         state.targets.insert(key.clone(), TargetObject { id: id.clone(), task });
-        if !o["rooms"].as_array().is_some_and(|r| r.iter().any(|x| x.as_str() == Some(room.as_str()))) {
+        // `rooms` names only the rooms the reader may read; the drone's profile gives rights on
+        // the module's types, not on the room itself, so an empty list cannot be checked
+        let rooms: Vec<&str> = o["rooms"].as_array().map(|r| r.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+        if !rooms.is_empty() && !rooms.contains(&room.as_str()) {
             state
                 .invalid
                 .insert(key, "the object does not lie in the room backup; the drone reads targets there only".into());

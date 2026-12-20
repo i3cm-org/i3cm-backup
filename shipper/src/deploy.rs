@@ -494,10 +494,12 @@ impl Runner {
             Ok(mut loaded) => {
                 self.waiting = false;
                 if let Some(m) = loaded.module.take() {
-                    for h in &m.hints {
+                    // logged when they change, not at every reading
+                    let before = self.module.as_ref();
+                    for h in m.hints.iter().filter(|h| !before.is_some_and(|b| b.hints.contains(h))) {
                         tracing::warn!("{h}");
                     }
-                    for (t, why) in &m.invalid {
+                    for (t, why) in m.invalid.iter().filter(|(t, w)| before.and_then(|b| b.invalid.get(*t)) != Some(*w)) {
                         tracing::warn!(target = %t, "backup.config_invalid: {why}");
                     }
                     self.module = Some(m);

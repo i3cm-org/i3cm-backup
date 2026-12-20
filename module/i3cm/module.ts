@@ -44,13 +44,14 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read", "write"], types: ["tasks:Task"], room: "backup" } ] },
   /** Only for the account of the shipper drone, assigned in the operator tenant beside
    *  `base:backupReader`: reads targets and holders; creates the records of its runs in the room
-   *  `backup` and deletes them after its retention time; attaches, updates and detaches the task
+   *  `backup`, reads them (a list without `read` is empty) and deletes them after its retention
+   *  time; attaches, updates and detaches the task
    *  on a target. Detaching a type needs `delete` on it, so the drone may delete any
    *  `tasks:Task` in the room `backup` (profiles carry no conditions). No change or deletion of
    *  targets or holders, no change of records. */
   { name: "drone", assign: "account", rights: [
     { sign: "+", art: ["read"], types: ["backup:Target", "backup:Holder"], room: "backup" },
-    { sign: "+", art: ["create", "delete"], types: ["backup:Run"], room: "backup" },
+    { sign: "+", art: ["read", "create", "delete"], types: ["backup:Run"], room: "backup" },
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["tasks:Task"], room: "backup" } ] },
 ];
 
