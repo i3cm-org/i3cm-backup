@@ -12,14 +12,20 @@ out of house. The full reference of every key, command, alert and file is
 ## What you need
 
 - An S3-compatible object store with Object Lock (versioning, retention that refuses deletes,
-  conditional writes with `If-None-Match`). MinIO is tested. One bucket in house; for the copy out
-  of house a second store with its own credentials.
+  conditional writes with `If-None-Match`). One bucket in house; for the copy out of house a
+  second store with its own credentials.
 - Two sets of credentials per bucket: an administrator's (create the bucket, prove the lock, delete
   retired sets) and the shipper's (add objects only, no delete).
 - At least one holder: a person or a system that keeps a holder key away from the instance. Two or
   more are better; any one of them can open a set.
 - A host for the replica process (pull) or for the pushing process, separate from the instance
   host if possible.
+
+> **Known limit: only MinIO is tested as a store.** AWS S3 and other S3-compatible stores are
+> untested; how they keep checksums of parts, enforce Object Lock and answer
+> `GetObjectAttributes` may differ. Prove a store before you rely on it: `init-bucket`,
+> `probe-lock`, a first round (its start check writes a record in parts) and a `fetch` back. See
+> [shipper/README.md §10](../../shipper/README.md#10-limits).
 
 ## Setting up
 

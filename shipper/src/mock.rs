@@ -81,6 +81,8 @@ pub struct Faults {
     pub differ_from_range: BTreeMap<String, u32>,
     /// Every request fails with 503 (kernel down).
     pub down: bool,
+    /// Requests of `tenants` and `changes` get no answer while this is set (a kernel that hangs).
+    pub hang: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -628,8 +630,16 @@ async fn h_me(State(k): State<Arc<MockKernel>>, h: HeaderMap) -> Response {
     }
 }
 
+/// Waits while the kernel hangs.
+async fn hang(k: &MockKernel) {
+    while k.faults().hang {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 async fn h_tenants(State(k): State<Arc<MockKernel>>, h: HeaderMap) -> Response {
     k.counters.lock().unwrap_or_else(|e| e.into_inner()).tenants += 1;
+    hang(&k).await;
     if let Some(r) = k.check(&h, true) {
         return r;
     }
@@ -645,6 +655,7 @@ struct ChangesQ {
 
 async fn h_changes(State(k): State<Arc<MockKernel>>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<ChangesQ>) -> Response {
     k.counters.lock().unwrap_or_else(|e| e.into_inner()).changes += 1;
+    hang(&k).await;
     if let Some(r) = k.check(&h, true) {
         return r;
     }

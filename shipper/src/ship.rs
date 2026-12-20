@@ -67,8 +67,13 @@ impl Env {
     /// requires it, under retention. This is the target's acknowledgement.
     pub async fn confirm(&self, store: &dyn ObjectStore, r: &Receipt) -> Result<()> {
         let m = store.head_full(&r.key).await?.with_context(|| format!("{} not found right after writing", r.key))?;
-        if m.checksum().as_deref() != Some(r.sha256.as_str()) || m.size != r.size {
-            bail!("{}: target holds other content than written", r.key);
+        match m.checksum() {
+            None => bail!(
+                "{}: the target names no checksum for it: no sha256 mark, and it is not recognised as a record in parts (ETag without -<n>, no composite checksum)",
+                r.key
+            ),
+            Some(c) if c != r.sha256 || m.size != r.size => bail!("{}: target holds other content than written", r.key),
+            Some(_) => {}
         }
         if self.policy.lock.require && self.policy.lock.days > 0 && m.retain_until.is_none() {
             bail!("{}: target did not confirm the retention (Object Lock)", r.key);

@@ -40,6 +40,26 @@ pub const DRONE_LINE_MAX: u64 = 16 << 20;
 /// Pauses while a refused token waits for a new token file: 120 s together.
 pub const TOKEN_WAIT: [u64; 11] = [1, 2, 4, 8, 15, 15, 15, 15, 15, 15, 15];
 
+/// A configuration that could not be built while another runs is tried again after this, then
+/// after twice as long each time, at most [`RETRY_MAX`]; at once when settings or secrets change.
+pub const RETRY_FIRST: Duration = Duration::from_secs(300);
+/// The longest wait before a failed configuration is tried again.
+pub const RETRY_MAX: Duration = Duration::from_secs(3600);
+
+/// The wait before the next try of a configuration that failed `attempts` times.
+pub fn retry_after(attempts: u32) -> Duration {
+    RETRY_FIRST.saturating_mul(1u32 << attempts.saturating_sub(1).min(10)).min(RETRY_MAX)
+}
+
+/// A configuration that could not be built: tried again only when it changes or its time comes.
+#[derive(Debug, Clone)]
+struct Failed {
+    fingerprint: String,
+    message: String,
+    attempts: u32,
+    retry_at: DateTime<Utc>,
+}
+
 /// Exit code: the token was refused and no new token came.
 pub const EXIT_TOKEN_REFUSED: i32 = 4;
 /// Exit code: the account was refused (no new token can help).
@@ -323,6 +343,8 @@ pub struct Runner {
     /// What the configuration in effect was built from (settings, keys, CA). Hashed only: the
     /// configuration may hold a webhook address with a token and is never printed.
     fingerprint: Option<String>,
+    /// The last configuration that could not be built while another ran.
+    failed: Option<Failed>,
     next_config: Option<DateTime<Utc>>,
     config_alert: Option<Alert>,
     alerter: Alerter,
@@ -356,6 +378,7 @@ impl Runner {
             warnings: vec![],
             keys: BTreeMap::new(),
             fingerprint: None,
+            failed: None,
             next_config: None,
             config_alert: None,
             alerter: Alerter::new(None),
@@ -430,7 +453,7 @@ impl Runner {
         match self.configs.load().await {
             Ok(loaded) => {
                 self.waiting = false;
-                match self.apply(loaded) {
+                match self.apply(loaded, now) {
                     Ok(()) => self.config_alert = None,
                     Err(m) => self.config_alert = Some(self.config_invalid(now, m)),
                 }
@@ -504,8 +527,10 @@ impl Runner {
     /// Apply a configuration with the secrets of now. An error leaves the configuration in effect:
     /// everything that can be checked without the stores is checked before the running drone lets
     /// go of its targets, and if building the new one fails all the same, the one in effect is
-    /// built again.
-    fn apply(&mut self, loaded: Loaded) -> Result<(), String> {
+    /// built again. Such a configuration is not tried again at every reading (each try lets go of
+    /// the targets and loses the collected entries): only when settings or secrets change, or
+    /// after [`retry_after`]; until then `backup.config_invalid` stays with its reason.
+    fn apply(&mut self, loaded: Loaded, now: DateTime<Utc>) -> Result<(), String> {
         let mut cfg = loaded.config;
         let (ca, webhook) = self.secret_ca_webhook()?;
         cfg.ca_pem = ca;
@@ -557,10 +582,20 @@ impl Runner {
             hex::encode(h.finalize())
         };
         if self.fingerprint.as_deref() == Some(fingerprint.as_str()) {
+            self.failed = None;
             self.not_ready = not_ready;
             self.warnings = warnings;
             return Ok(());
         }
+        let attempts = match &self.failed {
+            Some(f) if f.fingerprint == fingerprint => {
+                if self.drone.is_some() && now < f.retry_at {
+                    return Err(f.message.clone());
+                }
+                f.attempts
+            }
+            _ => 0,
+        };
         // the old drone lets go of its targets (locks) before the new one takes them
         let previous = (self.config.take(), std::mem::take(&mut self.keys), self.fingerprint.take());
         self.drone = None;
@@ -579,6 +614,7 @@ impl Runner {
                 self.fingerprint = Some(fingerprint);
                 self.not_ready = not_ready;
                 self.warnings = warnings;
+                self.failed = None;
                 Ok(())
             }
             Err(e) => {
@@ -593,7 +629,23 @@ impl Runner {
                         Err(e2) => tracing::error!("the configuration in effect could not be taken up again: {e2:#}"),
                     }
                 }
-                Err(format!("the configuration could not be applied: {e:#}"))
+                let attempts = attempts + 1;
+                let retry_at = now + chrono::Duration::from_std(retry_after(attempts)).unwrap_or_default();
+                let message = if self.drone.is_some() {
+                    format!(
+                        "the configuration could not be applied: {e:#}; tried again at {} or when settings or secrets change",
+                        retry_at.format("%Y-%m-%dT%H:%M:%SZ")
+                    )
+                } else {
+                    format!("the configuration could not be applied: {e:#}")
+                };
+                self.failed = Some(Failed {
+                    fingerprint,
+                    message: message.clone(),
+                    attempts,
+                    retry_at,
+                });
+                Err(message)
             }
         }
     }
@@ -686,6 +738,37 @@ pub fn exit_code(e: &SourceError) -> i32 {
     if e.token_refused() { EXIT_TOKEN_REFUSED } else { EXIT_AUTH_REFUSED }
 }
 
+/// The longest a round may go on after a stop signal before it is cut off (by default): below
+/// the 30 s the deployment waits before it kills the container.
+pub const STOP_GRACE: Duration = Duration::from_secs(20);
+
+/// Runs `work` to its end, or until `grace` has passed after `stop` turned true: then `work` is
+/// dropped at the point where it waits (a request to the kernel or a store, a pause), a warning is
+/// logged and `None` comes back. Whoever owns the runner drops it next, and so lets go of the
+/// targets' locks.
+///
+/// Cutting a round off is safe: it leaves the state as a crash at that point would, and the state
+/// is made to survive crashes. State files are replaced atomically (written beside, then renamed),
+/// so each holds the last position confirmed on the target; entries not yet confirmed are read
+/// again from the kernel; a record in parts that was begun and not completed is never visible, and
+/// the drone aborts such uploads once they are an hour old; nothing on a target is ever overwritten.
+pub async fn within_grace<F: std::future::Future>(work: F, mut stop: tokio::sync::watch::Receiver<bool>, grace: Duration) -> Option<F::Output> {
+    let deadline = async move {
+        // a sender gone without a stop means no stop will come
+        if stop.wait_for(|v| *v).await.is_err() && !*stop.borrow() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        out = work => Some(out),
+        _ = deadline => {
+            tracing::warn!("the current round did not end within {} s of the stop signal; cut off, ending (exit 0)", grace.as_secs_f64());
+            None
+        }
+    }
+}
+
 /// Steps of the drone until `until` (if given; `None` then), until `stopped` says so (exit 0,
 /// checked between steps, never inside a round), or until it must end: the exit code.
 pub async fn run<C, S, F>(r: &mut Runner, mut clock: C, mut sleep: S, until: Option<DateTime<Utc>>, stopped: &dyn Fn() -> bool) -> Option<i32>
@@ -749,6 +832,44 @@ mod tests {
         assert!(!plain_http_allowed("http://erp.example.org"));
         assert!(!plain_http_allowed("http://10.0.0.1:8480"));
         assert!(!plain_http_allowed("https://kern:8480"), "https needs no exception");
+    }
+
+    #[tokio::test]
+    async fn work_that_ends_in_time_is_not_cut_off() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        // no stop: the work runs as long as it takes
+        let out = within_grace(async { 7 }, rx.clone(), Duration::from_millis(1)).await;
+        assert_eq!(out, Some(7));
+        // a stop, and the work ends within the grace
+        tx.send(true).unwrap();
+        let out = within_grace(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                8
+            },
+            rx.clone(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(out, Some(8));
+        // a stop, and the work goes on: cut off after the grace
+        let t = std::time::Instant::now();
+        let out = within_grace(std::future::pending::<()>(), rx, Duration::from_millis(100)).await;
+        assert!(out.is_none());
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // the sender gone without a stop: no cut-off
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        let out = tokio::time::timeout(Duration::from_millis(200), within_grace(std::future::pending::<()>(), rx, Duration::ZERO)).await;
+        assert!(out.is_err(), "nothing cut off without a stop");
+    }
+
+    #[test]
+    fn a_failed_configuration_waits_longer_each_time() {
+        let m: Vec<u64> = (1..=6).map(|n| retry_after(n).as_secs() / 60).collect();
+        assert_eq!(m, vec![5, 10, 20, 40, 60, 60]);
+        assert_eq!(retry_after(0), RETRY_FIRST);
+        assert_eq!(retry_after(u32::MAX), RETRY_MAX);
     }
 
     #[test]
