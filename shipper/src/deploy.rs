@@ -20,7 +20,7 @@
 use crate::alerts::{Alerter, Queued, alert};
 use crate::config::{Config, Target};
 use crate::discovery::ModuleState;
-use crate::objects::{ApiError, Objects};
+use crate::objects::Objects;
 use crate::runlog::RunLog;
 use crate::source::{HttpSource, Reload, SourceError};
 use crate::state::Alert;
@@ -379,6 +379,10 @@ pub struct Runner {
     pub failing: BTreeMap<String, (DateTime<Utc>, String)>,
     /// What the tasks did since the start (for the tests).
     pub task_log: Vec<crate::tasks::Done>,
+    /// Why the records of runs cannot be kept to their retention, while that is so.
+    pub retention_alert: Option<String>,
+    /// Readings in a row without the module while it was there (two switch back to the settings).
+    module_gone: u32,
 }
 
 /// The scope of the drone's own alerts that belong to no target.
@@ -421,6 +425,8 @@ impl Runner {
             tasks: Default::default(),
             failing: BTreeMap::new(),
             task_log: vec![],
+            retention_alert: None,
+            module_gone: 0,
         })
     }
 
@@ -493,6 +499,14 @@ impl Runner {
         match self.configs.load().await {
             Ok(mut loaded) => {
                 self.waiting = false;
+                if loaded.module.is_none() && self.module.is_some() && self.module_gone == 0 {
+                    // one reading without the module (a kernel restarting, a partial answer)
+                    // changes nothing yet; the next one decides
+                    self.module_gone = 1;
+                    tracing::warn!("the module backup was not found in the operator tenant; the configuration in effect stays until the next reading");
+                    return Ok(());
+                }
+                self.module_gone = 0;
                 if let Some(m) = loaded.module.take() {
                     // logged when they change, not at every reading
                     let before = self.module.as_ref();
@@ -501,6 +515,9 @@ impl Runner {
                     }
                     for (t, why) in m.invalid.iter().filter(|(t, w)| before.and_then(|b| b.invalid.get(*t)) != Some(*w)) {
                         tracing::warn!(target = %t, "backup.config_invalid: {why}");
+                    }
+                    for (k, why) in m.alerts.iter().filter(|(k, w)| before.and_then(|b| b.alerts.get(*k)) != Some(*w)) {
+                        tracing::warn!(key = %k, "backup.config_invalid: {why}");
                     }
                     self.module = Some(m);
                 } else if self.module.take().is_some() {
@@ -726,6 +743,12 @@ impl Runner {
         for (t, why) in self.module.iter().flat_map(|m| m.invalid.iter()) {
             found.push(alert("backup.config_invalid", "warn", t, None, now, why.clone()));
         }
+        for (k, why) in self.module.iter().flat_map(|m| m.alerts.iter()) {
+            found.push(alert("backup.config_invalid", "warn", DRONE_SCOPE, Some(k), now, why.clone()));
+        }
+        if let Some(why) = &self.retention_alert {
+            found.push(alert("backup.config_invalid", "warn", DRONE_SCOPE, Some("run-retention"), now, why.clone()));
+        }
         let mut scopes: BTreeSet<String> = self.alerts.active.values().map(|a| a.target.clone()).collect();
         scopes.extend(found.iter().map(|a| a.target.clone()));
         for scope in scopes {
@@ -776,6 +799,7 @@ impl Runner {
             ..Default::default()
         };
         v.alerts = self.alerts.active.values().filter(|a| a.target == name || a.target == DRONE_SCOPE).cloned().collect();
+        v.holders = self.config.as_ref().and_then(|c| c.target(name).ok()).map(|t| t.holders.clone()).unwrap_or_default();
         let Some(s) = self.drone.as_ref().and_then(|d| d.shippers.iter().find(|s| s.name() == name)) else {
             return v;
         };
@@ -821,10 +845,9 @@ impl Runner {
         // targets that cannot be written to: since when, and the first error
         for r in reports {
             let failed = self.drone.as_ref().and_then(|d| d.shippers.iter().find(|s| s.name() == r.target)).and_then(|s| s.failure());
-            let failing = (failed.is_some_and(|f| f != "source denied") || r.errors.iter().any(|e| e.starts_with("backup.ship_error") || e.starts_with("backup.heads_error")))
-                && !r.heads
-                && r.segments == 0
-                && r.contents == 0;
+            // the target's own failures (preparing it, its head state), not the source's
+            let failing =
+                (failed.is_some_and(|f| f != "source denied") || r.errors.iter().any(|e| e.starts_with("backup.heads_error"))) && !r.heads && r.segments == 0 && r.contents == 0;
             if failing {
                 let first = failed.map(String::from).or_else(|| r.errors.first().cloned()).unwrap_or_default();
                 self.failing.entry(r.target.clone()).or_insert((now, first));
@@ -865,7 +888,12 @@ impl Runner {
                     self.failing
                         .get(name)
                         .filter(|(since, _)| (now - *since).to_std().unwrap_or_default() >= warn)
-                        .map(|(since, e)| format!("Backup target {name} cannot be written to since {}: {e}", since.format("%Y-%m-%d %H:%M UTC")))
+                        .map(|(since, _)| {
+                            format!(
+                                "Backup target {name} cannot be written to since {}; the drone's log says why",
+                                since.format("%Y-%m-%d %H:%M UTC")
+                            )
+                        })
                 };
                 if let Some(m) = msg {
                     want.insert(name.clone(), m);
@@ -876,16 +904,33 @@ impl Runner {
             let done = self.tasks.sync(&self.objects, m, &want).await;
             self.task_log.extend(done);
         }
-        // the retention, at most every hour (or every run_retention when shorter)
+        // the retention, at most every hour (or every run_retention when shorter); at once again
+        // while more old records wait than one pass reads
         let every = retention.min(Duration::from_secs(3600));
         if self.runlog.retention_at.is_none_or(|t| (now - t).to_std().unwrap_or_default() >= every) {
             self.runlog.retention_at = Some(now);
             changed = true;
-            match crate::runlog::retention(&self.objects, &drone, retention, now).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(deleted = n, "records of runs older than run_retention deleted"),
-                Err(ApiError::Source(e)) => tracing::warn!("retention of the records of runs: {e}"),
-                Err(e) => tracing::warn!("retention of the records of runs: {e}"),
+            let wrote = self.runlog.targets.values().any(|l| l.last_at.is_some());
+            match crate::runlog::retention(&self.objects, &drone, retention, now, &names).await {
+                Ok(p) => {
+                    if p.deleted > 0 {
+                        tracing::info!(deleted = p.deleted, "records of runs older than run_retention deleted");
+                    }
+                    if p.more {
+                        self.runlog.retention_at = None;
+                    }
+                    // records written but none readable: the retention cannot see them
+                    self.retention_alert = match crate::runlog::readable(&self.objects, &drone).await {
+                        Ok(false) if wrote => {
+                            Some("the drone cannot read its records of runs, so none is deleted after run_retention: the profile backup:drone needs read on backup:Run".into())
+                        }
+                        _ => None,
+                    };
+                }
+                Err(e) => {
+                    tracing::warn!("retention of the records of runs: {e}");
+                    self.retention_alert = Some(format!("the records of runs cannot be kept to run_retention: {}", crate::runlog::cut(&e.to_string())));
+                }
             }
         }
         if changed && let Err(e) = self.runlog.save(&self.layout.state_dir()) {

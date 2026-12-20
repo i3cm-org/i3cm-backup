@@ -1045,8 +1045,9 @@ def module_case(holder_pub):
     name = f"{PFX}-mod-drone"
     docker("run", "-d", "--name", name, "--label", LABEL, "--network", NET, "--add-host", f"kern:{kern}", "--read-only",
            "--user", "10001:10001", "--cap-drop=ALL", "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,size=8m",
-           "-v", f"{data}:/data", "-v", f"{vol}:/run/secrets:ro", image,
+           "-v", f"{data}:/data", "-v", f"{vol}:/run/secrets:ro", "-e", "I3CM_SHIPPER_SHORT_RETENTION=1", image,
            "/i3cm/i3cm-drone", "--server", "http://kern:8480", "--token-file", "/run/secrets/token")
+    seen = set()  # ids of every record of a run seen
 
     def status():
         p = docker("exec", name, "/i3cm/i3cm-drone", "status", check_rc=False, quiet=True)
@@ -1073,7 +1074,41 @@ def module_case(holder_pub):
         return next((p_["attributes"] for p_ in o.get("parts", []) if p_["type"] == ty), None)
 
     def runs():
-        return [dict(attrs(o, "backup:Run"), _id=o["id"], _created=o.get("created_at")) for o in objects(ops, ids(ops, "attr=at"))]
+        out = [dict(attrs(o, "backup:Run"), _id=o["id"], _created=o.get("created_at")) for o in objects(ops, ids(ops, "attr=at"))]
+        seen.update(r_["_id"] for r_ in out)
+        return out
+
+    def changes(tenant, after=0):
+        """The change lines of a tenant after a seq, by seq."""
+        b_ = http("GET", f"{k.base}/v1/backup/tenants/{tenant}/changes?after={after}&maxRows=100000", tok)[2]
+        by = {}
+        for l_ in b_.decode(errors="replace").splitlines():
+            if l_.startswith("{"):
+                v_ = json.loads(l_)
+                by.setdefault(v_.get("seq"), []).append(v_)
+        return by
+
+    def runs_only(rows):
+        """As the drone decides it: a transaction that only wrote or deleted records of runs."""
+        touched, rid = set(), set()
+        for v_ in rows:
+            t_ = v_.get("table")
+            if t_ is None:
+                continue
+            if t_ not in ("object", "object_change", "object_state", "object_room", "object_type", "t_backup_run"):
+                return False
+            row = v_.get("row") or {}
+            i_ = row.get("id") if t_ == "object" else row.get("objectId")
+            if t_ == "object_type" and row.get("typeName") != "backup:Run":
+                return False
+            if t_ == "t_backup_run" or t_ == "object_type" or i_ in seen:
+                rid.add(i_)
+            touched.add(i_)
+        return bool(touched) and touched <= rid
+
+    def written_not_full():
+        p_ = docker("logs", name, check_rc=False)
+        return sum(1 for l_ in (p_.stdout + p_.stderr).splitlines() if "record of the run written" in l_ and "full=false" in l_)
 
     def wait(f, what, timeout=150):
         end, v = time.time() + timeout, None
@@ -1093,7 +1128,7 @@ def module_case(holder_pub):
         check(True, "the drone takes its targets from the objects (mods)")
         hints = json.dumps((stv.get("module") or {}).get("hints"))
         check("fromsettings" in hints and "ignored" in hints, "the target of the settings is ignored with a hint", hints[:400])
-        check("modlate" in json.dumps(stv.get("not_ready") or stv), "modlate without keys is not ready", json.dumps(stv)[:600])
+        check("modlate" in (stv.get("not_ready") or {}), "modlate without keys is not ready", json.dumps(stv.get("not_ready")))
     # a full record with the fields of the type
     full = wait(lambda: [r_ for r_ in runs() if r_.get("target") == "mods" and r_.get("full")], "a full record of mods")
     if full:
@@ -1168,7 +1203,7 @@ def module_case(holder_pub):
         log("retention in the drone's log: " + " | ".join(l_ for l_ in (p_.stdout + p_.stderr).splitlines() if "retention" in l_)[-1500:])
         if left:
             check(True, "records older than run_retention are deleted")
-            check(any(r_["_id"] == full[0]["_id"] for r_ in left), "the newest full record of mods stays",
+            check(any(r_["target"] == "mods" and r_.get("full") for r_ in left), "a full record of mods stays",
                   json.dumps([(r_["target"], r_["full"], r_["at"]) for r_ in left])[:600])
     # what a transaction that wrote one record of a run looks like in the change stream
     st_, _, b_ = http("GET", f"{k.base}/v1/backup/tenants/{ops.id}/changes?after=0&maxRows=100000", tok)
@@ -1176,15 +1211,26 @@ def module_case(holder_pub):
     rid = (full or [{}])[0].get("_id", "")
     seqs = {json.loads(l_).get("seq") for l_ in lines_ if rid and rid in l_ and l_.startswith("{")}
     log("change lines of the transaction of the first record: " + " ".join(l_ for l_ in lines_ if any(f'"seq":{q_}' in l_.replace(" ", "") for q_ in seqs))[:3000])
+    # the rows of a deletion as the kernel writes them, and the drone's verdict on them
     if later:
         did_ = later[0]["_id"]
-        lines_ = http("GET", f"{k.base}/v1/backup/tenants/{ops.id}/changes?after=0&maxRows=100000", tok)[2].decode(errors="replace").splitlines()
-        log("change lines naming a deleted record: " + " ".join(l_ for l_ in lines_ if did_ in l_)[-3000:])
-    # deletions and records beget no records: the count settles
-    n1 = len(runs())
-    time.sleep(45)
-    n2 = len(runs())
-    check(n2 <= n1 + 2, "records of runs and their deletion beget no records", f"{n1} then {n2}")
+        by = changes(ops.id)
+        dels = [q_ for q_, rows in by.items() if any((r_.get("row") or {}).get("objectId") == did_ and r_.get("table") == "object_state"
+                                                     and (r_.get("row") or {}).get("deletedAt") for r_ in rows)]
+        tables = sorted({r_.get("table") for q_ in dels for r_ in by[q_] if r_.get("table")})
+        log(f"tables of the deletion of records: {tables}")
+        check(dels and set(tables) <= {"object_change", "object_state"} and all(runs_only(by[q_]) for q_ in dels),
+              "a deletion of records writes object_change and object_state only, of records the drone knows", f"{dels} {tables}")
+    # records and their deletions beget no records: over three passes of the retention, records
+    # that are not full come only from other transactions
+    s0 = {t_: max(changes(t_) or [0]) for t_ in (ops.id, acme.id)}
+    c0 = written_not_full()
+    time.sleep(200)
+    c1 = written_not_full()
+    foreign = sum(1 for t_, q0 in s0.items() for q_, rows in changes(t_, q0).items() if not runs_only(rows))
+    check(c1 - c0 == 0 if foreign == 0 else c1 - c0 <= foreign,
+          "records of runs and their deletion beget no records (three passes of the retention)",
+          f"{c1 - c0} records not full after {foreign} other transactions")
     docker("stop", "-t", "30", name, check_rc=False, timeout=90)
     k.stop()
 

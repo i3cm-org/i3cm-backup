@@ -441,6 +441,9 @@ fn downloads() -> usize {
 fn run_interval() -> Duration {
     Duration::from_secs(300)
 }
+/// For tests only: `1` lets `run_retention` go down to one minute.
+pub const SHORT_RETENTION: &str = "I3CM_SHIPPER_SHORT_RETENTION";
+
 fn run_retention() -> Duration {
     Duration::from_secs(30 * 86400)
 }
@@ -605,8 +608,11 @@ impl Config {
         if !(Duration::from_secs(10)..=Duration::from_secs(86400)).contains(&self.run_interval) {
             bail!("run_interval must be 10s to 1d");
         }
-        if !(Duration::from_secs(60)..=Duration::from_secs(3650 * 86400)).contains(&self.run_retention) {
-            bail!("run_retention must be 1m to 3650d");
+        // at least two days: full records come once a day, and the page needs the newest full
+        // record and every one after it. Tests may shorten it (`I3CM_SHIPPER_SHORT_RETENTION=1`).
+        let floor = if std::env::var(SHORT_RETENTION).is_ok_and(|v| v == "1") { 60 } else { 2 * 86400 };
+        if !(Duration::from_secs(floor)..=Duration::from_secs(3650 * 86400)).contains(&self.run_retention) {
+            bail!("run_retention must be 2d to 3650d");
         }
         for t in &self.targets {
             t.policy.validate().with_context(|| format!("target {}", t.name))?;
@@ -830,7 +836,13 @@ secret_key_file = "/s"
         assert!(Config::parse(&BASE.replace("instance = \"demo\"", "instance = \"demo\"\ndownloads = 9")).is_err());
         let ok = Config::parse(&BASE.replace("instance = \"demo\"", "instance = \"demo\"\nrun_interval = \"1m\"\nrun_retention = \"7d\"")).unwrap();
         assert_eq!((ok.run_interval.as_secs(), ok.run_retention.as_secs()), (60, 7 * 86400));
-        for bad in ["run_interval = \"5s\"", "run_interval = \"2d\"", "run_retention = \"30s\"", "run_retention = \"4000d\""] {
+        for bad in [
+            "run_interval = \"5s\"",
+            "run_interval = \"2d\"",
+            "run_retention = \"30s\"",
+            "run_retention = \"1d\"",
+            "run_retention = \"4000d\"",
+        ] {
             let e = format!(
                 "{:#}",
                 Config::parse(&BASE.replace("instance = \"demo\"", &format!("instance = \"demo\"\n{bad}"))).unwrap_err()

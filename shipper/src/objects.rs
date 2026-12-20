@@ -63,6 +63,28 @@ impl ApiError {
         }
     }
 
+    /// The ends named by the violations `reference.type_lost` of a refused order.
+    pub fn lost_ends(&self) -> Vec<String> {
+        match self {
+            ApiError::Refused { body, .. } => [&body["params"]["violations"], &body["violations"]]
+                .into_iter()
+                .filter_map(|v| v.as_array())
+                .flatten()
+                .filter(|v| v["error_id"] == "reference.type_lost")
+                .filter_map(|v| v["end"].as_str().map(String::from))
+                .collect(),
+            ApiError::Source(_) => vec![],
+        }
+    }
+
+    /// The attribute a refusal names in its parameters.
+    pub fn attribute(&self) -> Option<&str> {
+        match self {
+            ApiError::Refused { body, .. } => body["params"]["attribute"].as_str(),
+            ApiError::Source(_) => None,
+        }
+    }
+
     /// Whether the refusal names `what` anywhere in its body (an error id inside the violations
     /// of an order, an attribute in `params`).
     pub fn mentions(&self, what: &str) -> bool {
@@ -171,12 +193,27 @@ impl Objects {
     }
 
     /// Objects read in batches (`POST /v1/objects/batch`); ids missing or not readable are left
-    /// out.
+    /// out. An answer without `objects` is an error, not an empty batch.
     pub async fn batch(&self, ids: &[String]) -> Result<Vec<Value>, ApiError> {
         let mut out = vec![];
         for chunk in ids.chunks(BATCH_MAX) {
             let c = self.call(reqwest::Method::POST, "/v1/objects/batch", Some(&json!({ "ids": chunk }))).await?;
-            out.extend(c.body["objects"].as_array().cloned().unwrap_or_default());
+            let objects = c.body["objects"]
+                .as_array()
+                .ok_or_else(|| ApiError::Source(SourceError::Other("the answer of a batch read has no objects".into())))?;
+            out.extend(objects.iter().cloned());
+        }
+        Ok(out)
+    }
+
+    /// Objects read in batches, every one of them: an id that was just listed and does not come
+    /// back (deleted meanwhile, or not readable for a moment) makes the reading unavailable, so
+    /// that a partial answer never changes the configuration.
+    pub async fn batch_all(&self, ids: &[String]) -> Result<Vec<Value>, ApiError> {
+        let out = self.batch(ids).await?;
+        let got: std::collections::BTreeSet<&str> = out.iter().filter_map(|o| o["id"].as_str()).collect();
+        if let Some(m) = ids.iter().find(|i| !got.contains(i.as_str())) {
+            return Err(ApiError::Source(SourceError::Other(format!("object {m} was listed but cannot be read now"))));
         }
         Ok(out)
     }

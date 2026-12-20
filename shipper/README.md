@@ -190,7 +190,7 @@ buffer_budget = "128MiB"
 trusted_heads_keys = []            # replicate, watch, fetch, sets
 trusted_ack_keys = []              # acknowledgements of replicas
 run_interval = "5m"                # drone with the module backup: records of runs at most this often (10s to 1d)
-run_retention = "30d"              # drone with the module backup: own records kept this long (1m to 3650d)
+run_retention = "30d"              # drone with the module backup: own records kept this long (2d to 3650d)
 
 [alerts]
 webhook = "https://alerts.example.org/hook"
@@ -323,8 +323,12 @@ its targets from objects instead of the settings, every 60 s with the rest of it
   `backup:drone` to read them (besides the right to read the change streams).
 - **Precedence:** with the module, the objects rule. Instance targets in the settings are ignored,
   with a hint in the log and in `status`; tenant targets and replicas of the settings stay. A
-  replica whose `via` target is gone is left out. Without the module (no room `backup`, or the
-  type unknown) the settings rule as before.
+  replica whose `via` target is gone is left out. Without the module (no room `backup`, the type
+  unknown, or a kernel without `GET /v1/rooms`) the settings rule as before; one reading without
+  the module changes nothing, the second switches. When no target object is readable the
+  settings' instance targets keep running and `backup.config_invalid` (drone scope) says why;
+  when no target runs at all, `backup.config_invalid` says that too. Renaming a target object
+  makes it a new target (keys under the new name in `s3-credentials`, a new set).
 - **Checks the kernel cannot make**, by the drone: the name (`[a-z0-9-]`, at most 40 characters,
   unique), `https://<host>` on port 443, `scope = "instance"` only (the operator tenant backs up
   the instance), `tenants` only with `scope = "instance"`, a prefix only here, the policy limits
@@ -333,17 +337,23 @@ its targets from objects instead of the settings, every 60 s with the rest of it
   most 5 targets (the oldest by creation win). An object that fails makes only its own target
   `backup.config_invalid`; the others run. A target without keys in `s3-credentials` is
   `backup.target_not_ready` as before.
-- **Unreadable objects:** when the object API cannot be reached the configuration in effect stays.
-  When no target is readable the drone notes that it may lack the profile `backup:drone`.
+- **Unreadable objects:** when the object API cannot be reached, or an object it listed does not
+  come back in the batch read, the configuration in effect stays.
 - **Records of runs:** the drone writes a `backup:Run` per target into the room `backup` when
   the state advanced (a tenant's shipped or complete `seq`, a new set, a sealed set) at most every
   `run_interval`, and at once when the alerts of the target changed, unless the last such record
   is younger than `run_interval`. A record names the tenants that changed (`name`, `shippedSeq`,
   `completeSeq`, `shippedAt`, `headSeq`, `headAt`, `redacted`, `purged`), its alerts, events and
-  hints. At least every 24 h a record is `full: true` with every tenant of the scope. Transactions
-  of the operator tenant that only wrote records of runs count as no progress, so records beget
-  no records. The drone deletes its own records older than `run_retention`, never the newest full
-  record of a target. `/data/state/runlog.json` remembers what was last recorded.
+  hints; events are `new_set`, `snapshot_complete` and `holder_added`. At least every 24 h a
+  record is `full: true` with every tenant of the scope. Transactions of the operator tenant that
+  only wrote or deleted records of runs count as no progress, so records beget no records (a
+  deletion names no type: the drone remembers the ids it deleted). The drone deletes its own
+  records older than `run_retention` (at least 2 d), never the newest full record of a target nor
+  any after it; records of a target no longer configured go after twice the retention. It lists
+  them narrowed to itself, and runs again at once while more wait. When it cannot read its own
+  records (the profile lacks `read` on `backup:Run`), `backup.config_invalid` says so.
+  `/data/state/runlog.json` remembers what was last recorded. Details of alerts in a record are
+  one line of at most 300 characters.
 - **Tasks:** when a person must act, the drone attaches the part type `tasks:Task` to the
   `backup:Target` (`subject` says what, `status: open`, `origin: backup`, `role: backup:owner`):
   the object is invalid (a new set without a holder included), the target is not ready, or the
@@ -351,7 +361,7 @@ its targets from objects instead of the settings, every 60 s with the rest of it
   after ending the links at the task's ends (assignees, parent and the others). Where the kernel
   or `tasks` refuses the role (`attribute.unknown` for `role`, `tasks.role_reserved`,
   `tasks.role_invalid`), the drone attaches without it while it runs and logs that once. An
-  attach after a detach starts afresh. A task the drone did not attach is left alone.
+  attach after a detach starts afresh. A task the drone did not attach (another `origin`) is neither changed nor detached; the drone's message waits until it is gone. Without a role a person may close the drone's task; it stays closed until the cause changes.
 - **Tenant targets** from the change streams of the tenants (a `backup:Target` with
   `scope = "tenant"` in a tenant's own room `backup`) are not read yet; such targets come from
   the settings as before.

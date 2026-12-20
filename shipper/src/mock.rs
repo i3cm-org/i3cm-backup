@@ -82,6 +82,10 @@ pub struct ModuleMock {
     pub role_reserved: bool,
     /// Requests of the object API answer 503.
     pub down: bool,
+    /// `GET /v1/rooms` answers 404 (a kernel without the route).
+    pub no_rooms_route: bool,
+    /// Ids a batch read leaves out (in `missing`), as for an object not readable for a moment.
+    pub hidden: BTreeSet<String>,
     /// Every order applied, as sent.
     pub orders: Vec<Value>,
     /// Every order sent, applied or refused.
@@ -92,7 +96,9 @@ pub struct ModuleMock {
 }
 
 /// The ends of `tasks:Task` the mock knows.
-const TASK_ENDS: [&str; 10] = [
+/// (`watchers` stands for an end of a later version of `tasks` the drone does not know.)
+const TASK_ENDS: [&str; 11] = [
+    "watchers",
     "assignees",
     "editor",
     "parent",
@@ -274,6 +280,21 @@ impl MockKernel {
     }
 
     /// The objects that carry a type, with its attributes, by id.
+    /// Put an object into the room `backup` directly, without a transaction (many at once).
+    pub fn insert_object(&self, types: Value) -> String {
+        let mut m = self.module();
+        let id = uuid();
+        let o = MockObject {
+            id: id.clone(),
+            rooms: vec![m.room.clone()],
+            created_at: time(Utc::now()),
+            parts: types.as_object().cloned().unwrap_or_default().into_iter().collect(),
+            ends: BTreeMap::new(),
+        };
+        m.objects.insert(id.clone(), o);
+        id
+    }
+
     pub fn objects_of(&self, ty: &str) -> Vec<(String, Value)> {
         self.module().objects.values().filter_map(|o| o.parts.get(ty).map(|a| (o.id.clone(), a.clone()))).collect()
     }
@@ -305,10 +326,19 @@ impl MockKernel {
                 "create" => {
                     let id = uuid();
                     let types = op["types"].as_object().cloned().unwrap_or_default();
-                    rows.push(change(&id));
+                    // as kernel 0.12.8 writes a create: no row of object_change
+                    rows.push(MockKernel::row("object", "object", json!({"id": id, "createdTxn": txn})));
+                    rows.push(MockKernel::row("object_state", "opened", json!({"objectId": id, "validFrom": txn, "deletedAt": null})));
                     for (ty, a) in &types {
                         rows.push(type_row(&id, ty, "opened"));
                         rows.push(MockKernel::row(&table(ty), "opened", json!({"objectId": id, "validFrom": txn, "attributes": a})));
+                    }
+                    if let Some(r) = op["room"].as_str() {
+                        rows.push(MockKernel::row(
+                            "object_room",
+                            "opened",
+                            json!({"objectId": id, "roomId": r, "origin": "", "validFrom": txn}),
+                        ));
                     }
                     objects.insert(
                         id.clone(),
@@ -381,7 +411,7 @@ impl MockKernel {
                         return Err(refused(
                             409,
                             "integrity.violated",
-                            json!({"violations": [{"error_id": "reference.type_lost", "object": id, "end": end, "type": ty}]}),
+                            json!({"violations": [{"error_id": "reference.type_lost", "object": id, "reference": "tasks:Task", "end": end, "type": ty}]}),
                         ));
                     }
                     rows.push(change(&id));
@@ -389,12 +419,11 @@ impl MockKernel {
                 }
                 "delete" => {
                     let id = id_of(&op["id"]);
-                    let o = objects.remove(&id).ok_or_else(|| refused(404, "object.not_found", json!({"id": id})))?;
-                    rows.push(change(&id));
-                    for ty in o.parts.keys() {
-                        rows.push(type_row(&id, ty, "closed"));
-                        rows.push(type_row(&id, ty, "opened"));
-                    }
+                    objects.remove(&id).ok_or_else(|| refused(404, "object.not_found", json!({"id": id})))?;
+                    // as kernel 0.12.8 writes a delete: the change and the object's state only
+                    rows.push(MockKernel::row("object_change", "opened", json!({"objectId": id, "txn": txn, "kind": 2})));
+                    rows.push(MockKernel::row("object_state", "closed", json!({"objectId": id, "validFrom": txn})));
+                    rows.push(MockKernel::row("object_state", "opened", json!({"objectId": id, "validFrom": txn, "deletedAt": time(now)})));
                 }
                 other => return Err(refused(400, "order.unknown_op", json!({"op": other}))),
             }
@@ -1052,6 +1081,9 @@ async fn h_rooms(State(k): State<Arc<MockKernel>>, h: HeaderMap) -> Response {
         return r;
     }
     let m = k.module();
+    if m.no_rooms_route {
+        return error(404, "route.not_found", None);
+    }
     let mut v = json!({"root": "00000000-0000-4000-8000-000000000000"});
     if m.installed {
         v["backup"] = json!(m.room);
@@ -1164,7 +1196,7 @@ async fn h_batch(State(k): State<Arc<MockKernel>>, h: HeaderMap, axum::Json(b): 
     if ids.len() > 200 {
         return error(400, "objects.too_many", None);
     }
-    let (found, missing): (Vec<&String>, Vec<&String>) = ids.iter().partition(|i| m.objects.contains_key(*i));
+    let (found, missing): (Vec<&String>, Vec<&String>) = ids.iter().partition(|i| m.objects.contains_key(*i) && !m.hidden.contains(*i));
     axum::Json(json!({"objects": found.iter().map(|i| object_json(&m.objects[*i])).collect::<Vec<_>>(), "missing": missing})).into_response()
 }
 

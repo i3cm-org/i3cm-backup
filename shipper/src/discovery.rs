@@ -43,6 +43,8 @@ pub const HOLDERS_MAX: usize = 50;
 pub struct TaskPart {
     pub subject: String,
     pub status: String,
+    /// `backup` for the drone's own tasks.
+    pub origin: Option<String>,
 }
 
 /// A `backup:Target` object the drone read.
@@ -64,6 +66,10 @@ pub struct ModuleState {
     pub invalid: BTreeMap<String, String>,
     /// Notes for `status` and the records of runs.
     pub hints: Vec<String>,
+    /// No target object was readable: the instance targets of `base:settings` keep running.
+    pub unreadable: bool,
+    /// Alerts of the drone about the module (`backup.config_invalid`), by key.
+    pub alerts: BTreeMap<String, String>,
 }
 
 fn text(a: &Value, k: &str) -> Result<Option<String>, String> {
@@ -170,7 +176,12 @@ pub fn target_of(a: &Value, recipients: &[String], buffer_budget: u64) -> Result
 /// the type unknown). A refusal of the drone's right is a configuration that is not allowed; an
 /// unreachable kernel is no configuration now.
 pub async fn read(objects: &Objects, buffer_budget: u64) -> Result<Option<(ModuleState, Vec<Target>)>, ConfigError> {
-    let rooms = objects.rooms().await.map_err(api_error)?;
+    let rooms = match objects.rooms().await {
+        Ok(r) => r,
+        // a kernel without the route has no module rooms
+        Err(ApiError::Refused { status: 404, .. }) => return Ok(None),
+        Err(e) => return Err(api_error(e)),
+    };
     let Some(room) = rooms.get(objects::ROOM).cloned() else { return Ok(None) };
     let ids = match objects.list(objects::TARGET, "", READ_MAX).await {
         Ok((ids, _)) => ids,
@@ -183,18 +194,18 @@ pub async fn read(objects: &Objects, buffer_budget: u64) -> Result<Option<(Modul
         ..Default::default()
     };
     if ids.is_empty() {
-        state.hints.push(
-            "the module backup is installed but no backup:Target is readable: create targets in the room backup, and assign backup:drone to the drone account at the root of the operator tenant".into(),
-        );
+        state.unreadable = true;
+        return Ok(Some((state, vec![])));
     }
     let mut found: Vec<(String, String, Target)> = vec![];
-    let objs = objects.batch(&ids).await.map_err(api_error)?;
+    let objs = objects.batch_all(&ids).await.map_err(api_error)?;
     for o in &objs {
         let Some(id) = o["id"].as_str().map(String::from) else { continue };
         let Some(a) = objects::part(o, objects::TARGET) else { continue };
         let task = objects::part(o, objects::TASK).map(|t| TaskPart {
             subject: t["subject"].as_str().unwrap_or_default().to_string(),
             status: t["status"].as_str().unwrap_or_default().to_string(),
+            origin: t["origin"].as_str().map(String::from),
         });
         // the name under which the target is known: its own when usable, else the object's id
         let key = a["name"]
@@ -228,7 +239,7 @@ pub async fn read(objects: &Objects, buffer_budget: u64) -> Result<Option<(Modul
             state.invalid.insert(key, format!("more than {HOLDERS_MAX} holders"));
             continue;
         }
-        let holders = objects.batch(&holder_ids).await.map_err(api_error)?;
+        let holders = objects.batch_all(&holder_ids).await.map_err(api_error)?;
         let mut recipients = vec![];
         let mut bad = None;
         for h in &holder_ids {
@@ -274,6 +285,19 @@ pub async fn read(objects: &Objects, buffer_budget: u64) -> Result<Option<(Modul
 /// of the settings go (a hint names them), the stores of replicas and tenant targets stay. A
 /// target of the module whose name the settings keep is invalid.
 pub fn merge(cfg: &mut Config, state: &mut ModuleState, targets: Vec<Target>) {
+    if state.unreadable {
+        // the module before its first target, or the drone without the profile: the backup of
+        // the settings goes on, and the operator learns why the objects are not used
+        state.alerts.insert(
+            "module-unreadable".into(),
+            "the module backup is installed but no backup:Target is readable (create targets in the room backup, and assign the profile backup:drone to the drone account at the root of the operator tenant); the instance targets of base:settings keep running".into(),
+        );
+        cfg.apply_profile();
+        if cfg.shipping_targets().next().is_none() {
+            state.alerts.insert("nothing-runs".into(), "no target runs: the drone backs up nothing".into());
+        }
+        return;
+    }
     let replicas: BTreeSet<String> = cfg.replicas.iter().map(|r| r.name.clone()).collect();
     let mut ignored = vec![];
     cfg.targets.retain(|t| {
@@ -308,6 +332,17 @@ pub fn merge(cfg: &mut Config, state: &mut ModuleState, targets: Vec<Target>) {
         cfg.targets.retain(|t| !dropped.contains(&t.name));
     }
     cfg.apply_profile();
+    if cfg.shipping_targets().next().is_none() {
+        let why = if ignored.is_empty() {
+            "no target runs: no backup:Target object is valid".to_string()
+        } else {
+            format!(
+                "no target runs: no backup:Target object is valid, and the instance targets of base:settings are ignored while the module is installed ({})",
+                ignored.join(", ")
+            )
+        };
+        state.alerts.insert("nothing-runs".into(), why);
+    }
 }
 
 fn api_error(e: ApiError) -> ConfigError {

@@ -30,12 +30,49 @@ use std::time::Duration;
 
 /// A full record at least this often.
 pub const FULL_EVERY: Duration = Duration::from_secs(86400);
+
+/// How often a full record is due: [`FULL_EVERY`], or every 30 s when tests shorten the retention
+/// (`I3CM_SHIPPER_SHORT_RETENTION=1`), so that a full record lies within it.
+pub fn full_every() -> Duration {
+    if std::env::var(crate::config::SHORT_RETENTION).is_ok_and(|v| v == "1") {
+        Duration::from_secs(30)
+    } else {
+        FULL_EVERY
+    }
+}
 /// The most records looked at in one pass of the retention.
 pub const RETENTION_MAX: usize = 5000;
 /// Records deleted per order.
 pub const DELETE_BATCH: usize = 100;
-/// The longest a detail of an alert stands in a record.
-const DETAIL_MAX: usize = 1000;
+/// The longest a detail of an alert stands in a record (one line).
+const DETAIL_MAX: usize = 300;
+/// The most record ids the drone remembers as its own (see [`note_run`]).
+const KNOWN_MAX: usize = 50_000;
+
+/// Ids of records of runs this process wrote or deleted. A deletion is written by the kernel as
+/// rows of `object_change` and `object_state` only, which do not say the object was a record:
+/// the ids the drone deleted itself tell.
+fn known() -> &'static std::sync::Mutex<(std::collections::VecDeque<String>, BTreeSet<String>)> {
+    static K: std::sync::OnceLock<std::sync::Mutex<(std::collections::VecDeque<String>, BTreeSet<String>)>> = std::sync::OnceLock::new();
+    K.get_or_init(Default::default)
+}
+
+/// Remember an id as a record of a run.
+pub fn note_run(id: &str) {
+    let mut k = known().lock().unwrap_or_else(|e| e.into_inner());
+    if k.1.insert(id.to_string()) {
+        k.0.push_back(id.to_string());
+        if k.0.len() > KNOWN_MAX
+            && let Some(old) = k.0.pop_front()
+        {
+            k.1.remove(&old);
+        }
+    }
+}
+
+fn is_known_run(id: &str) -> bool {
+    known().lock().unwrap_or_else(|e| e.into_inner()).1.contains(id)
+}
 
 /// Whether a transaction (its lines as the kernel delivered them) only created, changed or
 /// deleted records of runs: its rows are only of the tables of objects (`object`,
@@ -59,7 +96,7 @@ pub fn only_run_records(lines: &[String]) -> bool {
             _ => return false,
         };
         let Some(id) = id else { return false };
-        if t == table || (t == "object_type" && row["typeName"] == objects::RUN) {
+        if t == table || (t == "object_type" && row["typeName"] == objects::RUN) || is_known_run(id) {
             runs.insert(id.to_string());
         } else if t == "object_type" {
             return false;
@@ -91,6 +128,9 @@ pub struct TargetLog {
     pub tenants: BTreeMap<String, Reported>,
     pub set: Option<String>,
     pub sealed: bool,
+    /// The holders' recipients the last record knew.
+    #[serde(default)]
+    pub holders: BTreeSet<String>,
 }
 
 /// The records of every target, kept in `state/runlog.json`.
@@ -148,6 +188,8 @@ pub struct TargetView {
     pub tenants: Vec<TenantView>,
     pub alerts: Vec<Alert>,
     pub hints: Vec<String>,
+    /// The recipients of the target's holders.
+    pub holders: Vec<String>,
 }
 
 fn alert_key(a: &Alert) -> String {
@@ -160,12 +202,12 @@ pub fn due(log: Option<&TargetLog>, v: &TargetView, now: DateTime<Utc>, interval
     let empty = TargetLog::default();
     let log = log.unwrap_or(&empty);
     let since = |t: Option<DateTime<Utc>>, d: Duration| t.is_none_or(|t| (now - t).to_std().unwrap_or_default() >= d);
-    let full = since(log.last_full_at, FULL_EVERY);
+    let full = since(log.last_full_at, full_every());
     let interval_ok = since(log.last_at, interval);
     let progressed = v.tenants.iter().any(|t| {
         let r = log.tenants.get(&t.id).cloned().unwrap_or_default();
         t.marker() != (r.foreign, r.complete_foreign)
-    }) || (log.last_at.is_some() && (v.set != log.set || v.sealed != log.sealed));
+    }) || (log.last_at.is_some() && (v.set != log.set || v.sealed != log.sealed || added_holders(log, v).next().is_some()));
     let alerts: BTreeSet<String> = v.alerts.iter().map(alert_key).collect();
     let alerts_changed = alerts != log.alerts;
     if interval_ok && (full || progressed || alerts_changed) {
@@ -185,11 +227,18 @@ fn level(l: &str) -> &str {
     }
 }
 
-fn cut(s: &str) -> String {
+/// The holders of the view the last record did not know (none before the first record).
+fn added_holders<'a>(log: &'a TargetLog, v: &'a TargetView) -> impl Iterator<Item = &'a String> {
+    v.holders.iter().filter(move |h| log.last_at.is_some() && !log.holders.contains(*h))
+}
+
+/// One line, at most [`DETAIL_MAX`] characters.
+pub fn cut(s: &str) -> String {
+    let s = s.replace(['\n', '\r'], " ");
     if s.chars().count() > DETAIL_MAX {
         s.chars().take(DETAIL_MAX).collect::<String>() + "…"
     } else {
-        s.to_string()
+        s
     }
 }
 
@@ -224,6 +273,10 @@ pub fn record(log: Option<&TargetLog>, v: &TargetView, drone: &str, now: DateTim
         && log.set.as_ref() != Some(s)
     {
         events.push(json!({"kind": "new_set", "at": objects::time(v.set_started_at.unwrap_or(now)), "detail": s}));
+    }
+    for h in added_holders(log, v) {
+        let short: String = h.chars().take(16).collect();
+        events.push(json!({"kind": "holder_added", "at": objects::time(now), "detail": format!("{short}…")}));
     }
     if v.sealed && !log.sealed {
         events.push(json!({"kind": "snapshot_complete", "at": objects::time(now), "detail": v.set}));
@@ -274,6 +327,7 @@ pub fn written(log: &mut TargetLog, v: &TargetView, now: DateTime<Utc>, full: bo
     }
     log.set = v.set.clone();
     log.sealed = v.sealed;
+    log.holders = v.holders.iter().cloned().collect();
 }
 
 /// Write a record in the room `backup`: the id of the new object.
@@ -281,7 +335,9 @@ pub async fn write(objects: &Objects, room: &str, attrs: Value) -> Result<String
     let a = objects
         .order(vec![json!({"op": "create", "ref": "run", "room": room, "types": {objects::RUN: attrs}})])
         .await?;
-    Ok(a["created"]["run"].as_str().unwrap_or_default().to_string())
+    let id = a["created"]["run"].as_str().unwrap_or_default().to_string();
+    note_run(&id);
+    Ok(id)
 }
 
 /// A record found by the retention.
@@ -293,53 +349,82 @@ pub struct Found {
     pub full: bool,
 }
 
-/// Which of the drone's records older than the cut-off go: all, but the newest full one of each
-/// target that has no full record after the cut-off (`newer_full`).
-pub fn to_delete(found: &[Found], newer_full: &BTreeSet<String>) -> Vec<String> {
-    let mut keep: BTreeMap<&str, &Found> = BTreeMap::new();
+/// Which of the drone's records older than the cut-off go. A target with a full record after the
+/// cut-off (`newer_full`) loses all of them. Otherwise its newest full record among them stays,
+/// and so does every record after it (the page reads the newest full record and all later ones);
+/// the older ones go. A target that is no longer configured (not in `current`) loses even those
+/// once they are older than `gone_cut`.
+pub fn to_delete(found: &[Found], newer_full: &BTreeSet<String>, current: &BTreeSet<String>, gone_cut: DateTime<Utc>) -> Vec<String> {
+    let mut keep_from: BTreeMap<&str, DateTime<Utc>> = BTreeMap::new();
     for f in found.iter().filter(|f| f.full && !newer_full.contains(&f.target)) {
-        let k = keep.entry(&f.target).or_insert(f);
-        if (&f.at, &f.id) > (&k.at, &k.id) {
-            *k = f;
+        if let Some(a) = at_of(&f.at) {
+            let k = keep_from.entry(&f.target).or_insert(a);
+            if a > *k {
+                *k = a;
+            }
         }
     }
-    let kept: BTreeSet<&str> = keep.values().map(|f| f.id.as_str()).collect();
-    found.iter().filter(|f| !kept.contains(f.id.as_str())).map(|f| f.id.clone()).collect()
+    found
+        .iter()
+        .filter(|f| {
+            let at = at_of(&f.at);
+            let kept = keep_from.get(f.target.as_str()).is_some_and(|k| at.is_none_or(|a| a >= *k));
+            let abandoned = !current.contains(&f.target) && at.is_some_and(|a| a < gone_cut);
+            !kept || abandoned
+        })
+        .map(|f| f.id.clone())
+        .collect()
 }
 
-/// Delete the drone's own records older than `retention`, never the newest full one of a target:
-/// the number deleted.
-pub async fn retention(objects: &Objects, drone: &str, retention: Duration, now: DateTime<Utc>) -> Result<usize, ApiError> {
-    let cut = now - chrono::Duration::from_std(retention).unwrap_or_default();
-    // the simple filter on `at`; the drone is checked on the objects read. The drone needs `read`
-    // on `backup:Run` (the profile `backup:drone`): without it the list is empty
-    let q = format!("attr=at&to={}", objects::enc(&objects::time(cut)));
-    let (ids, _) = objects.list(objects::RUN, &q, RETENTION_MAX).await?;
+/// What a pass of the retention did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pass {
+    pub deleted: usize,
+    /// More old records wait than one pass reads: the next pass follows at once.
+    pub more: bool,
+}
+
+/// Delete the drone's own records older than `retention`, never the newest full one of a target
+/// nor those after it; records of targets no longer in `current` go after twice the retention.
+/// The list is narrowed to the drone on the kernel (`where` with a period on `at`).
+pub async fn retention(objects: &Objects, drone: &str, retention: Duration, now: DateTime<Utc>, current: &BTreeSet<String>) -> Result<Pass, ApiError> {
+    let span = chrono::Duration::from_std(retention).unwrap_or_default();
+    let cut = now - span;
+    let mine = format!("drone = {}", objects::literal(drone));
+    let q = format!("where={}&attr=at&to={}", objects::enc(&mine), objects::enc(&objects::time(cut)));
+    let (ids, more) = objects.list(objects::RUN, &q, RETENTION_MAX).await?;
     if ids.is_empty() {
-        return Ok(0);
+        return Ok(Pass::default());
     }
     let found = runs_of(objects, &ids, drone).await?;
     let mut newer_full = BTreeSet::new();
-    let targets: BTreeSet<String> = found.iter().filter(|f| f.full).map(|f| f.target.clone()).collect();
+    let targets: BTreeSet<String> = found.iter().map(|f| f.target.clone()).collect();
     for t in targets {
         let w = format!("drone = {} and target = {} and full = true", objects::literal(drone), objects::literal(&t));
-        let (full, _) = objects.list(objects::RUN, &format!("where={}", objects::enc(&w)), FULL_MAX).await?;
-        let newer = runs_of(objects, &full, drone).await?.iter().any(|f| f.target == t && at_of(&f.at).is_some_and(|a| a > cut));
-        if newer {
+        let q = format!("where={}&attr=at&from={}", objects::enc(&w), objects::enc(&objects::time(cut)));
+        let (newer, _) = objects.list(objects::RUN, &q, 1).await?;
+        if !newer.is_empty() {
             newer_full.insert(t);
         }
     }
-    let gone = to_delete(&found, &newer_full);
+    let gone = to_delete(&found, &newer_full, current, cut - span);
     let mut n = 0;
     for chunk in gone.chunks(DELETE_BATCH) {
+        for id in chunk {
+            note_run(id);
+        }
         objects.order(chunk.iter().map(|id| json!({"op": "delete", "id": id})).collect()).await?;
         n += chunk.len();
     }
-    Ok(n)
+    Ok(Pass { deleted: n, more: more && n > 0 })
 }
 
-/// The most full records of one target read to find one after the cut-off.
-const FULL_MAX: usize = 1000;
+/// Whether the drone can read its own records: one of them, any age.
+pub async fn readable(objects: &Objects, drone: &str) -> Result<bool, ApiError> {
+    let w = format!("drone = {}", objects::literal(drone));
+    let (ids, _) = objects.list(objects::RUN, &format!("where={}", objects::enc(&w)), 1).await?;
+    Ok(!ids.is_empty())
+}
 
 fn at_of(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
@@ -500,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn retention_keeps_the_newest_full_record() {
+    fn retention_keeps_the_newest_full_record_and_those_after_it() {
         let f = |id: &str, t: &str, at: &str, full: bool| Found {
             id: id.into(),
             target: t.into(),
@@ -508,17 +593,53 @@ mod tests {
             full,
         };
         let found = vec![
+            f("0", "a", "2025-12-31T00:00:00Z", false),
             f("1", "a", "2026-01-01T00:00:00Z", true),
             f("2", "a", "2026-01-02T00:00:00Z", true),
             f("3", "a", "2026-01-03T00:00:00Z", false),
             f("4", "b", "2026-01-01T00:00:00Z", true),
+            f("5", "b", "2025-12-01T00:00:00Z", false),
         ];
-        let mut gone = to_delete(&found, &BTreeSet::new());
+        let current = BTreeSet::from(["a".to_string(), "b".to_string()]);
+        let long_ago = at_of("2000-01-01T00:00:00Z").unwrap();
+        let mut gone = to_delete(&found, &BTreeSet::new(), &current, long_ago);
         gone.sort();
-        assert_eq!(gone, vec!["1", "3"]);
-        // a newer full record of b after the cut-off: its old one goes as well
-        let mut gone = to_delete(&found, &BTreeSet::from(["b".to_string()]));
+        assert_eq!(gone, vec!["0", "1", "5"], "the newest full one of a stays, and the record after it");
+        // a newer full record of b after the cut-off: its old ones go as well
+        let mut gone = to_delete(&found, &BTreeSet::from(["b".to_string()]), &current, long_ago);
         gone.sort();
-        assert_eq!(gone, vec!["1", "3", "4"]);
+        assert_eq!(gone, vec!["0", "1", "4", "5"]);
+        // b is no longer configured: after twice the retention even its newest full one goes
+        let mut gone = to_delete(&found, &BTreeSet::new(), &BTreeSet::from(["a".to_string()]), at_of("2026-01-05T00:00:00Z").unwrap());
+        gone.sort();
+        assert_eq!(gone, vec!["0", "1", "4", "5"]);
+    }
+
+    #[test]
+    fn deletions_of_own_records_beget_no_record() {
+        // as the kernel writes a delete: object_change and object_state only
+        let id = "d0d0d0d0-run";
+        let del = vec![
+            r#"{"seq":48,"txn":{"id":70,"seq":48}}"#.to_string(),
+            format!(r#"{{"seq":48,"table":"object_change","op":"opened","row":{{"objectId": "{id}", "txn": 70, "kind": 2}}}}"#),
+            format!(r#"{{"seq":48,"table":"object_state","op":"closed","row":{{"objectId": "{id}", "validFrom": 65}}}}"#),
+            format!(r#"{{"seq":48,"table":"object_state","op":"opened","row":{{"objectId": "{id}", "deletedAt": "2026-12-20T14:30:32Z"}}}}"#),
+        ];
+        assert!(!only_run_records(&del), "an object the drone does not know as a record");
+        note_run(id);
+        assert!(only_run_records(&del));
+    }
+
+    #[test]
+    fn a_holder_added_is_an_event() {
+        let mut log = TargetLog::default();
+        let mut v = view(vec![tv(5, 5, 5)], vec![]);
+        v.holders = vec!["age1aaa".into()];
+        written(&mut log, &v, at(0), true, false);
+        v.holders.push("age1bbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+        assert_eq!(due(Some(&log), &v, at(1000), MIN5), Some((false, false)));
+        let r = record(Some(&log), &v, "d1", at(1000), false);
+        assert_eq!(r["events"][0]["kind"], "holder_added");
+        assert_eq!(r["events"][0]["detail"], "age1bbbbbbbbbbbb…");
     }
 }

@@ -53,8 +53,19 @@ target, never in objects: a restore of the operator tenant would otherwise turn 
 **Full records and retention.** A record names only the tenants whose state advanced. At least every
 24 hours the drone writes a full record (`full: true`) that names every tenant of its scope for
 the target, so that a reader needs nothing older than the newest full record of each drone and
-target. The drone deletes its own records after its retention time (`run_retention`, 30 days by
-default), never the newest full one.
+target. The drone writes a record at most every `run_interval` (5 minutes by default, 10 s to
+1 d) and deletes its own records after its retention time (`run_retention`, 30 days by default,
+2 d to 3650 d), never the newest full one of a target nor any after it; the records of a target
+that no longer exists go after twice the retention time.
+
+**How the drone takes the objects.** With the module installed, the shipper drone of the
+operator tenant takes its instance targets from the `backup:Target` objects (read every minute)
+and ignores the instance targets of its settings, with a hint; replicas and tenant targets of the
+settings stay. While no target object is readable (none yet, or the drone lacks `backup:drone`),
+the settings' targets keep running and `backup.config_invalid` says why. The credentials stay in
+the drone's secret `s3-credentials` under the target's name: renaming a target makes it a new
+target, which needs an entry under the new name and begins a new set. The drone's checks above
+fail only the object concerned (`backup.config_invalid` for its target).
 
 ## Profiles
 
@@ -90,8 +101,14 @@ in the views of the module `tasks`.
 A kernel before 0.12.9 bundles `tasks` 0.6, which has no attribute `role` (`attribute.unknown`),
 and with `tasks` 0.7 reserves the role for the module's own carrier (`tasks.role_reserved`). The
 drone then attaches the task without a role while it runs and logs this once; such a task is
-found in the target's room, not by the role. Unreachable after the retries means: no write to
-the target succeeded for `alerts.warn`.
+found in the target's room, not by the role, and a person may close it: it then stays closed
+until the cause changes (another message). Unreachable after the retries means: no write to the
+target succeeded for `alerts.warn`, counted from the drone's start.
+
+The drone writes `origin: "backup"` and touches only tasks with that origin: a task someone else
+attached to a target is neither changed nor detached (the part type can be attached only once,
+so the drone's message waits until that task is gone). Before detaching, the drone ends the
+links at the task's ends (and any end the kernel names in its refusal).
 
 ## The page "Backup"
 

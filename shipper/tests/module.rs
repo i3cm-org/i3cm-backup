@@ -347,8 +347,8 @@ async fn an_alert_writes_a_record_at_once_and_a_flapping_one_waits() {
 }
 
 #[tokio::test]
-async fn the_drone_deletes_its_old_records_but_the_newest_full_one() {
-    let mut d = Dep::new(&["inhouse"], settings(json!({"run_retention": "2h"}))).await;
+async fn the_drone_deletes_its_old_records_and_deletions_beget_no_record() {
+    let mut d = Dep::new(&["inhouse"], settings(json!({"run_retention": "2d"}))).await;
     d.k.install_module(&d.ops);
     d.target("inhouse", json!({"plaintext": true}), None);
     // a record of another drone is never touched
@@ -361,17 +361,48 @@ async fn the_drone_deletes_its_old_records_but_the_newest_full_one() {
         d.at(i * 600).await;
     }
     assert_eq!(d.runs().into_iter().filter(|r| r["drone"] == "backup-1").count(), 4);
-    // three hours on: the old records go, the newest full one (the first) stays
-    d.at(3 * 3600 + 1900).await;
+    // a day on: a full record, and the four are younger than the retention: all stay
+    d.at(86400 + 100).await;
+    assert_eq!(d.runs().into_iter().filter(|r| r["drone"] == "backup-1").count(), 5);
+    // two days and more after the first ones: they go; the full records of the second and the
+    // third day stay
+    d.at(2 * 86400 + 3 * 3600).await;
     let mine: Vec<Value> = d.runs().into_iter().filter(|r| r["drone"] == "backup-1").collect();
-    assert_eq!(mine.len(), 1, "{mine:?}");
-    assert_eq!(mine[0]["full"], true);
+    assert_eq!(mine.len(), 2, "{mine:?}");
+    assert!(mine.iter().all(|r| r["full"] == true), "{mine:?}");
     assert!(d.k.object(&other).is_some(), "another drone's record stays");
-    // the deletions are records of runs only: no record follows from them
+    // the deletions are written as the kernel writes them (object_change, object_state): the
+    // drone knows the ids, no record follows from them
     let n = d.runs().len();
-    d.at(3 * 3600 + 2600).await;
-    d.at(3 * 3600 + 3300).await;
-    assert_eq!(d.runs().len(), n);
+    let ops = d.ops.clone();
+    let before = d.k.seq(&ops);
+    for k in 1..=4 {
+        d.at(2 * 86400 + 3 * 3600 + k * 600).await;
+    }
+    assert_eq!(d.runs().len(), n, "deletions beget no records");
+    assert!(d.k.seq(&ops) >= before);
+}
+
+#[tokio::test]
+async fn retention_reads_past_one_page_and_only_the_drones_own() {
+    let mut d = Dep::new(&["inhouse"], settings(json!({"run_retention": "2d"}))).await;
+    d.k.install_module(&d.ops);
+    d.target("inhouse", json!({"plaintext": true}), None);
+    d.at(0).await;
+    // many old records of this drone, more than one page of a list (500), and of another drone
+    for i in 0..1200 {
+        d.k.insert_object(
+            json!({"backup:Run": {"drone": "backup-1", "target": "inhouse", "at": format!("2000-01-01T00:{:02}:{:02}.000000Z", i / 60 % 60, i % 60), "full": i == 0}}),
+        );
+    }
+    for i in 0..600 {
+        d.k.insert_object(json!({"backup:Run": {"drone": "other", "target": "inhouse", "at": format!("1999-01-01T00:{:02}:{:02}.000000Z", i / 60 % 60, i % 60), "full": false}}));
+    }
+    d.at(3600 + 10).await;
+    let runs = d.runs();
+    let mine = runs.iter().filter(|r| r["drone"] == "backup-1").count();
+    let theirs = runs.iter().filter(|r| r["drone"] == "other").count();
+    assert_eq!((mine, theirs), (1, 600), "every old record of the drone goes (a full one after the cut-off exists)");
 }
 
 #[tokio::test]
@@ -401,6 +432,8 @@ async fn tasks_with_a_role_fall_back_without_and_links_are_ended_before_the_deta
         assert_eq!(tries, if role { 2 } else { 1 }, "no_role {no_role} reserved {reserved}");
         // someone assigns the task to a person; the fix detaches it, ending that link first
         d.k.link(&b, "assignees", &mock::uuid());
+        // an end of a later version of tasks the drone does not know: the kernel names it
+        d.k.link(&b, "watchers", &mock::uuid());
         d.secret("s3-credentials", creds(&["a", "b", "c"]));
         d.at(60).await;
         assert!(d.task(&b).is_none() && d.task(&c).is_none());
@@ -408,7 +441,7 @@ async fn tasks_with_a_role_fall_back_without_and_links_are_ended_before_the_deta
             d.r()
                 .task_log
                 .iter()
-                .any(|x| matches!(x, Done::Detached { target, unlinked } if target == "b" && unlinked == &vec!["assignees".to_string()]))
+                .any(|x| matches!(x, Done::Detached { target, unlinked } if target == "b" && unlinked == &vec!["assignees".to_string(), "watchers".to_string()]))
         );
         // a new cause attaches anew, fresh
         d.secret("s3-credentials", creds(&["a"]));
@@ -441,13 +474,111 @@ async fn a_target_that_cannot_be_written_to_gets_a_task_after_alerts_warn() {
 }
 
 #[tokio::test]
+async fn without_a_readable_target_object_the_settings_keep_running_with_an_alert() {
+    let old = json!([{"name": "old", "encrypt": false, "s3": {"endpoint": "https://s3.example.org", "bucket": "old"}}]);
+    let mut d = Dep::new(&["old", "inhouse"], settings(json!({"target": old}))).await;
+    d.k.install_module(&d.ops);
+    // no target readable (none created yet, or no profile backup:drone): the settings go on
+    d.at(0).await;
+    assert_eq!(d.targets(), vec!["old"]);
+    let keys = |d: &Dep| -> Vec<String> {
+        d.r.as_ref()
+            .unwrap()
+            .alerts()
+            .iter()
+            .filter(|a| a.id == "backup.config_invalid")
+            .map(|a| a.chain.clone().unwrap_or_default())
+            .collect()
+    };
+    assert!(keys(&d).iter().any(|k| k.contains("module-unreadable")), "{:?}", keys(&d));
+    // a target object comes: it rules, the alert ends
+    let t = d.target("inhouse", json!({"plaintext": true}), None);
+    d.at(60).await;
+    assert_eq!(d.targets(), vec!["inhouse"]);
+    assert!(keys(&d).is_empty(), "{:?}", keys(&d));
+    // the object listed but not readable for a moment: the configuration in effect stays
+    d.k.module().hidden.insert(t.clone());
+    d.at(120).await;
+    assert_eq!(d.targets(), vec!["inhouse"]);
+    assert!(d.r().module.as_ref().unwrap().invalid.is_empty());
+    d.k.module().hidden.clear();
+    // the only object made invalid: nothing runs, and an alert says so
+    d.k.update_part(&t, "backup:Target", json!({"endpoint": "http://s3.example.org"}));
+    d.at(180).await;
+    assert!(d.targets().is_empty());
+    assert!(keys(&d).iter().any(|k| k.contains("nothing-runs")), "{:?}", keys(&d));
+    d.k.update_part(&t, "backup:Target", json!({"endpoint": "https://s3.example.org"}));
+    d.at(210).await;
+    assert_eq!(d.targets(), vec!["inhouse"]);
+    // the module gone for one reading changes nothing; for two, the settings rule again
+    d.k.module().installed = false;
+    d.at(240).await;
+    assert_eq!(d.targets(), vec!["inhouse"]);
+    d.at(300).await;
+    assert_eq!(d.targets(), vec!["old"]);
+    assert!(d.r().module.is_none());
+}
+
+#[tokio::test]
+async fn a_kernel_without_the_rooms_route_has_no_module() {
+    let old = json!([{"name": "old", "encrypt": false, "s3": {"endpoint": "https://s3.example.org", "bucket": "old"}}]);
+    let mut d = Dep::new(&["old"], settings(json!({"target": old}))).await;
+    d.k.module().no_rooms_route = true;
+    d.at(0).await;
+    assert_eq!(d.targets(), vec!["old"]);
+    assert!(d.r().module.is_none());
+    assert!(d.r.as_ref().unwrap().alerts().is_empty(), "{:?}", d.r.as_ref().unwrap().alerts());
+}
+
+#[tokio::test]
+async fn a_task_the_drone_did_not_attach_is_left_alone() {
+    let mut d = Dep::new(&["a"], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let a = d.target("a", json!({"plaintext": true}), None);
+    let b = d.target("b", json!({"plaintext": true}), None);
+    // a person's tasks on both targets: a has no cause, b is not ready
+    let mine = json!({"subject": "check the bucket's lifecycle", "status": "in_progress", "origin": "mail"});
+    for id in [&a, &b] {
+        d.k.apply_order(&json!({"ops": [{"op": "attach", "id": id, "type": "tasks:Task", "values": mine}]}))
+            .unwrap();
+        d.k.link(id, "assignees", &mock::uuid());
+    }
+    for s in [0, 60, 120] {
+        d.at(s).await;
+    }
+    assert_eq!(d.task(&a).unwrap(), mine, "no cause: not detached");
+    assert_eq!(d.task(&b).unwrap(), mine, "a cause: not overwritten, not reopened");
+    assert!(d.r().task_log.is_empty(), "{:?}", d.r().task_log);
+}
+
+#[tokio::test]
+async fn without_a_role_a_task_a_person_closed_stays_closed_until_the_cause_changes() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    d.k.module().no_role = true;
+    let t = d.target("a", json!({"plaintext": true}), None);
+    d.at(0).await;
+    assert_eq!(d.task(&t).unwrap()["status"], "open");
+    d.k.update_part(&t, "tasks:Task", json!({"status": "done"}));
+    d.at(60).await;
+    assert_eq!(d.task(&t).unwrap()["status"], "done", "the same cause: it stays closed");
+    // another cause: the message changes and the task opens again
+    d.k.update_part(&t, "backup:Target", json!({"endpoint": "http://s3.example.org"}));
+    d.at(120).await;
+    let task = d.task(&t).unwrap();
+    assert_eq!(task["status"], "open");
+    assert!(task["subject"].as_str().unwrap().contains("is invalid"), "{task}");
+}
+
+#[tokio::test]
 async fn without_the_drones_right_the_module_says_so() {
     let mut d = Dep::new(&["inhouse"], settings(json!({}))).await;
     d.k.install_module(&d.ops);
     // no target readable (no target, or no profile backup:drone)
     d.at(0).await;
     let m = d.r().module.clone().unwrap();
-    assert!(m.hints.iter().any(|h| h.contains("backup:drone")), "{:?}", m.hints);
+    assert!(m.alerts.values().any(|h| h.contains("backup:drone")), "{:?}", m.alerts);
+    assert!(m.alerts.contains_key("nothing-runs"), "{:?}", m.alerts);
     assert!(d.targets().is_empty());
     // the object API down: the configuration in effect stays
     d.target("inhouse", json!({"plaintext": true}), None);

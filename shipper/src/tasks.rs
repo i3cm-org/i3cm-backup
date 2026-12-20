@@ -12,7 +12,14 @@
 //! * **Attaching again** starts a fresh task (`tasks` 0.7 and later clear what the attach does not
 //!   write): every value the task needs goes into the attach.
 //! * **Detaching** needs the ends of the task part free: links someone made (assignees, a related
-//!   object) are ended in the same order, before the detach.
+//!   object) are ended in the same order, before the detach. An end the kernel names in a refusal
+//!   (`reference.type_lost`, an end of a later version of `tasks`) is ended too, and the detach
+//!   tried again.
+//! * **Only its own tasks:** the drone writes `origin: "backup"` and touches only parts with that
+//!   origin. A task someone else attached to a target stays as it is (logged once when the drone
+//!   would have needed the part).
+//! * **Closed by a person:** a task whose subject is unchanged stays closed (without a role,
+//!   `tasks` lets a person close it); a new cause (another subject) opens it again.
 
 use crate::discovery::{ModuleState, TaskPart};
 use crate::objects::{self, ApiError, Objects};
@@ -34,6 +41,8 @@ pub const TASK_ENDS: [&str; 10] = [
     "concerns",
     "escalateTo",
 ];
+/// The origin of the drone's tasks.
+pub const ORIGIN: &str = "backup";
 /// The longest subject.
 const SUBJECT_MAX: usize = 300;
 
@@ -51,12 +60,18 @@ pub enum Done {
 pub struct Tasks {
     /// Whether a role is taken: unknown until the first attach.
     pub role: Option<bool>,
+    /// Targets whose foreign task was logged.
+    foreign: std::collections::BTreeSet<String>,
 }
 
-/// Whether a refusal is about the role: the attribute is unknown (`tasks` before 0.7), or only the
-/// module's carrier may write it (kernel before 0.12.9).
+/// Whether a refusal is about the role, by its error id: the attribute `role` is unknown (`tasks`
+/// before 0.7), or only the module's carrier may write it (kernel before 0.12.9).
 pub fn refuses_role(e: &ApiError) -> bool {
-    (e.mentions("attribute.unknown") && e.mentions("role")) || e.mentions("tasks.role_reserved") || e.mentions("tasks.role_invalid")
+    match e.id() {
+        "attribute.unknown" => e.attribute() == Some("role"),
+        "tasks.role_reserved" | "tasks.role_invalid" => true,
+        _ => false,
+    }
 }
 
 fn subject(s: &str) -> String {
@@ -73,11 +88,27 @@ impl Tasks {
     /// update the message, or detach. What was done, one entry per change.
     pub async fn sync(&mut self, objects: &Objects, module: &mut ModuleState, want: &BTreeMap<String, String>) -> Vec<Done> {
         let mut out = vec![];
+        self.foreign
+            .retain(|n| module.targets.get(n).is_some_and(|o| o.task.as_ref().is_some_and(|t| t.origin.as_deref() != Some(ORIGIN))));
         for (name, obj) in module.targets.iter_mut() {
             let want = want.get(name).map(|s| subject(s));
+            if let Some(t) = &obj.task
+                && t.origin.as_deref() != Some(ORIGIN)
+            {
+                // someone else's task: the part type cannot be attached twice, so the drone's
+                // message waits until that task is detached
+                if want.is_some() && self.foreign.insert(name.clone()) {
+                    tracing::warn!(target = %name, "the target carries a task the drone did not attach; it is left as it is, and the drone's message waits");
+                }
+                continue;
+            }
             let r = match (&want, &obj.task) {
-                (Some(s), None) => self.attach(objects, &obj.id, s).await.map(|role| Done::Attached { target: name.clone(), role }),
-                (Some(s), Some(t)) if &t.subject != s || matches!(t.status.as_str(), "done" | "cancelled") => {
+                (Some(s), None) => match self.attach(objects, &obj.id, s).await {
+                    // attached by an earlier try whose answer was lost: the next reading sees it
+                    Err(e) if e.id() == "type.attached" => Ok(Done::Updated { target: name.clone() }),
+                    r => r.map(|role| Done::Attached { target: name.clone(), role }),
+                },
+                (Some(s), Some(t)) if &t.subject != s => {
                     let mut v = json!({"subject": s});
                     if matches!(t.status.as_str(), "done" | "cancelled") {
                         v["status"] = json!("open");
@@ -87,7 +118,13 @@ impl Tasks {
                         .await
                         .map(|_| Done::Updated { target: name.clone() })
                 }
-                (None, Some(_)) => detach(objects, &obj.id).await.map(|unlinked| Done::Detached { target: name.clone(), unlinked }),
+                (None, Some(_)) => match detach(objects, &obj.id).await {
+                    Err(e) if e.id() == "type.not_attached" => Ok(Done::Detached {
+                        target: name.clone(),
+                        unlinked: vec![],
+                    }),
+                    r => r.map(|unlinked| Done::Detached { target: name.clone(), unlinked }),
+                },
                 _ => continue,
             };
             match r {
@@ -98,9 +135,11 @@ impl Tasks {
                         Done::Detached { .. } => tracing::info!(target = %name, "task detached from the target: the cause is gone"),
                         Done::Failed { .. } => {}
                     }
+                    let status = obj.task.as_ref().map(|t| t.status.clone()).filter(|_| matches!(d, Done::Updated { .. }));
                     obj.task = want.map(|s| TaskPart {
                         subject: s,
-                        status: "open".into(),
+                        status: status.filter(|x| !matches!(x.as_str(), "done" | "cancelled")).unwrap_or_else(|| "open".into()),
+                        origin: Some(ORIGIN.into()),
                     });
                     out.push(d);
                 }
@@ -119,7 +158,7 @@ impl Tasks {
     /// Attach the task; whether with the role.
     async fn attach(&mut self, objects: &Objects, id: &str, subject: &str) -> Result<bool, ApiError> {
         let op = |role: bool| {
-            let mut v = json!({"subject": subject, "status": "open", "origin": "backup"});
+            let mut v = json!({"subject": subject, "status": "open", "origin": ORIGIN});
             if role {
                 v["role"] = json!(ROLE);
             }
@@ -158,9 +197,25 @@ async fn detach(objects: &Objects, id: &str) -> Result<Vec<String>, ApiError> {
             Err(e) => return Err(e),
         }
     }
-    ops.push(json!({"op": "detach", "id": id, "type": objects::TASK}));
-    objects.order(ops).await?;
-    Ok(unlinked)
+    // an end the list does not know (a later version of tasks): the kernel names it
+    for _ in 0..3 {
+        let mut all = ops.clone();
+        all.push(json!({"op": "detach", "id": id, "type": objects::TASK}));
+        match objects.order(all).await {
+            Ok(_) => return Ok(unlinked),
+            Err(e) => {
+                let new: Vec<String> = e.lost_ends().into_iter().filter(|x| !unlinked.contains(x)).collect();
+                if new.is_empty() {
+                    return Err(e);
+                }
+                for end in new {
+                    ops.push(json!({"op": "unlink", "id": id, "end": end}));
+                    unlinked.push(end);
+                }
+            }
+        }
+    }
+    Err(ApiError::Source(crate::source::SourceError::Other("the task's ends could not be freed".into())))
 }
 
 #[cfg(test)]

@@ -31,9 +31,14 @@ The manifest asks for:
    it; nothing starts before.
 2. **Rights and scope.** Give the drone account the profile `base:backupReader` (a person with the
    operator right does this) and set its scope (`base:BackupScope`: some tenants or all). Without
-   a scope the drone sees no tenant.
+   a scope the drone sees no tenant. With the module `backup`, also give it `backup:drone` at the
+   root of the operator tenant: it reads the targets and holders there, writes and deletes its
+   records of runs, and attaches tasks.
 3. **Configuration.** Attach `base:DroneConfig` to the drone account and write the settings
-   ([configuration.md](configuration.md#as-a-drone)). Name the host of every target and of the
+   ([configuration.md](configuration.md#as-a-drone)). With the module `backup`, create the targets
+   and holders as objects instead ([targets from the module](configuration.md#targets-from-the-module-backup));
+   the instance targets of the settings are then ignored. `run_interval` and `run_retention` in
+   the settings set how often the drone writes records of runs and how long it keeps them. Name the host of every target and of the
    webhook as an egress name of the deployment, and approve the names. The drone sees only the
    names asked for (`egressHosts`, when the kernel gives them), not whether they were approved:
    a host that is not asked for gives a warning in the log and in `status`, the target still
