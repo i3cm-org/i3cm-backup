@@ -37,10 +37,14 @@ export class Target {
   bucket!: string;
   /** Only in the operator tenant: the prefix of the target's keys in the bucket. */
   prefix?: string;
-  /** Bucket in the path (`true`, the drone's default) or in the host name. */
-  pathStyle?: boolean;
-  /** Encrypt the backup sets for the holders (`true`); `false` writes them in plain. */
-  encrypt!: boolean;
+  /** `true`: the bucket goes into the host name (virtual-hosted style; every bucket then needs a
+   *  host name of its own in the drone's egress). Missing or `false`: the bucket goes into the path
+   *  (path style), the drone's default. */
+  virtualHost?: boolean;
+  /** `true`: write the backup sets UNENCRYPTED. Missing or `false`: encrypt them for the holders.
+   *  Inverted so that an unticked box in a form never means "unencrypted"; it corresponds to
+   *  `encrypt = !plaintext` in the shipper's configuration file. */
+  plaintext?: boolean;
   /** Who can open the sets: the data key of each set is wrapped for these holders. */
   holders!: Ref<Holder, "targets">[];
   /** Where the store is, as shown in the set's descriptor (informative). */
@@ -73,7 +77,10 @@ export class Holder {
  * target, never in objects. A run that only backed up such records writes none.
  *
  * `tenants` names the tenants whose state advanced since the drone's previous record for the
- * target; a tenant missing there keeps the state of an earlier record.
+ * target; a tenant missing there keeps the state of an earlier record. A full record (`full`)
+ * names every tenant of the drone's scope for the target; the drone writes one at least every 24
+ * hours, so that a reader needs no record older than the newest full one. The drone deletes its
+ * own records after its retention time, never the newest full one.
  */
 @ns("backup")
 @defaultView({ icon: "run.svg" })
@@ -84,6 +91,8 @@ export class Run {
   @indexed target!: string;
   /** When the run ended. */
   @indexed at!: DateTime;
+  /** A full record: `tenants` names every tenant of the scope, advanced or not. */
+  full?: boolean;
   /** The id of the target's current backup set. */
   set?: string;
   /** When the current backup set was started. */

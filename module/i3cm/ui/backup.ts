@@ -3,12 +3,19 @@
 // transaction number; the targets and holders of the tenant with links to their objects, where the
 // frame's form edits them. Everything goes through the public API with the caller's rights.
 import { I3cmElement, ApiError, el, fetchAll, loadBatches, objectHref } from "@i3cm/ui";
-import { runOf, targetRows, formatAge, worstLevel, ageMs } from "./state.ts";
+import { runOf, targetRows, windowStart, formatAge, worstLevel, ageMs } from "./state.ts";
 import type { Head, RunRecord, TargetRow, TenantRow } from "./state.ts";
 
-/** At most this many records of runs are read, newest first. */
-const MAX_RUNS = 2000;
+/** Safety limits on the records read; reaching one is shown on the page. */
+const MAX_FULL = 5000;
+const MAX_RUNS = 20000;
+/** Without full records: this many newest records are read. */
+const MAX_FALLBACK = 2000;
 const PAGE = 500;
+
+/** How the records were read: back to the newest full record of each drone and target, or (while
+ *  drones write no full records) only the newest ones. */
+type ReadMode = "full" | "newest";
 
 interface Summary {
   id: string;
@@ -40,6 +47,8 @@ class Overview extends I3cmElement {
   private loaded = false;
   private note: HTMLElement = el("div", { class: "backup-note", role: "status" });
   private body: HTMLElement = el("div", {});
+  /** False once the kernel refused the caller its highest transaction numbers: not asked again. */
+  private headsReadable = true;
 
   override update(): void {
     if (!this.loaded) {
@@ -66,8 +75,11 @@ class Overview extends I3cmElement {
   }
 
   /** The tenants' highest transaction numbers from the kernel, or null when the caller may not
-   *  read them (the route is for backup readers only). */
+   *  read them. The route answers backup readers; the kernel is to let operators of the operator
+   *  tenant read it as well, and then this page uses it. Until then the page uses the numbers the
+   *  drones reported. */
   private async heads(): Promise<Map<string, Head> | null> {
+    if (!this.headsReadable) return null;
     try {
       const a = await this.json<{ tenants?: Array<{ id?: string; name?: string; seq?: number; lastSeqAt?: string | null; purged?: boolean }> }>("/v1/backup/tenants");
       const m = new Map<string, Head>();
@@ -79,34 +91,71 @@ class Overview extends I3cmElement {
       }
       return m;
     } catch (e) {
-      if (e instanceof ApiError && (e.status === 403 || e.status === 404)) return null;
+      if (e instanceof ApiError && e.error_id === "backup.right_required") {
+        this.headsReadable = false;
+        return null;
+      }
       throw e;
     }
   }
 
-  /** The newest records of runs, at most MAX_RUNS; `truncated` when there are more. */
-  private async runs(): Promise<{ runs: RunRecord[]; truncated: boolean }> {
+  /** The ids of a list route paged by key, at most `max`; `truncated` only when more follow. */
+  private async listIds(base: string, max: number): Promise<{ ids: string[]; truncated: boolean }> {
     const ids: string[] = [];
     let after: string | null = null;
-    let truncated = false;
     for (;;) {
-      const q: string = `/v1/types/backup%3ARun/objects?attr=at&desc=true&limit=${PAGE}` + (after ? `&after=${encodeURIComponent(after)}` : "");
+      const room = max - ids.length;
+      // one more than there is room for tells whether more follow
+      const want = Math.min(PAGE, room + 1);
+      const q: string = `${base}&limit=${want}` + (after ? `&after=${encodeURIComponent(after)}` : "");
       const page = await this.json<Summary[]>(q);
-      for (const s of page) ids.push(s.id);
-      if (page.length < PAGE) break;
-      if (ids.length >= MAX_RUNS) {
-        truncated = true;
-        break;
-      }
+      for (const x of page.slice(0, room)) ids.push(x.id);
+      if (page.length > room) return { ids, truncated: true };
+      if (page.length < want) return { ids, truncated: false };
       after = page[page.length - 1]!.id;
     }
-    const objects = await loadBatches<ObjectView>(this.api, ids);
-    const runs: RunRecord[] = [];
-    for (const o of objects) {
+  }
+
+  private async records(ids: string[]): Promise<RunRecord[]> {
+    const out: RunRecord[] = [];
+    for (const o of await loadBatches<ObjectView>(this.api, ids)) {
       const r = runOf(o);
-      if (r) runs.push(r);
+      if (r) out.push(r);
     }
-    return { runs, truncated };
+    return out;
+  }
+
+  /**
+   * The records of runs the page needs: the full records, then every record from the oldest of
+   * the newest full records per drone and target on. Without any full record, the newest
+   * MAX_FALLBACK records. `truncated` when a safety limit cut the reading short.
+   */
+  private async runs(): Promise<{ runs: RunRecord[]; truncated: boolean; mode: ReadMode }> {
+    const list = "/v1/types/backup%3ARun/objects?";
+    const full = await this.listIds(list + "where=" + encodeURIComponent("full = true"), MAX_FULL);
+    const fulls = (await this.records(full.ids)).filter((r) => r.full);
+    const start = windowStart(fulls);
+    const rest = start
+      ? await this.listIds(list + "attr=at&from=" + encodeURIComponent(start), MAX_RUNS)
+      : await this.listIds(list + "attr=at&desc=true", MAX_FALLBACK);
+    const have = new Set(fulls.map((r) => r.id));
+    const runs = [...fulls, ...(await this.records(rest.ids.filter((id) => !have.has(id))))];
+    return { runs, truncated: full.truncated || rest.truncated, mode: start ? "full" : "newest" };
+  }
+
+  /** The ids among `ids` the caller may delete, asked with a dry run of the deletion. */
+  private async deletable(ids: string[]): Promise<Set<string>> {
+    const ok = await Promise.all(
+      ids.map(async (id) => {
+        try {
+          await this.api(`/v1/objects/${encodeURIComponent(id)}?dry_run=true`, { method: "DELETE" });
+          return id;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    return new Set(ok.filter((x): x is string => x !== null));
   }
 
   private async objects(type: string): Promise<{ items: ObjectView[]; truncated: boolean }> {
@@ -121,28 +170,30 @@ class Overview extends I3cmElement {
       const [heads, runs, targets, holders] = await Promise.all([this.heads(), this.runs(), this.objects("backup:Target"), this.objects("backup:Holder")]);
       const now = Date.now();
       const rows = targetRows(runs.runs, heads, me._tenant?.id ?? null, now);
+      const [holderLists, mayDelete] = await Promise.all([
+        Promise.all(targets.items.map((o) => fetchAll<Summary>(this.api, `/v1/objects/${encodeURIComponent(o.id)}/ends/holders`))),
+        this.deletable([...targets.items, ...holders.items].map((o) => o.id)),
+      ]);
       const holderNames = new Map<string, string>();
-      for (const o of targets.items) {
-        const { items } = await fetchAll<Summary>(this.api, `/v1/objects/${encodeURIComponent(o.id)}/ends/holders`);
-        holderNames.set(o.id, items.map((h) => h.displayName ?? h.id).join(", "));
-      }
+      targets.items.forEach((o, i) => holderNames.set(o.id, holderLists[i]!.items.map((h) => h.displayName ?? h.id).join(", ")));
       this.note.replaceChildren();
       this.body.replaceChildren(
-        this.runsSection(rows, heads !== null, runs.truncated),
-        this.targetsSection(targets.items, holderNames, targets.truncated),
-        this.holdersSection(holders.items, holders.truncated),
+        this.runsSection(rows, heads !== null, runs.truncated, runs.mode),
+        this.targetsSection(targets.items, holderNames, mayDelete, targets.truncated),
+        this.holdersSection(holders.items, mayDelete, holders.truncated),
       );
     } catch (e) {
       this.fail(e);
     }
   }
 
-  private runsSection(rows: TargetRow[], fromKernel: boolean, truncated: boolean): HTMLElement {
+  private runsSection(rows: TargetRow[], fromKernel: boolean, truncated: boolean, mode: ReadMode): HTMLElement {
     const now = Date.now();
     const s = el("section", {}, el("h3", {}, this.t("backup-ui-runs")));
     s.append(el("p", {}, this.t(fromKernel ? "backup-ui-heads-kernel" : "backup-ui-heads-drone")));
     s.append(el("p", {}, this.t("backup-ui-backlog-estimate")));
-    if (truncated) s.append(el("p", {}, this.t("backup-ui-runs-truncated", { count: MAX_RUNS })));
+    if (mode === "newest") s.append(el("p", { class: "backup-warning" }, this.t("backup-ui-no-full", { count: MAX_FALLBACK })));
+    if (truncated) s.append(el("p", { class: "backup-warning" }, this.t("backup-ui-runs-truncated")));
     if (!rows.length) {
       s.append(el("p", {}, this.t("backup-ui-no-runs")));
       return s;
@@ -168,6 +219,7 @@ class Overview extends I3cmElement {
       } else {
         box.append(el("p", {}, this.t("backup-ui-no-alerts")));
       }
+      if (!r.complete) box.append(el("p", { class: "backup-warning" }, this.t("backup-ui-incomplete")));
       if (r.last.hints.length) box.append(el("ul", {}, ...r.last.hints.map((h) => el("li", {}, h))));
       if (r.last.events.length) box.append(el("ul", {}, ...r.last.events.map((e) => el("li", {}, `${e.at} ${e.kind}`, e.detail ? `: ${e.detail}` : ""))));
       box.append(this.tenantTable(r.tenants, now));
@@ -180,7 +232,7 @@ class Overview extends I3cmElement {
     const b = t.backlog;
     if (b.kind === "none") return this.t("backup-ui-backlog-none");
     if (b.kind === "unknown") return this.t("backup-ui-backlog-unknown");
-    return this.t("backup-ui-backlog-behind", { missing: b.missing, min: formatAge(b.minAgeMs), max: formatAge(b.maxAgeMs) });
+    return this.t(t.headSource === "kernel" ? "backup-ui-backlog-behind-upto" : "backup-ui-backlog-behind", { missing: b.missing, min: formatAge(b.minAgeMs), max: formatAge(b.maxAgeMs) });
   }
 
   private tenantTable(tenants: TenantRow[], now: number): HTMLElement {
@@ -223,10 +275,13 @@ class Overview extends I3cmElement {
           void (async () => {
             try {
               await this.api(`/v1/objects/${encodeURIComponent(id)}`, { method: "DELETE" });
-              this.changed({ id });
               await this.reload();
             } catch (e) {
-              this.fail(e);
+              if (e instanceof ApiError && e.error_id === "rights.denied") {
+                this.note.replaceChildren(el("strong", {}, this.t("backup-ui-error")), ": ", this.t("backup-ui-delete-denied", { name: label }));
+              } else {
+                this.fail(e);
+              }
             }
           })();
         },
@@ -235,7 +290,7 @@ class Overview extends I3cmElement {
     );
   }
 
-  private targetsSection(targets: ObjectView[], holderNames: Map<string, string>, truncated: boolean): HTMLElement {
+  private targetsSection(targets: ObjectView[], holderNames: Map<string, string>, mayDelete: Set<string>, truncated: boolean): HTMLElement {
     const s = el("section", {}, el("h3", {}, this.t("backup-ui-targets")), el("p", {}, this.t("backup-ui-create-hint")));
     if (truncated) s.append(el("p", {}, this.t("backup-ui-list-truncated")));
     if (!targets.length) {
@@ -252,10 +307,10 @@ class Overview extends I3cmElement {
         {},
         el("td", {}, this.link(o.id, name)),
         el("td", {}, text(a["scope"])),
-        el("td", {}, text(a["endpoint"]), " / ", text(a["bucket"]), a["prefix"] ? ` / ${text(a["prefix"])}` : ""),
-        el("td", {}, a["encrypt"] === false ? el("strong", {}, this.t("backup-ui-plain")) : holderNames.get(o.id) ?? ""),
+        el("td", {}, text(a["endpoint"]), " / ", text(a["bucket"]), a["prefix"] ? ` / ${text(a["prefix"])}` : "", a["virtualHost"] === true ? ` (${this.t("backup-ui-virtual-host")})` : ""),
+        el("td", {}, a["plaintext"] === true ? el("strong", {}, this.t("backup-ui-plain")) : holderNames.get(o.id) ?? ""),
         el("td", {}, task["subject"] ? `${text(task["status"])}: ${text(task["subject"])}` : ""),
-        el("td", {}, this.deleteButton(o.id, name)),
+        el("td", {}, mayDelete.has(o.id) ? this.deleteButton(o.id, name) : ""),
       );
     });
     s.append(
@@ -269,7 +324,7 @@ class Overview extends I3cmElement {
     return s;
   }
 
-  private holdersSection(holders: ObjectView[], truncated: boolean): HTMLElement {
+  private holdersSection(holders: ObjectView[], mayDelete: Set<string>, truncated: boolean): HTMLElement {
     const s = el("section", {}, el("h3", {}, this.t("backup-ui-holders")));
     if (truncated) s.append(el("p", {}, this.t("backup-ui-list-truncated")));
     if (!holders.length) {
@@ -283,7 +338,7 @@ class Overview extends I3cmElement {
         ...holders.map((o) => {
           const a = attrsOf(o, "backup:Holder");
           const name = text(a["name"]) || o.id;
-          return el("li", {}, this.link(o.id, name), " ", el("code", {}, text(a["recipient"])), " ", this.deleteButton(o.id, name));
+          return el("li", {}, this.link(o.id, name), " ", el("code", {}, text(a["recipient"])), mayDelete.has(o.id) ? " " : "", mayDelete.has(o.id) ? this.deleteButton(o.id, name) : "");
         }),
       ),
     );

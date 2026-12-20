@@ -1,7 +1,7 @@
 // The logic of the page "Backup" (i3cm/ui/state.ts), without DOM. Node strips the types.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { runOf, targetRows, backlogOf, formatAge, worstLevel, ageMs } from "../i3cm/ui/state.ts";
+import { runOf, targetRows, backlogOf, windowStart, formatAge, worstLevel, ageMs } from "../i3cm/ui/state.ts";
 
 const NOW = Date.parse("2026-12-20T12:00:00Z");
 const OP = "00000000-0000-0000-0000-00000000000a";
@@ -98,6 +98,61 @@ test("counts of an earlier set are not shown as current", () => {
   ];
   const [row] = targetRows(runs, null, OP, NOW);
   assert.equal(row.tenants[0].currentSet, false);
+});
+
+test("a full record ends the reading back of its drone and target", () => {
+  const runs = [
+    run("old", "2026-12-19T08:00:00Z", [{ tenant: T1, shippedSeq: 1, completeSeq: 1 }, { tenant: "gone", shippedSeq: 1, completeSeq: 1 }]),
+    run("full", "2026-12-20T00:00:00Z", [{ tenant: T1, shippedSeq: 4, completeSeq: 4 }], { full: true }),
+    run("new", "2026-12-20T11:00:00Z", [{ tenant: OP, shippedSeq: 7, completeSeq: 7 }]),
+  ];
+  const [row] = targetRows(runs, null, OP, NOW);
+  assert.equal(row.complete, true);
+  assert.deepEqual(row.tenants.map((t) => t.tenant).sort(), [OP, T1].sort());
+  assert.equal(row.tenants.find((t) => t.tenant === T1).entry.completeSeq, 4);
+  const [partial] = targetRows([runs[0], runs[2]], null, OP, NOW);
+  assert.equal(partial.complete, false);
+});
+
+test("windowStart is the oldest of the newest full records per drone and target", () => {
+  const f = (id, drone, at) => runOf(obj(id, { drone, target: "s3-main", at, full: true }));
+  assert.equal(windowStart([]), null);
+  assert.equal(windowStart([run("x", "2026-12-20T10:00:00Z", [])]), null);
+  const start = windowStart([
+    f("a", "d1", "2026-12-18T00:00:00Z"),
+    f("b", "d1", "2026-12-20T00:00:00Z"),
+    f("c", "d2", "2026-12-19T06:00:00Z"),
+  ]);
+  assert.equal(start, "2026-12-19T06:00:00.000Z");
+});
+
+test("runs in a row in the operator tenant: the drone's own records shipped next time leave no backlog", () => {
+  // run 1 reports the operator tenant at 10 (head 10); its own record is transaction 11;
+  // run 2 ships it and reports 11 with head 11 (read before its own record, transaction 12)
+  const r1 = run("r1", "2026-12-20T11:00:00Z", [{ tenant: OP, shippedSeq: 10, completeSeq: 10, headSeq: 10, headAt: "2026-12-20T10:59:00Z" }]);
+  const r2 = run("r2", "2026-12-20T11:05:00Z", [{ tenant: OP, shippedSeq: 11, completeSeq: 11, headSeq: 11, headAt: "2026-12-20T11:00:00Z" }]);
+  assert.deepEqual(targetRows([r1], null, OP, NOW)[0].tenants[0].backlog, { kind: "none" });
+  assert.deepEqual(targetRows([r1, r2], null, OP, NOW)[0].tenants[0].backlog, { kind: "none" });
+  // with heads from the kernel (13: two records and one more transaction of the backup itself)
+  const heads = new Map([[OP, { seq: 13, at: "2026-12-20T11:06:00Z" }]]);
+  const b = targetRows([r1, r2], heads, OP, NOW)[0].tenants[0].backlog;
+  assert.equal(b.kind, "behind");
+  assert.equal(b.missing, 2);
+  assert.deepEqual(targetRows([r1, r2], new Map([[OP, { seq: 12, at: null }]]), OP, NOW)[0].tenants[0].backlog, { kind: "none" });
+});
+
+test("edge cases of the backlog", () => {
+  const e = { tenant: T1, shippedSeq: 10, completeSeq: 10 };
+  // head below the state (a tenant restored to an earlier point): nothing missing
+  assert.deepEqual(backlogOf(e, { seq: 7, at: null }, "kernel", 0, NOW), { kind: "none" });
+  // no time at the state: no upper bound
+  assert.deepEqual(backlogOf(e, { seq: 12, at: null }, "drone", 0, NOW), { kind: "behind", missing: 2, minAgeMs: null, maxAgeMs: null });
+  // heads from the kernel without the tenant: unknown
+  const [row] = targetRows([run("a", "2026-12-20T11:00:00Z", [e])], new Map(), OP, NOW);
+  assert.deepEqual(row.tenants[0].backlog, { kind: "unknown" });
+  // records with the same time: a stable order by id
+  const same = [run("b", "2026-12-20T11:00:00Z", [{ ...e, completeSeq: 2 }]), run("a", "2026-12-20T11:00:00Z", [{ ...e, completeSeq: 1 }])];
+  assert.equal(targetRows(same, null, OP, NOW)[0].tenants[0].entry.completeSeq, 1);
 });
 
 test("formatting", () => {

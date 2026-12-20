@@ -11,9 +11,9 @@ Install it in the operator tenant, and in every tenant that keeps a backup of it
 
 | Type | Attributes | Written by |
 |---|---|---|
-| `backup:Target` | `name` (unique in the tenant), `scope` (`instance` or `tenant`), `tenants` (tenant ids, only for `instance`), `endpoint` (`https://<host name>`), `bucket`, `prefix` (operator tenant only), `pathStyle`, `encrypt`, `holders` (references to `backup:Holder`), `location`, `avv`, `policy` (JSON text: `flush`, `binaries`, `lock`, `set`) | in the operator tenant the operator, in a tenant its administrator |
+| `backup:Target` | `name` (unique in the tenant), `scope` (`instance` or `tenant`), `tenants` (tenant ids, only for `instance`), `endpoint` (`https://<host name>`), `bucket`, `prefix` (operator tenant only), `virtualHost`, `plaintext`, `holders` (references to `backup:Holder`), `location`, `avv`, `policy` (JSON text: `flush`, `binaries`, `lock`, `set`) | in the operator tenant the operator, in a tenant its administrator |
 | `backup:Holder` | `name` (unique in the tenant), `recipient` (public `age` key) | as `backup:Target` |
-| `backup:Run` | `drone`, `target`, `at`, `set`, `setStartedAt`, `tenants` (per tenant whose state advanced: `tenant`, `name`, `shippedSeq`, `completeSeq`, `shippedAt`, `redacted`, `purged`, `headSeq`, `headAt`), `events` (`kind`, `at`, `detail`), `alerts` (`id`, `level`, `since`, `detail`), `hints` | the shipper drone, in the operator tenant |
+| `backup:Run` | `drone`, `target`, `at`, `full`, `set`, `setStartedAt`, `tenants` (per tenant whose state advanced: `tenant`, `name`, `shippedSeq`, `completeSeq`, `shippedAt`, `redacted`, `purged`, `headSeq`, `headAt`), `events` (`kind`, `at`, `detail`), `alerts` (`id`, `level`, `since`, `detail`), `hints` | the shipper drone, in the operator tenant |
 
 No type holds credentials. The drone takes the credentials of a target from its secret
 `s3-credentials`, under the target's name (`<tenant id>/<name>` for a tenant target).
@@ -31,12 +31,30 @@ code, and the drone checks it when it reads a target, with `backup.config_invali
   `scope = "tenant"`;
 - `policy` is JSON with known keys within the limits, at most five targets per tenant.
 
-**Note on the frame's form.** The form of the frame sends an unticked checkbox of a new object as
-`false`. Tick `encrypt` for an encrypted target and `pathStyle` for the bucket in the path (the
-drone's default when the attribute is missing); the page "Backup" marks unencrypted targets.
+**Safe defaults.** The form of the frame sends an unticked checkbox of a new object as `false`, so
+both switches of a target are written so that `false` or a missing value is the safe default:
+
+- `plaintext`: `true` writes the sets unencrypted; missing or `false` encrypts them for the
+  holders. In the shipper's configuration file this is `encrypt = !plaintext`.
+- `virtualHost`: `true` puts the bucket into the host name; missing or `false` keeps it in the
+  path (`path_style = true` in the configuration file).
+
+The page "Backup" marks unencrypted targets and targets with the bucket in the host name. The
+form of kernel 0.12.8 labels fields with the attribute names; `en.ftl` carries field labels
+(`backup-Target--field-…`) for when the frame reads them.
+
+**Where objects lie.** Every right of the module acts at its room `backup`. Create targets and
+holders there (the room of "New…"); a target in another room is not read by the drone. The drone
+creates its records there as well.
 
 `backup:Run` is for display only. The drone keeps the state it works from in its volume and in the
 target, never in objects: a restore of the operator tenant would otherwise turn it back.
+
+**Full records and retention.** A record names only the tenants whose state advanced. At least every
+24 hours the drone writes a full record (`full: true`) that names every tenant of its scope for
+the target, so that a reader needs nothing older than the newest full record of each drone and
+target. The drone deletes its own records after its retention time (`run_retention`, 30 days by
+default), never the newest full one.
 
 ## Profiles
 
@@ -47,7 +65,12 @@ All rights act at the module's room `backup`.
 | `backup:admin` | the tenant administrator (in the operator tenant: the operator) | read, create, change, delete `backup:Target` and `backup:Holder`; read `tasks:Task` |
 | `backup:instanceAdmin` | the operator, in the operator tenant | `backup:admin`, and read `backup:Run` (the page "Backup") |
 | `backup:owner` | the responsible role ("backup owner") | read targets, holders and records; read and write `tasks:Task` |
-| `backup:drone` | the shipper drone's account, in the operator tenant only, beside `base:backupReader` | read `backup:Target` and `backup:Holder`; create `backup:Run`; read, create, write, delete `tasks:Task` |
+| `backup:drone` | the shipper drone's account, in the operator tenant only, beside `base:backupReader` | read `backup:Target` and `backup:Holder`; create and delete `backup:Run`; read, create, write, delete `tasks:Task` |
+
+Detaching a part type needs `delete` on it, so the drone holds `delete` on `tasks:Task`. Profiles
+carry no conditions: the drone could delete any task in the room `backup`, not only those it
+attached. `backup:admin` reads the tasks on targets but does not close them; that is the backup
+owner's (`backup:owner`).
 
 The kernel does not assign the profiles of a drone: the operator assigns `base:backupReader` and
 `backup:drone` to the drone account of the deployment, at the root of the operator tenant.
@@ -69,18 +92,26 @@ practice is the operator tenant. It shows, per drone and target:
   and when it started, open alerts, hints and events of the set;
 - per tenant the state from the newest record that names the tenant, compared with the tenant's
   highest transaction number: the backlog is an estimate, "at least" the age of the newest change
-  and at most that of the change at the state; records written in the operator tenant after the
-  state are not counted as backlog;
+  and at most that of the change at the state. With numbers from the kernel, records written in
+  the operator tenant after the state are not counted as backlog; other transactions of the
+  backup itself (tasks attached or detached, old records deleted) may be, so the count there is
+  "up to";
 - the counts of redacted and purged entries of the current set.
 
+The page reads the full records, then every record from the oldest of the newest full records
+per drone and target on. While the drones write no full records it reads the newest 2000 and says
+that quiet tenants may be missing. Safety limits (5000 full records, 20000 records) are shown on
+the page when reached.
+
 Below, the targets and holders of the tenant, each linked to its object, where the frame's form
-edits it, and a button to delete it. New targets and holders are created with "New…" in the
+edits it, and a button to delete it, shown only where a dry run of the deletion passes. New targets and holders are created with "New…" in the
 frame's header. The page reads only through the public API and writes nothing but these
 deletions.
 
 The highest transaction numbers come from `GET /v1/backup/tenants`, which kernel 0.12.8 answers
-only to backup readers. Until a person of the operator tenant may read them, the page uses the
-numbers the drone reported at the start of its run (`headSeq`, `headAt`) and says so.
+only to backup readers. The kernel is to let operators of the operator tenant read it; until then
+the page uses the numbers the drone reported at the start of its run (`headSeq`, `headAt`) and
+says so.
 
 ## Drone form
 

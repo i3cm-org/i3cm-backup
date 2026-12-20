@@ -16,6 +16,10 @@ TASKS_SHA256=9393101a23df2b95eb90a51e6f1a50397e0e4abe7f3994b88d5f6eeeaf24a44d
 VERSION=$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' i3cm/module.ts | head -1)
 K=.kernel
 
+# the tests import TypeScript directly: node strips types without a flag from 22.18 on
+node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)' ||
+  { echo "check: node 22.18 or later is needed, found $(node --version)" >&2; exit 1; }
+
 if [ ! -d "$K/.git" ] || [ "$(git -C "$K" describe --tags --exact-match 2>/dev/null)" != "$KERNEL_REF" ]; then
   rm -rf "$K"
   git -c advice.detachedHead=false clone -q --depth 1 -b "$KERNEL_REF" https://github.com/i3cm-org/i3cm-base "$K"

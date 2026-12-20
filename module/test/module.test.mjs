@@ -56,6 +56,7 @@ test("the drone reads targets and holders, creates records, handles tasks, nothi
   assert.deepEqual(flat, [
     "create backup:Run",
     "create tasks:Task",
+    "delete backup:Run",
     "delete tasks:Task",
     "read backup:Holder",
     "read backup:Target",
@@ -93,11 +94,15 @@ test("the attributes of the types are those of the specification", () => {
     const body = code.slice(start, code.indexOf("\n}", start));
     return [...body.matchAll(/^\s*(?:@\w+(?:\([^)]*\))?\s+)*(\w+)[!?]:/gm)].map((m) => m[1]);
   };
-  assert.deepEqual(attrs("Target"), ["name", "scope", "tenants", "endpoint", "bucket", "prefix", "pathStyle", "encrypt", "holders", "location", "avv", "policy"]);
+  assert.deepEqual(attrs("Target"), ["name", "scope", "tenants", "endpoint", "bucket", "prefix", "virtualHost", "plaintext", "holders", "location", "avv", "policy"]);
   assert.deepEqual(attrs("Holder"), ["name", "recipient"]);
-  assert.deepEqual(attrs("Run"), ["drone", "target", "at", "set", "setStartedAt", "tenants", "events", "alerts", "hints"]);
+  assert.deepEqual(attrs("Run"), ["drone", "target", "at", "full", "set", "setStartedAt", "tenants", "events", "alerts", "hints"]);
   assert.match(typesTs, /scope!: Enum<"instance" \| "tenant">/);
   assert.match(typesTs, /endpoint!: Formatted<"url">/);
+  // an unticked box or a missing value never means "unencrypted" or "virtual host"
+  assert.match(typesTs, /plaintext\?: boolean;/);
+  assert.match(typesTs, /virtualHost\?: boolean;/);
+  assert.doesNotMatch(stripComments(typesTs), /\b(encrypt|pathStyle)[!?]?:/);
 });
 
 test("the page is an administration view, not an operator page, and needs the right to read records", () => {

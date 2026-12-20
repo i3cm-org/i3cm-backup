@@ -34,6 +34,8 @@ export interface RunRecord {
   drone: string;
   target: string;
   at: string;
+  /** A full record names every tenant of the drone's scope for the target. */
+  full: boolean;
   set?: string;
   setStartedAt?: string;
   tenants: TenantEntry[];
@@ -85,6 +87,9 @@ export interface TargetRow {
   last: RunRecord;
   /** Age of the last record; a drone that stands still shows here. */
   lastAgeMs: number;
+  /** Whether a full record of this drone and target was among the records read: then every
+   *  tenant of its scope has a state. Without one, a quiet tenant may be missing. */
+  complete: boolean;
   tenants: TenantRow[];
 }
 
@@ -160,7 +165,7 @@ export function runOf(object: unknown): RunRecord | null {
     events.push(ev);
   }
   const hints = Array.isArray(a["hints"]) ? a["hints"].filter((h): h is string => typeof h === "string") : [];
-  const r: RunRecord = { id, drone, target, at, tenants, events, alerts, hints };
+  const r: RunRecord = { id, drone, target, at, full: a["full"] === true, tenants, events, alerts, hints };
   const set = str(a["set"]);
   if (set) r.set = set;
   const setStartedAt = str(a["setStartedAt"]);
@@ -186,9 +191,15 @@ function newestFirst(a: RunRecord, b: RunRecord): number {
  *
  * `ownRecords`: the number of records of runs written in that tenant after the run that reported
  * the state, that run included (only the operator tenant holds records). They are the drone's own
- * writes after its state and no backlog: when the gap equals their number, nothing is missing.
- * Only applied to heads read from the kernel; a head the drone reported was read before its own
- * record was written.
+ * writes after its state and no backlog: when the gap is not larger than their number, nothing is
+ * counted as missing. Only applied to heads read from the kernel; a head the drone reported was
+ * read before its own record was written.
+ *
+ * This is an approximation: in the operator tenant other transactions of the backup itself
+ * (attaching or detaching a task on a target, deleting old records, a record written in more than
+ * one transaction) are not subtracted, so `missing` is an upper bound there and the page says
+ * "up to". The ages are bounds in any case: the oldest missing change is at least as old as the
+ * newest change and at most as old as the change at the state.
  */
 export function backlogOf(entry: TenantEntry, head: Head | null, source: HeadSource, ownRecords: number, now: number): Backlog {
   if (!head || source === "none") return { kind: "unknown" };
@@ -218,8 +229,11 @@ export function targetRows(runs: RunRecord[], heads: Map<string, Head> | null, h
     else groups.set(key, [r]);
   }
   const rows: TargetRow[] = [];
-  for (const g of groups.values()) {
-    const last = g[0]!;
+  for (const all of groups.values()) {
+    const last = all[0]!;
+    // nothing older than the newest full record is needed: it names every tenant
+    const fullAt = all.findIndex((r) => r.full);
+    const g = fullAt >= 0 ? all.slice(0, fullAt + 1) : all;
     const seen = new Map<string, TenantRow>();
     for (const r of g) {
       for (const e of r.tenants) {
@@ -253,11 +267,29 @@ export function targetRows(runs: RunRecord[], heads: Map<string, Head> | null, h
       target: last.target,
       last,
       lastAgeMs: ageMs(last.at, now) ?? 0,
+      complete: fullAt >= 0,
       tenants,
     });
   }
   rows.sort((a, b) => a.drone.localeCompare(b.drone) || a.target.localeCompare(b.target));
   return rows;
+}
+
+/**
+ * Where the page must start reading records: the oldest of the newest full records per drone and
+ * target (the newest full record of each group and everything after it are then read). Null when
+ * there is no full record.
+ */
+export function windowStart(fullRecords: RunRecord[]): string | null {
+  const newest = new Map<string, number>();
+  for (const r of fullRecords) {
+    if (!r.full) continue;
+    const key = JSON.stringify([r.drone, r.target]);
+    const t = Date.parse(r.at);
+    if (!newest.has(key) || t > newest.get(key)!) newest.set(key, t);
+  }
+  if (!newest.size) return null;
+  return new Date(Math.min(...newest.values())).toISOString();
 }
 
 /** A duration for people: `45 s`, `12 min`, `3 h 5 min`, `2 d 4 h`. */
