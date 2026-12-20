@@ -753,12 +753,9 @@ impl ObjectStore for S3Store {
         {
             Ok(out) => {
                 let sha256 = out.metadata().and_then(|m| m.get("sha256")).cloned();
-                // a record in parts carries no sha256 mark: its parts are asked for
-                let parts = if sha256.is_none() && out.parts_count().unwrap_or(0) > 0 {
-                    self.parts_of(key).await?
-                } else {
-                    vec![]
-                };
+                // a record in parts carries no sha256 mark: its parts are asked for. HeadObject
+                // names the count of parts only when one part is asked for, so it cannot tell.
+                let parts = if sha256.is_none() { self.parts_of(key).await? } else { vec![] };
                 Ok(Some(Meta {
                     size: out.content_length().unwrap_or(0) as u64,
                     sha256,
