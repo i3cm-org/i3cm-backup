@@ -50,7 +50,7 @@ test("every right acts at the module's room", () => {
   }
 });
 
-test("the drone reads targets and holders, creates records, handles tasks, nothing else", () => {
+test("the drone reads targets and holders, creates, reads and deletes records, handles tasks, nothing else", () => {
   const got = rights("drone");
   const flat = got.flatMap((r) => r.types.flatMap((t) => r.art.map((a) => `${a} ${t}`))).sort();
   assert.deepEqual(flat, [
@@ -59,6 +59,7 @@ test("the drone reads targets and holders, creates records, handles tasks, nothi
     "delete backup:Run",
     "delete tasks:Task",
     "read backup:Holder",
+    "read backup:Run",
     "read backup:Target",
     "read tasks:Task",
     "write tasks:Task",

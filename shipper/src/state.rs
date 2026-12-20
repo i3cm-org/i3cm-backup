@@ -104,6 +104,10 @@ pub struct ChainState {
     pub rewound: Option<String>,
     #[serde(default)]
     pub out_of_scope: bool,
+    /// The highest seq written to the target of a transaction that changed anything but records
+    /// of runs (`backup:Run`): what a record of a run counts as progress (0: none yet).
+    #[serde(default)]
+    pub foreign_seq: i64,
     /// Entries "redacted" and "purged" in this set.
     #[serde(default)]
     pub redacted: u64,
@@ -141,6 +145,7 @@ impl ChainState {
             closed_incomplete: None,
             rewound: None,
             out_of_scope: false,
+            foreign_seq: 0,
             redacted: 0,
             purged: 0,
             row: None,

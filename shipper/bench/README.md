@@ -41,6 +41,7 @@ leaves that out.
 | `BENCH_LARGE_MIB` | `256` | size of that content |
 | `BENCH_RSS_MAX_MIB` | `256` | the most resident memory the shipper (drone and `fetch`) may reach in that case |
 | `BENCH_DRONE` | `1` | `0` leaves out the case with the drone image |
+| `BENCH_MODULE` | `1` | `0` leaves out the case with the module `backup` (needs node 22.18 or later for `module/check.sh`) |
 | `BENCH_DRONE_IMAGE` | (built) | the drone image to run; otherwise `shipper/Dockerfile` is built as `i3cm-shipper-bench/drone:local` (cached by Docker, kept like the kernel image) |
 | `BENCH_SWEEP_HOURS` | `6` | at its start a run removes what runs of this bench that began longer ago left behind (killed with SIGKILL, host gone down); `0` removes nothing |
 | `BENCH_KEEP` | unset | `1` keeps containers, volumes and the work directory |
@@ -156,7 +157,23 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
     paused while the drone asks it and `docker stop` comes: the round is cut off after the grace
     (20 s) and the drone ends with exit 0 before the 30 s after which the deployment would kill
     it. `fetch` reads its set back with the key it logged.
-14. **A large content** (`BENCH_LARGE`): one content of 256 MiB (an upload session in parts) is
+14. **The module `backup`** (`BENCH_MODULE`): `module/check.sh` packs the module (unsigned); a
+    third kernel on its own database, with `I3CM_ALLOW_DEVELOPMENT` and
+    `I3CM_ALLOW_UNSIGNED_PACKAGES`, installs it (`i3cm-server module install`), and the operator
+    activates it. A `backup:Holder` and two `backup:Target` objects are created over the API, one
+    without keys in `s3-credentials`; the settings hold a target of their own. The drone image
+    (`run_interval` 10 s, `run_retention` 1 min with the test switch
+    `I3CM_SHIPPER_SHORT_RETENTION=1`, which also makes a full record due every 30 s) takes its targets from the objects and ignores the
+    settings' target with a hint, writes a full `backup:Run` with every tenant of its scope and
+    further records on progress, and attaches `tasks:Task` to the target that is not ready
+    (`tasks` 0.6: without a role). The page's list queries run against the kernel (`where=full =
+    true`; `attr=at&from=…&desc=true` paged with `after`; `DELETE …?dry_run=true` by the operator
+    and by `backup:owner`), and a detach of `tasks:Task` by `backup:owner` (no `delete`) is tried
+    as a dry run. Keys for the second target end its task; records older than the retention go,
+    a full one stays. The rows of a deletion are checked (only `object_change` and `object_state`,
+    of records the drone knows), and over three passes of the retention no record that is not
+    full is written without another transaction.
+15. **A large content** (`BENCH_LARGE`): one content of 256 MiB (an upload session in parts) is
     shipped, fetched and restored with its hash; the peak resident memory of the drone and of
     `fetch` stays within `BENCH_RSS_MAX_MIB`.
 

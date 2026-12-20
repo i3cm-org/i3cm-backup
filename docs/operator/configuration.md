@@ -4,7 +4,7 @@ The shipper takes its configuration from one of two places, in the same shape:
 
 | Running | Configuration | Credentials of the targets | Own CA, webhook |
 |---|---|---|---|
-| **As a drone** (started by `i3cm-start`, with `--token-file` and without `--config`) | the settings of the drone's `base:DroneConfig` (a JSON object), read every 60 s | the secret `s3-credentials` | the secrets `ca-bundle` and `webhook` |
+| **As a drone** (started by `i3cm-start`, with `--token-file` and without `--config`) | the settings of the drone's `base:DroneConfig` (a JSON object), read every 60 s; with the module `backup` installed, the targets come from its objects ([below](#targets-from-the-module-backup)) | the secret `s3-credentials` | the secrets `ca-bundle` and `webhook` |
 | **By hand** (`run --config F`) | a TOML file, read at start | `s3.access_key_file`, `s3.secret_key_file` | `ca_file`, `alerts.webhook` |
 
 Every key with its default is in
@@ -68,6 +68,58 @@ drone; while it is there, `backup.config_invalid` says so.
 **Changes take effect within a minute.** When the settings or the secrets change, the drone
 lets go of its targets and takes them again with the new configuration; what it collected and
 had not written yet is read again from the kernel.
+
+### Targets from the module `backup`
+
+When the module `backup` is installed in the operator tenant (its room `backup` exists), the
+drone takes its instance targets from the `backup:Target` objects in that room, and their
+holders from the `backup:Holder` objects linked at the end `holders`, read with the rest of the
+configuration every minute. The operator manages them on the module's page or over the API; the
+settings keep everything else (`instance`, `profile`, `alerts`, replicas, tenant targets).
+
+| Object | Configuration |
+|---|---|
+| `name`, `scope`, `tenants`, `location`, `avv` | the same keys |
+| `endpoint`, `bucket`, `prefix` | `s3.endpoint`, `s3.bucket`, `s3.prefix` |
+| `plaintext` | `encrypt = !plaintext` (unticked: encrypted) |
+| `virtualHost` | `s3.path_style = !virtualHost` |
+| `policy` (JSON text) | `policy`; the profile fills what it leaves out |
+| holders at the end `holders` | `holders` (their `recipient`) |
+
+- **Precedence.** With the module, the objects rule: instance targets in the settings are
+  ignored, with a hint in the log, in `status` and in the records of runs. Replicas and tenant
+  targets of the settings stay; a replica whose `via` target is gone is left out. While the
+  module is installed but no target object is readable (none created yet, or the drone lacks the
+  profile), the targets of the settings keep running and `backup.config_invalid` says why. When
+  no target runs at all, `backup.config_invalid` says that too. One reading without the module
+  changes nothing; after the second the settings rule again.
+- **Checks.** The drone checks what the kernel cannot: the name (`a-z`, `0-9`, `-`, at most 40
+  characters), `https://<host>` on port 443, `scope` `instance` only (a tenant's own targets do
+  not come from objects yet; give them in the settings), `tenants` only with `instance`, the
+  policy within its limits (`flush.max_bytes` 1 MiB to 64 MiB and at most `buffer_budget`,
+  `flush.max_age` 10 s to 1 h, `lock.days` 7 to 400, `set.max_age` at least 1 d), at least one
+  holder when encrypted, and at most five targets (the oldest by creation). An object that fails
+  raises `backup.config_invalid` for its target only; the others run. An object that is listed
+  but cannot be read for a moment changes nothing.
+- **Credentials** stay in the secret `s3-credentials`, under the target's name. **Renaming a
+  target makes it a new target:** it needs an entry under the new name (until then it is not
+  ready), and it begins a new set; the old name's state stays on the volume.
+- **Profiles.** Assign `base:backupReader` and `backup:drone` to the drone account at the root of
+  the operator tenant. `backup:drone` reads targets and holders, creates, reads and deletes the
+  records of runs, and attaches and detaches tasks.
+- **Records of runs.** The drone writes `backup:Run` records into the room `backup` (the page
+  "Backup" shows them) when its state advanced or its alerts changed, at most every
+  `run_interval` (default `5m`, `10s` to `1d`), a full one at least daily. It deletes its own
+  records after `run_retention` (default `30d`, `2d` to `3650d`), never the newest full record of
+  a target nor any after it; records of a target no longer configured go after twice the time.
+- **Tasks.** When a person must act (a target object is invalid, a target is not ready, or a
+  target cannot be written to for `alerts.warn`), the drone attaches a task (`tasks:Task`,
+  `origin: backup`, role `backup:owner`) to the target and detaches it when the cause is gone,
+  ending the task's links first. Where the kernel or `tasks` refuses the role (kernels before
+  0.12.9), it attaches the task without the role, so it is found in the room `backup`, not by the
+  role; a person may then close it, and it stays closed until the cause changes. A task someone
+  else attached to a target is left alone. How long a target has not taken writes is counted from
+  the drone's start.
 
 ### Secrets
 

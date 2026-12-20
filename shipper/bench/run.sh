@@ -7,7 +7,8 @@
 #
 # Environment: SHIPPER (a prebuilt binary; then nothing is built), KERNEL_REF, KERNEL_REPO,
 # KERNEL_IMAGE (kernel-image.sh), PG_IMAGE, MINIO_IMAGE, BENCH_LARGE=0 (leave out the large
-# content), BENCH_DRONE=0 or BENCH_DRONE_IMAGE (the drone image case), BENCH_KEEP=1 (keep
+# content), BENCH_DRONE=0 or BENCH_DRONE_IMAGE (the drone image case), BENCH_MODULE=0 (leave out
+# the module case), BENCH_KEEP=1 (keep
 # containers, volumes and the work directory), BENCH_WORK (parent of the work directory, default
 # $TMPDIR); see README.md.
 set -eu

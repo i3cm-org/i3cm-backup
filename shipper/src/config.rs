@@ -390,9 +390,14 @@ pub struct Config {
     /// Contents fetched at once (1 to 8).
     #[serde(default = "downloads")]
     pub downloads: usize,
-    /// Least time between two run records (kept for the module page).
+    /// Least time between two records of runs (`backup:Run`) of one target, with the module
+    /// `backup` (10 s to 1 day).
     #[serde(default = "run_interval", deserialize_with = "de_duration")]
     pub run_interval: Duration,
+    /// The drone deletes its own records of runs older than this, never the newest full one of a
+    /// target (1 minute to 3650 days).
+    #[serde(default = "run_retention", deserialize_with = "de_duration")]
+    pub run_retention: Duration,
     /// Contents up to this size go as one record, larger ones in parts.
     #[serde(default = "inline_max", deserialize_with = "de_size")]
     pub inline_max: u64,
@@ -435,6 +440,12 @@ fn downloads() -> usize {
 }
 fn run_interval() -> Duration {
     Duration::from_secs(300)
+}
+/// For tests only: `1` lets `run_retention` go down to one minute.
+pub const SHORT_RETENTION: &str = "I3CM_SHIPPER_SHORT_RETENTION";
+
+fn run_retention() -> Duration {
+    Duration::from_secs(30 * 86400)
 }
 fn inline_max() -> u64 {
     8 << 20
@@ -593,6 +604,15 @@ impl Config {
         }
         if self.inline_max == 0 || self.inline_max > self.part_size {
             bail!("inline_max must be above 0 and at most part_size");
+        }
+        if !(Duration::from_secs(10)..=Duration::from_secs(86400)).contains(&self.run_interval) {
+            bail!("run_interval must be 10s to 1d");
+        }
+        // at least two days: full records come once a day, and the page needs the newest full
+        // record and every one after it. Tests may shorten it (`I3CM_SHIPPER_SHORT_RETENTION=1`).
+        let floor = if std::env::var(SHORT_RETENTION).is_ok_and(|v| v == "1") { 60 } else { 2 * 86400 };
+        if !(Duration::from_secs(floor)..=Duration::from_secs(3650 * 86400)).contains(&self.run_retention) {
+            bail!("run_retention must be 2d to 3650d");
         }
         for t in &self.targets {
             t.policy.validate().with_context(|| format!("target {}", t.name))?;
@@ -779,6 +799,7 @@ secret_key_file = "/s"
             (10_000, 4, 8 << 20, 16 << 20, 128 << 20)
         );
         assert_eq!(c.drone_name(), "demo");
+        assert_eq!((c.run_interval.as_secs(), c.run_retention.as_secs()), (300, 30 * 86400));
         let r = Config::parse(&BASE.replace("instance = \"demo\"", "instance = \"demo\"\nprofile = \"remote\"\ndrone = \"d2\"")).unwrap();
         assert_eq!(r.poll().as_secs(), 300);
         assert_eq!(r.targets[0].policy.flush.max_bytes(), 64 << 20);
@@ -813,6 +834,21 @@ secret_key_file = "/s"
         assert!(e.contains("tenants"), "{e}");
         assert!(Config::parse(&BASE.replace("name = \"inhouse\"", "name = \"In_house\"")).is_err());
         assert!(Config::parse(&BASE.replace("instance = \"demo\"", "instance = \"demo\"\ndownloads = 9")).is_err());
+        let ok = Config::parse(&BASE.replace("instance = \"demo\"", "instance = \"demo\"\nrun_interval = \"1m\"\nrun_retention = \"7d\"")).unwrap();
+        assert_eq!((ok.run_interval.as_secs(), ok.run_retention.as_secs()), (60, 7 * 86400));
+        for bad in [
+            "run_interval = \"5s\"",
+            "run_interval = \"2d\"",
+            "run_retention = \"30s\"",
+            "run_retention = \"1d\"",
+            "run_retention = \"4000d\"",
+        ] {
+            let e = format!(
+                "{:#}",
+                Config::parse(&BASE.replace("instance = \"demo\"", &format!("instance = \"demo\"\n{bad}"))).unwrap_err()
+            );
+            assert!(e.contains(bad.split(' ').next().unwrap()), "{e}");
+        }
     }
 
     #[test]

@@ -403,6 +403,16 @@ impl HttpSource {
     }
 
     async fn send(&self, path: &str, range: Option<(u64, u64)>) -> Result<reqwest::Response, SourceError> {
+        let resp = self.request(reqwest::Method::GET, path, range, None).await?;
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        Err(error_of(resp).await)
+    }
+
+    /// One request with the drone's token; a `401` reads the token file again and repeats once.
+    /// Any other answer comes back as it is.
+    async fn request(&self, method: reqwest::Method, path: &str, range: Option<(u64, u64)>, body: Option<&Value>) -> Result<reqwest::Response, SourceError> {
         let mut fresh = false;
         loop {
             self.token(fresh)?;
@@ -410,22 +420,43 @@ impl HttpSource {
                 self.confirm().await;
             }
             let token = self.token(false)?;
-            let mut req = self.client.get(format!("{}{path}", self.base)).bearer_auth(token);
+            let mut req = self.client.request(method.clone(), format!("{}{path}", self.base)).bearer_auth(token);
             if let Some((off, len)) = range {
                 req = req.header(reqwest::header::RANGE, format!("bytes={off}-{}", off + len.max(1) - 1));
             }
+            if let Some(b) = body {
+                req = req.json(b);
+            }
             let resp = req.send().await.map_err(|e| SourceError::Unreachable(e.without_url().to_string()))?;
-            let status = resp.status().as_u16();
-            if status == 401 && !fresh {
+            if resp.status().as_u16() == 401 && !fresh {
                 // the token may have been replaced: read the file again at once
                 fresh = true;
                 continue;
             }
-            if resp.status().is_success() {
-                return Ok(resp);
-            }
+            return Ok(resp);
+        }
+    }
+
+    /// A request of the object API with a JSON answer. A refused token is
+    /// [`SourceError::Unauthorized`], no connection or a `5xx` [`SourceError::Unreachable`]; every
+    /// other answer, refusals included, comes back with its status, body and the header
+    /// `I3cm-Next`.
+    pub async fn call(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<Call, SourceError> {
+        let resp = self.request(method, path, None, body).await?;
+        let status = resp.status().as_u16();
+        if status == 401 || status >= 500 {
             return Err(error_of(resp).await);
         }
+        let next = resp.headers().get("i3cm-next").and_then(|v| v.to_str().ok()).map(String::from);
+        if resp.content_length().is_some_and(|n| n > JSON_MAX) {
+            return Err(SourceError::Other(format!("the answer of {} is too large", path_only(path))));
+        }
+        let b = resp.bytes().await.map_err(|e| SourceError::Unreachable(e.without_url().to_string()))?;
+        if b.len() as u64 > JSON_MAX {
+            return Err(SourceError::Other(format!("the answer of {} is too large", path_only(path))));
+        }
+        let body = if b.is_empty() { Value::Null } else { serde_json::from_slice(&b).unwrap_or(Value::Null) };
+        Ok(Call { status, body, next })
     }
 
     /// `GET` a JSON answer of the kernel with the drone's token (`/v1/drones/me`).
@@ -440,6 +471,31 @@ impl HttpSource {
         }
         serde_json::from_slice(&b).map_err(|_| SourceError::Other(format!("the answer of {path} is not JSON")))
     }
+}
+
+/// An answer of the object API ([`HttpSource::call`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub status: u16,
+    pub body: Value,
+    /// The header `I3cm-Next` (the next page), if any.
+    pub next: Option<String>,
+}
+
+impl Call {
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The kernel's error id of a refusal (empty if none).
+    pub fn error_id(&self) -> &str {
+        self.body["error_id"].as_str().unwrap_or_default()
+    }
+}
+
+/// A path without its query (a filter may name values): for messages.
+fn path_only(path: &str) -> &str {
+    path.split('?').next().unwrap_or(path)
 }
 
 /// The most bytes of a JSON answer read with [`HttpSource::get_json`].
