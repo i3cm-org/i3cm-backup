@@ -36,6 +36,7 @@ backup-ui-heads-drone = The highest transaction numbers are those the drone saw 
 backup-ui-backlog-estimate = The backlog is an estimate: the oldest missing change is at least as old as the newest change of the tenant and at most as old as the change at the state. Only the drone knows it exactly. The state shown may be up to 5 minutes behind the drone's. In the operator tenant the count may include transactions of the backup itself (its records and tasks).
 backup-ui-runs-truncated = A safety limit stopped the reading of records: some states may be missing or older than shown.
 backup-ui-no-full = The drones have written no full record yet, so only the newest { $count } records were read: a tenant whose state did not advance in them is not shown.
+backup-ui-stale = The newest full record of this drone and target is older than 7 days: the target was deleted or its drone stopped. The states shown are old.
 backup-ui-incomplete = No full record of this drone and target was found: tenants whose state did not advance recently may be missing.
 backup-ui-no-runs = No records of runs. The drone writes them in the operator tenant once it has written to a target.
 backup-ui-last-run = Last record { $age } ago ({ $at })

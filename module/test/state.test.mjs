@@ -1,7 +1,7 @@
 // The logic of the page "Backup" (i3cm/ui/state.ts), without DOM. Node strips the types.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { runOf, targetRows, backlogOf, windowStart, formatAge, worstLevel, ageMs } from "../i3cm/ui/state.ts";
+import { runOf, targetRows, backlogOf, windowStart, STALE_MS, formatAge, worstLevel, ageMs } from "../i3cm/ui/state.ts";
 
 const NOW = Date.parse("2026-12-20T12:00:00Z");
 const OP = "00000000-0000-0000-0000-00000000000a";
@@ -116,14 +116,27 @@ test("a full record ends the reading back of its drone and target", () => {
 
 test("windowStart is the oldest of the newest full records per drone and target", () => {
   const f = (id, drone, at) => runOf(obj(id, { drone, target: "s3-main", at, full: true }));
-  assert.equal(windowStart([]), null);
-  assert.equal(windowStart([run("x", "2026-12-20T10:00:00Z", [])]), null);
+  assert.equal(windowStart([], NOW), null);
+  assert.equal(windowStart([run("x", "2026-12-20T10:00:00Z", [])], NOW), null);
   const start = windowStart([
     f("a", "d1", "2026-12-18T00:00:00Z"),
     f("b", "d1", "2026-12-20T00:00:00Z"),
     f("c", "d2", "2026-12-19T06:00:00Z"),
-  ]);
+  ], NOW);
   assert.equal(start, "2026-12-19T06:00:00.000Z");
+});
+
+test("a stale drone and target does not pull the window back and is marked", () => {
+  const f = (id, drone, at) => runOf(obj(id, { drone, target: "s3-main", at, full: true, tenants: [{ tenant: T1, shippedSeq: 1, completeSeq: 1 }] }));
+  const dead = f("dead", "gone", "2026-11-01T00:00:00Z");
+  const live = f("live", "d1", "2026-12-20T00:00:00Z");
+  assert.equal(windowStart([dead, live], NOW), "2026-12-20T00:00:00.000Z");
+  // only stale groups: the newest of their full records
+  assert.equal(windowStart([dead, f("dead2", "gone2", "2026-11-05T00:00:00Z")], NOW), "2026-11-05T00:00:00.000Z");
+  const rows = targetRows([dead, live], null, OP, NOW);
+  assert.deepEqual(rows.map((r) => [r.drone, r.stale]), [["d1", false], ["gone", true]]);
+  // exactly at the limit it is not yet stale
+  assert.equal(targetRows([f("edge", "d3", new Date(NOW - STALE_MS).toISOString())], null, OP, NOW)[0].stale, false);
 });
 
 test("runs in a row in the operator tenant: the drone's own records shipped next time leave no backlog", () => {

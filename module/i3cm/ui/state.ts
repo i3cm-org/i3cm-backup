@@ -90,6 +90,9 @@ export interface TargetRow {
   /** Whether a full record of this drone and target was among the records read: then every
    *  tenant of its scope has a state. Without one, a quiet tenant may be missing. */
   complete: boolean;
+  /** Whether the newest full record is older than STALE_MS: a target that was deleted or whose
+   *  drone stopped. Its states are old. */
+  stale: boolean;
   tenants: TenantRow[];
 }
 
@@ -268,6 +271,7 @@ export function targetRows(runs: RunRecord[], heads: Map<string, Head> | null, h
       last,
       lastAgeMs: ageMs(last.at, now) ?? 0,
       complete: fullAt >= 0,
+      stale: fullAt >= 0 && (ageMs(all[fullAt]!.at, now) ?? 0) > STALE_MS,
       tenants,
     });
   }
@@ -275,12 +279,17 @@ export function targetRows(runs: RunRecord[], heads: Map<string, Head> | null, h
   return rows;
 }
 
+/** A drone and target whose newest full record is older than this count as stale: a drone writes
+ *  one at least every 24 hours. */
+export const STALE_MS = 7 * 86400e3;
+
 /**
  * Where the page must start reading records: the oldest of the newest full records per drone and
- * target (the newest full record of each group and everything after it are then read). Null when
- * there is no full record.
+ * target (the newest full record of each group and everything after it are then read). Stale
+ * groups (newest full record older than STALE_MS) do not pull the start back; when every group is
+ * stale, the start is the newest of their full records. Null when there is no full record.
  */
-export function windowStart(fullRecords: RunRecord[]): string | null {
+export function windowStart(fullRecords: RunRecord[], now: number): string | null {
   const newest = new Map<string, number>();
   for (const r of fullRecords) {
     if (!r.full) continue;
@@ -289,7 +298,9 @@ export function windowStart(fullRecords: RunRecord[]): string | null {
     if (!newest.has(key) || t > newest.get(key)!) newest.set(key, t);
   }
   if (!newest.size) return null;
-  return new Date(Math.min(...newest.values())).toISOString();
+  const all = [...newest.values()];
+  const fresh = all.filter((t) => now - t <= STALE_MS);
+  return new Date(fresh.length ? Math.min(...fresh) : Math.max(...all)).toISOString();
 }
 
 /** A duration for people: `45 s`, `12 min`, `3 h 5 min`, `2 d 4 h`. */

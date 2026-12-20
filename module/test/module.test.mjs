@@ -66,6 +66,12 @@ test("the drone reads targets and holders, creates records, handles tasks, nothi
   assert.match(block(moduleTs, "profiles"), /\{ name: "drone", assign: "account", rights:/);
 });
 
+test("the administrator may delete a target that carries a task, but not change tasks", () => {
+  const flat = rights("admin").flatMap((r) => r.types.flatMap((t) => r.art.map((a) => `${a} ${t}`)));
+  assert.ok(flat.includes("delete tasks:Task"));
+  assert.ok(!flat.includes("write tasks:Task") && !flat.includes("create tasks:Task"));
+});
+
 test("the drone form of the package is the shipper's manifest", () => {
   const pkg = JSON.parse(read("i3cm/drones.json"));
   const shipper = JSON.parse(readFileSync(root + "../shipper/drone-manifest.json", "utf8"));

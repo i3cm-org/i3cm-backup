@@ -62,15 +62,19 @@ All rights act at the module's room `backup`.
 
 | Profile | For | Rights |
 |---|---|---|
-| `backup:admin` | the tenant administrator (in the operator tenant: the operator) | read, create, change, delete `backup:Target` and `backup:Holder`; read `tasks:Task` |
+| `backup:admin` | the tenant administrator (in the operator tenant: the operator) | read, create, change, delete `backup:Target` and `backup:Holder`; read and delete `tasks:Task` |
 | `backup:instanceAdmin` | the operator, in the operator tenant | `backup:admin`, and read `backup:Run` (the page "Backup") |
 | `backup:owner` | the responsible role ("backup owner") | read targets, holders and records; read and write `tasks:Task` |
 | `backup:drone` | the shipper drone's account, in the operator tenant only, beside `base:backupReader` | read `backup:Target` and `backup:Holder`; create and delete `backup:Run`; read, create, write, delete `tasks:Task` |
 
 Detaching a part type needs `delete` on it, so the drone holds `delete` on `tasks:Task`. Profiles
 carry no conditions: the drone could delete any task in the room `backup`, not only those it
-attached. `backup:admin` reads the tasks on targets but does not close them; that is the backup
-owner's (`backup:owner`).
+attached. Deleting an object needs `delete` on every type it carries, so `backup:admin` holds
+`delete` on `tasks:Task`: a target with an attached task can still be deleted, and the task goes
+with it.
+
+The drone ends a task by detaching it when the cause is gone; with `tasks` 0.7 and later nobody
+closes a task that has a role, and the owner works on it (notes, status in progress) until then.
 
 The kernel does not assign the profiles of a drone: the operator assigns `base:backupReader` and
 `backup:drone` to the drone account of the deployment, at the root of the operator tenant.

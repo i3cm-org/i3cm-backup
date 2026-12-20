@@ -23,17 +23,21 @@ export const rooms: string[] = ["backup"];
  */
 export const profiles: ProfileDef[] = [
   /** Who sets up the backup of a tenant (the tenant administrator; in the operator tenant the
-   *  operator): creates, changes and deletes targets and holders, and reads the tasks on them. */
+   *  operator): creates, changes and deletes targets and holders, and reads the tasks on them.
+   *  Deleting an object needs `delete` on every type it carries, so `delete` on `tasks:Task` lets
+   *  a target with an attached task be deleted. */
   { name: "admin", assign: "person", rights: [
     { sign: "+", art: ["read", "create", "write", "delete"], types: ["backup:Target", "backup:Holder"], room: "backup" },
-    { sign: "+", art: ["read"], types: ["tasks:Task"], room: "backup" } ] },
+    { sign: "+", art: ["read", "delete"], types: ["tasks:Task"], room: "backup" } ] },
   /** The operator in the operator tenant: what `admin` may, and reading the records of the
    *  drones' runs (the page "Backup"). */
   { name: "instanceAdmin", assign: "person", includes: ["backup:admin"], rights: [
     { sign: "+", art: ["read"], types: ["backup:Run"], room: "backup" } ] },
   /** The responsible role of the backup ("backup owner"): whoever must act when a target needs a
    *  person. Named as `role` of the task the drone attaches to a target. Reads targets, holders and
-   *  records, and works on the tasks (status, notes). In the operator tenant the operator holds
+   *  records, and works on the tasks (notes, status in progress). Nobody closes a task with a
+   *  role (`tasks` 0.7 and later refuse it); it ends when the drone detaches it once the cause is
+   *  gone. In the operator tenant the operator holds
    *  it; a tenant decides who holds it for its own targets. */
   { name: "owner", assign: "person", rights: [
     { sign: "+", art: ["read"], types: ["backup:Target", "backup:Holder", "backup:Run"], room: "backup" },

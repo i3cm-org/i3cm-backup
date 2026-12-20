@@ -75,7 +75,7 @@ class Overview extends I3cmElement {
   }
 
   /** The tenants' highest transaction numbers from the kernel, or null when the caller may not
-   *  read them. The route answers backup readers; the kernel is to let operators of the operator
+   *  read them or the request fails (then the drones' numbers are used). The route answers backup readers; the kernel is to let operators of the operator
    *  tenant read it as well, and then this page uses it. Until then the page uses the numbers the
    *  drones reported. */
   private async heads(): Promise<Map<string, Head> | null> {
@@ -93,9 +93,8 @@ class Overview extends I3cmElement {
     } catch (e) {
       if (e instanceof ApiError && e.error_id === "backup.right_required") {
         this.headsReadable = false;
-        return null;
       }
-      throw e;
+      return null;
     }
   }
 
@@ -127,16 +126,17 @@ class Overview extends I3cmElement {
 
   /**
    * The records of runs the page needs: the full records, then every record from the oldest of
-   * the newest full records per drone and target on. Without any full record, the newest
+   * the newest full records per drone and target on, newest first, so that a safety limit drops
+   * the oldest. Without any full record, the newest
    * MAX_FALLBACK records. `truncated` when a safety limit cut the reading short.
    */
   private async runs(): Promise<{ runs: RunRecord[]; truncated: boolean; mode: ReadMode }> {
     const list = "/v1/types/backup%3ARun/objects?";
     const full = await this.listIds(list + "where=" + encodeURIComponent("full = true"), MAX_FULL);
     const fulls = (await this.records(full.ids)).filter((r) => r.full);
-    const start = windowStart(fulls);
+    const start = windowStart(fulls, Date.now());
     const rest = start
-      ? await this.listIds(list + "attr=at&from=" + encodeURIComponent(start), MAX_RUNS)
+      ? await this.listIds(list + "attr=at&desc=true&from=" + encodeURIComponent(start), MAX_RUNS)
       : await this.listIds(list + "attr=at&desc=true", MAX_FALLBACK);
     const have = new Set(fulls.map((r) => r.id));
     const runs = [...fulls, ...(await this.records(rest.ids.filter((id) => !have.has(id))))];
@@ -219,6 +219,7 @@ class Overview extends I3cmElement {
       } else {
         box.append(el("p", {}, this.t("backup-ui-no-alerts")));
       }
+      if (r.stale) box.append(el("p", { class: "backup-warning" }, this.t("backup-ui-stale")));
       if (!r.complete) box.append(el("p", { class: "backup-warning" }, this.t("backup-ui-incomplete")));
       if (r.last.hints.length) box.append(el("ul", {}, ...r.last.hints.map((h) => el("li", {}, h))));
       if (r.last.events.length) box.append(el("ul", {}, ...r.last.events.map((e) => el("li", {}, `${e.at} ${e.kind}`, e.detail ? `: ${e.detail}` : ""))));
