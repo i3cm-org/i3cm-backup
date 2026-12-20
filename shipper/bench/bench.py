@@ -21,6 +21,7 @@ import os
 import secrets
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -39,7 +40,12 @@ PG_IMAGE = os.environ.get(
 MINIO_IMAGE = os.environ.get(
     "MINIO_IMAGE", "cgr.dev/chainguard/minio@sha256:e4d7e793dd1057d6b5c1157100022f00b3f78ca562aded06e88a6c32f75cb9a6")
 KEEP = os.environ.get("BENCH_KEEP") == "1"
-PFX = os.environ.get("BENCH_PREFIX") or "bkbench-" + secrets.token_hex(4)
+# the prefix carries the start time, so that a later run can tell leftovers of a killed run
+PFX = os.environ.get("BENCH_PREFIX") or f"bkbench-{int(time.time())}-{secrets.token_hex(3)}"
+# leftovers with the label i3cm.bench older than this many hours are removed at the start (0: none)
+SWEEP_HOURS = float(os.environ.get("BENCH_SWEEP_HOURS", "6"))
+# the longest one command may take (a restore of the large content included)
+CMD_TIMEOUT = 1800
 LABEL = f"i3cm.bench={PFX}"
 NET = f"{PFX}-net"
 PG_PW = secrets.token_hex(16)
@@ -66,7 +72,11 @@ PROCS = []
 
 
 def log(*a):
-    print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}]", *a, flush=True)
+    # the terminal may be gone (a dropped connection): the run and its cleaning up go on
+    try:
+        print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}]", *a, flush=True)
+    except OSError:
+        pass
 
 
 def check(ok, name, detail=""):
@@ -89,8 +99,14 @@ def need(ok, name, detail=""):
 # ---------------------------------------------------------------- docker
 
 
-def sh(args, check_rc=True, input=None, quiet=False):
-    p = subprocess.run(args, capture_output=True, text=True, input=input)
+def sh(args, check_rc=True, input=None, quiet=False, timeout=CMD_TIMEOUT):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, input=input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if check_rc:
+            raise Fatal(f"{' '.join(args[:6])}… did not end within {timeout} s")
+        log(f"{' '.join(args[:4])}… did not end within {timeout} s")
+        return subprocess.CompletedProcess(args, 124, "", "timeout")
     if check_rc and p.returncode != 0:
         raise Fatal(f"{' '.join(args[:6])}… exit {p.returncode}: {p.stderr.strip()[-2000:]}")
     if not quiet and p.returncode != 0:
@@ -120,17 +136,38 @@ def cleanup():
         return
     if WORK is None:
         return
-    ids = docker("ps", "-aq", "--filter", f"label={LABEL}", check_rc=False).stdout.split()
-    if ids:
-        docker("rm", "-f", "-v", *ids, check_rc=False)
-    vols = docker("volume", "ls", "-q", "--filter", f"label={LABEL}", check_rc=False).stdout.split()
-    if vols:
-        docker("volume", "rm", "-f", *vols, check_rc=False)
-    nets = docker("network", "ls", "-q", "--filter", f"label={LABEL}", check_rc=False).stdout.split()
-    if nets:
-        docker("network", "rm", *nets, check_rc=False)
+    ids, vols, nets = remove_labelled(lambda v: v == PFX)
     shutil.rmtree(WORK, ignore_errors=True)
-    log(f"cleaned up {len(ids)} containers, {len(vols)} volumes, {len(nets)} networks")
+    log(f"cleaned up {ids} containers, {vols} volumes, {nets} networks")
+
+
+def remove_labelled(chosen):
+    """Removes the containers, volumes and networks with the label i3cm.bench whose value
+    `chosen` takes; each docker call bounded in time. The counts removed."""
+    counts = []
+    for kind, rm in ((["ps", "-a"], ["rm", "-f", "-v"]), (["volume", "ls"], ["volume", "rm", "-f"]),
+                     (["network", "ls"], ["network", "rm"])):
+        out = docker(*kind, "--filter", "label=i3cm.bench", "--format", '{{.ID}} {{.Label "i3cm.bench"}}' if kind[0] == "ps"
+                     else ('{{.Name}} {{.Label "i3cm.bench"}}'), check_rc=False, quiet=True, timeout=60).stdout.split("\n")
+        ids = [line.split(" ", 1)[0] for line in out if " " in line and chosen(line.split(" ", 1)[1].strip())]
+        if ids:
+            docker(*rm, *ids, check_rc=False, timeout=120)
+        counts.append(len(ids))
+    return counts
+
+
+def sweep():
+    """Leftovers of runs killed without cleaning up (SIGKILL, a host that went down): resources
+    labelled by a run that began more than BENCH_SWEEP_HOURS ago. Only values this bench writes
+    (bkbench-<start time>-<random>) are taken; nothing else on the host is touched."""
+    if SWEEP_HOURS <= 0:
+        return
+    def stale(v):
+        parts = v.split("-")
+        return len(parts) == 3 and parts[0] == "bkbench" and parts[1].isdigit() and time.time() - int(parts[1]) > SWEEP_HOURS * 3600
+    ids, vols, nets = remove_labelled(stale)
+    if ids or vols or nets:
+        log(f"removed leftovers of earlier runs: {ids} containers, {vols} volumes, {nets} networks")
 
 
 def put_secret(name, value, uid, vol=None):
@@ -685,11 +722,13 @@ def make_ca(d, names):
         f.write("basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"
                 "subjectAltName=" + ",".join([f"DNS:{n}" for n in names] + ["IP:127.0.0.1"]) + "\n")
     openssl("x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-out", crt, "-days", "2", "-extfile", ext)
-    # MinIO reads them as public.crt and private.key, as the user it runs as
+    # the CA signs nothing more: its key goes at once
+    os.remove(ca_key)
+    # MinIO reads them as public.crt and private.key (it runs as root in its container)
     shutil.copyfile(crt, os.path.join(d, "public.crt"))
     shutil.copyfile(key, os.path.join(d, "private.key"))
     for n in os.listdir(d):
-        os.chmod(os.path.join(d, n), 0o644 if n != "ca.key" else 0o600)
+        os.chmod(os.path.join(d, n), 0o600 if n.endswith(".key") else 0o644)
     os.chmod(d, 0o755)
     return ca, crt, key
 
@@ -699,7 +738,6 @@ class Hook:
 
     def __init__(self, crt, key):
         import http.server
-        import ssl
         import threading
         self.posts = []
         hook = self
@@ -723,6 +761,7 @@ class Hook:
 
     def close(self):
         self.srv.shutdown()
+        self.srv.server_close()
 
 
 TLS_NAME = "s3.bench.test"  # the name of MinIO behind TLS in the network of the run
@@ -745,7 +784,7 @@ def tls_case(src, ops, beta, reader, holder_pub, minio):
     ca, crt, key = make_ca(certs, [TLS_NAME, "localhost"])
     TLS = (certs, ca)
     port = start_minio_tls(certs)
-    ctx = __import__("ssl").create_default_context(cafile=ca)
+    ctx = ssl.create_default_context(cafile=ca)
     ready = False
     for _ in range(60):
         try:
@@ -787,8 +826,10 @@ def tls_case(src, ops, beta, reader, holder_pub, minio):
         t.ca_file = None
         t.write_config()
         p = sh([SHIPPER, "sets", "--config", t.config, "--target", t.target], check_rc=False, quiet=True)
-        check(p.returncode != 0 and ("certificate" in p.stderr.lower() or "unknown" in p.stderr.lower()),
-              "without the CA the shipper refuses the store's certificate", f"exit {p.returncode} {p.stderr[-400:]}")
+        log(f"without the CA: exit {p.returncode}: {p.stderr.strip()[-300:]}")
+        check(p.returncode != 0 and ("UnknownIssuer" in p.stderr or "invalid peer certificate" in p.stderr),
+              "without the CA the shipper refuses the store's certificate (invalid peer certificate: UnknownIssuer)",
+              f"exit {p.returncode} {p.stderr[-400:]}")
     finally:
         hook.close()
 
@@ -844,9 +885,11 @@ def drone_image_case(src, ops, beta, reader):
     host.write_config()
     p = sh([SHIPPER, "init-bucket", "--config", host.config, "--target", "tlsd"], check_rc=False)
     need(p.returncode == 0, "bucket of the drone image", p.stderr[-400:])
+    with open(ca) as f:
+        ca_pem = f.read()
     vol = volume("drone-secrets")
     for name, value in (("token", tok), ("secret.s3-credentials", json.dumps({"tlsd": {"access_key": mu, "secret_key": mp}})),
-                        ("secret.ca-bundle", open(ca).read()), ("secret.webhook", "")):
+                        ("secret.ca-bundle", ca_pem), ("secret.webhook", "")):
         put_secret(name, value, 10001, vol=vol)
     data = volume("drone-data")
     kern = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", src.container).stdout.strip()
@@ -870,14 +913,25 @@ def drone_image_case(src, ops, beta, reader):
     logs = docker("logs", "--tail", "40", name, check_rc=False)
     check(ch.get("complete_seq", 0) >= want.get(beta.id, 1), "the drone image ships beta to MinIO behind TLS by name on port 443",
           f"{json.dumps(stv)[:600]} {logs.stderr[-1200:]}")
-    t0 = time.time()
-    docker("stop", "-t", "30", name, check_rc=False)
-    took = time.time() - t0
+    need(stv.get("signing_key"), "the drone's status names its signing key", json.dumps(stv)[:400])
+    # a round held up in the middle: the kernel stands still (paused) while the drone asks it, and
+    # then SIGTERM comes; the round is cut off after the grace (20 s) and the drone ends with exit 0
+    # before the deployment would kill it (30 s)
+    docker("pause", src.container)
+    try:
+        time.sleep(5)
+        t0 = time.time()
+        docker("stop", "-t", "30", name, check_rc=False, timeout=90)
+        took = time.time() - t0
+    finally:
+        docker("unpause", src.container, check_rc=False)
     code = docker("inspect", "-f", "{{.State.ExitCode}}", name, check_rc=False, quiet=True).stdout.strip()
     logs = docker("logs", name, check_rc=False)
-    check(code == "0" and took < 25 and "stop signal" in logs.stderr + logs.stdout,
-          "SIGTERM ends the drone container with exit 0, well within its grace", f"exit {code} after {took:.1f}s")
-    host.trusted = [stv.get("signing_key", "")]
+    text = logs.stderr + logs.stdout
+    check(code == "0" and 15 <= took < 28 and "stop signal" in text and "cut off" in text,
+          "SIGTERM during a round held up by the kernel: cut off after the grace, exit 0 before the deployment's 30 s",
+          f"exit {code} after {took:.1f}s {text[-600:]}")
+    host.trusted = [stv["signing_key"]]
     host.write_config()
     d, rc, rep, err = host.fetch("drone-image", "--tenant", "beta")
     check(rc == 0 and rep.get("ok"), "fetch reads the drone container's set back, trusting the key it logged", f"exit {rc} {err[-400:]}")
@@ -1344,20 +1398,21 @@ def main():
     rc, report, out = restore(dst, d_all, "--tenant", "acme", "--tenant", "beta", "--as", "acme=acme-fast", "--as", "beta=beta-other",
                               name="clash-as")
     ra, rb = tenant_report(report, "acme"), tenant_report(report, "beta")
-    check(rc == 1 and "restore.tenant_exists" in json.dumps(ra.get("error")) and not rb.get("error")
+    # 3 when every failure is restore.tenant_exists; kernels before 0.12.10 exit 1
+    check(rc in (1, 3) and "restore.tenant_exists" in json.dumps(ra.get("error")) and not rb.get("error")
           and len(report.get("tenants", [])) == 2,
-          "--as acme=<an existing name> beside --tenant beta: acme refused (restore.tenant_exists), beta restored, the report names both, exit 1",
+          "--as acme=<an existing name> beside --tenant beta: acme refused (restore.tenant_exists), beta restored, the report names both, exit 3 (1 before 0.12.10)",
           f"exit {rc} acme {json.dumps(ra)[:300]} beta {json.dumps(rb.get('error'))[:200]}")
     check(tenant_exists(dst, "beta-other"), "beta-other is there")
     d = diff(snap_fast, fast.snapshot([x, q]))
     check(not d, "the existing acme-fast is unchanged", "; ".join(d))
     rc, report, out = restore(dst, d_all, "--tenant", "beta", name="clash-id")
-    check(rc == 1 and "restore.tenant_exists" in json.dumps(tenant_report(report).get("error")),
+    check(rc in (1, 3) and "restore.tenant_exists" in json.dumps(tenant_report(report).get("error")),
           "restore without --as onto an instance that holds the tenant's id: refused (restore.tenant_exists)", f"exit {rc} {out[-400:]}")
     same("beta on the restore target is unchanged", snap_beta_s2, beta_d, beta_ids)
     other_acme = dst.init_tenant("acme")
     rc, report, out = restore(dst, d_all, "--tenant", "acme", name="clash-name")
-    check(rc == 1 and "restore.tenant_exists" in json.dumps(tenant_report(report).get("error")),
+    check(rc in (1, 3) and "restore.tenant_exists" in json.dumps(tenant_report(report).get("error")),
           "restore without --as onto an instance that holds the tenant's name only: refused (restore.tenant_exists)", f"exit {rc} {out[-400:]}")
     st, _ = other_acme.api("GET", f"/v1/objects/{x}")
     check(st == 404 and other_acme.id != acme.id, "the other acme holds nothing of the backup", st)
@@ -1379,6 +1434,9 @@ def main():
     check(rc == 0 and tr.get("exportId") == exp_repl, "restore --phase rows --as acme=acme-b: the report names the export's id",
           f"exit {rc} {tr.get('exportId')} vs {exp_repl} {out[-300:]}")
     acme_b = Tenant(dst, "acme-b", dst.token("acme-b"))
+    # the positive control for the field: set while the contents wait
+    pend = {t["id"]: t for t in cdr.tenants(dst)}.get(acme_b.id, {})
+    check(pend.get("contentsPending") is True, "after --phase rows the tenant list says contentsPending: true", pend)
     rc, report, out = restore(dst, repl, "--phase", "contents", "--tenant", "acme", name="repl-narrow")
     names = [t.get("tenant") for t in report.get("tenants", [])]
     check(rc == 0 and names == ["acme-b"], "--phase contents --tenant acme narrows to acme-b (by origin), not the acme of the instance",
@@ -1435,9 +1493,14 @@ def main():
     rc, report, out = restore(dst, bad2, "--phase", "contents", "--complete", name="bad2-c")
     tr = tenant_report(report)
     lost_ids = {p.get("objectId") for p in (tr.get("contents") or {}).get("problems", [])}
-    check(rc == 8 and report.get("lost", 0) >= 2 and lost_ids == {x, q},
-          "--complete with a damaged and a missing blob: exit 8, the report names lost contents of both objects",
-          f"exit {rc} lost {report.get('lost')} {sorted(lost_ids)} {out[-300:]}")
+    # the kernel counts a lost content once per version of an object that holds it: one per
+    # content row (object, valid from) with that hash, as the seeded versions wrote them
+    want_lost = len({(r.get("objectId"), r.get("validFrom")) for l in export_lines(d_all, acme.id) for j in [json.loads(l)]
+                     for r in [j.get("row") or {}] if j.get("table") == "content" and r.get("sha256") in (sha_x, sha_q)})
+    check(rc == 8 and want_lost >= 2 and report.get("lost") == want_lost and (tr.get("contents") or {}).get("lost") == want_lost
+          and tr.get("lost") == want_lost and lost_ids == {x, q},
+          f"--complete with a damaged and a missing blob: exit 8, lost {want_lost} (the versions holding them) in the report and for the tenant",
+          f"exit {rc} lost {report.get('lost')}/{(tr.get('contents') or {}).get('lost')}/{tr.get('lost')} want {want_lost} {sorted(lost_ids)} {out[-300:]}")
     check(x in out and q in out and sha_x not in out and sha_q not in out and sha_x in json.dumps(report),
           "stdout names the objects but no hash; the hashes are only in the report file", out[-600:])
     c, _, bd = t_bad2.raw(f"/v1/objects/{x}/content")
@@ -1484,9 +1547,14 @@ def main():
     cdr.start(dst)
     rc, report, out = restore(dst, waived_dir, "--as", "wav=wav-r", name="waived_dir")
     tr = tenant_report(report)
-    check(rc == 8 and tr.get("lost") == 1 and report.get("lost") == 1, "restore --phase all with a waived content: exit 8, lost 1",
-          f"exit {rc} {json.dumps(tr)[:400]} {out[-300:]}")
     sha_w = snap_wav[gone]["states"][max(snap_wav[gone]["states"], key=int)]["content"]
+    # one per version of W holding the content (content rows with its hash), as seeded
+    want_w = len({(r.get("objectId"), r.get("validFrom")) for l in export_lines(waived_dir, wav.id) for j in [json.loads(l)]
+                  for r in [j.get("row") or {}] if j.get("table") == "content" and r.get("sha256") == sha_w})
+    check(rc == 8 and want_w >= 1 and tr.get("lost") == want_w and report.get("lost") == want_w
+          and (tr.get("contents") or {}).get("lost", want_w) == want_w,
+          f"restore --phase all with a waived content: exit 8, lost {want_w} (the versions holding it) in the report and for the tenant",
+          f"exit {rc} want {want_w} {json.dumps(tr)[:400]} {out[-300:]}")
     check(gone in out and sha_w not in out, "stdout names W but not its hash", out[-400:])
     wr = Tenant(dst, "wav-r", dst.token("wav-r"))
     c, _, bd = wr.raw(f"/v1/objects/{gone}/content")
@@ -1494,8 +1562,8 @@ def main():
     check(c == 404 and b"content.lost" in bd and ck == 200, "W answers 404 content.lost, the other content is there",
           f"{c} {bd[:120]!r} {ck}")
     rows = {t["id"]: t for t in cdr.tenants(dst)}
-    # the kernel leaves contentsPending out while it is false
-    check(wr.id in rows and not rows[wr.id].get("contentsPending"), "no marker stays (contentsPending is not set)", rows.get(wr.id))
+    # kernels before 0.12.10 leave contentsPending out while it is false: missing counts as false
+    check(wr.id in rows and rows[wr.id].get("contentsPending") in (False, None), "no marker stays (contentsPending false)", rows.get(wr.id))
     def unavailable():
         return [a_ for a_ in (cdr.status().get("alerts") or {}).values() if "content_unavailable" in json.dumps(a_) and gone in json.dumps(a_)]
     end, al = time.time() + 120, []
@@ -1524,6 +1592,7 @@ def run():
         signal.signal(sig, lambda n, _f: sys.exit(128 + n))
     WORK = tempfile.mkdtemp(prefix=f"{PFX}-", dir=os.environ.get("BENCH_WORK") or None)
     try:
+        sweep()
         main()
         done = True
     except Fatal as e:
@@ -1534,23 +1603,24 @@ def run():
         traceback.print_exc()
         RESULTS.append(("unexpected error (traceback above)", False, ""))
     finally:
-        # a second signal must not break off the cleaning up
+        # a second signal must not break off the cleaning up; a handler (not SIG_IGN) so that the
+        # docker commands started now get the default handling of signals
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-            signal.signal(sig, signal.SIG_IGN)
+            signal.signal(sig, lambda n, _f: log(f"signal {n} while cleaning up: ignored"))
         try:
             for d in os.listdir(WORK):
                 lp = os.path.join(WORK, d, "run.log")
                 if os.path.exists(lp) and any(not ok for _, ok, _ in RESULTS):
                     with open(lp) as f:
                         log(f"--- {d}/run.log (tail)\n" + f.read()[-2500:])
-        except OSError:
+        except Exception:
             pass
-        cleanup()
+        finally:
+            cleanup()
     failed = [n for n, ok, _ in RESULTS if not ok]
-    print()
-    print(f"{len(RESULTS) - len(failed)} passed, {len(failed)} failed")
+    log(f"{len(RESULTS) - len(failed)} passed, {len(failed)} failed")
     for n in failed:
-        print(f"  FAIL {n}")
+        log(f"  FAIL {n}")
     sys.exit(0 if done and not failed else 1)
 
 

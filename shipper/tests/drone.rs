@@ -632,7 +632,7 @@ async fn a_configuration_the_drone_cannot_build_keeps_the_running_one() {
     assert_eq!(d.targets(), vec!["inhouse"]);
     assert_eq!(d.shipped("inhouse", &a), 2, "the drone in effect goes on");
     assert_eq!(d.r().config.as_ref().unwrap().targets.len(), 1);
-    assert!(detail.contains("tried again at"), "{detail}");
+    assert!(detail.contains("tried again not before"), "{detail}");
     // the same configuration is not built again at the next readings: the drone in effect keeps
     // its targets and goes on, the alert stays
     let builds = d.built.lock().unwrap().len();

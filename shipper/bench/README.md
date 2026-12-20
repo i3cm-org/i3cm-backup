@@ -22,8 +22,11 @@ sh shipper/bench/run.sh
 `run.sh` builds the shipper (`cargo build --release`), makes sure the kernel image is there
 (`kernel-image.sh`) and starts `bench.py`. The first run builds the kernel image from the tag
 `v0.12.8` of the kernel repository; later runs reuse it (image `i3cm-shipper-bench/kernel:<tag>`).
-A run takes a few minutes after that and ends with a line `N passed, M failed`; the exit code
-is 0 only when every check passed.
+A run takes about 7 minutes after that (the first one also builds the drone image, a few
+minutes more) and ends with a line `N passed, M failed`; the exit code is 0 only when every
+check passed. It needs about 2 GiB of disk beside the images while it runs, most of it for the
+large content (the source's files, MinIO, the export, the restore target); `BENCH_LARGE=0`
+leaves that out.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -39,13 +42,16 @@ is 0 only when every check passed.
 | `BENCH_RSS_MAX_MIB` | `256` | the most resident memory the shipper (drone and `fetch`) may reach in that case |
 | `BENCH_DRONE` | `1` | `0` leaves out the case with the drone image |
 | `BENCH_DRONE_IMAGE` | (built) | the drone image to run; otherwise `shipper/Dockerfile` is built as `i3cm-shipper-bench/drone:local` (cached by Docker, kept like the kernel image) |
+| `BENCH_SWEEP_HOURS` | `6` | at its start a run removes what runs of this bench that began longer ago left behind (killed with SIGKILL, host gone down); `0` removes nothing |
 | `BENCH_KEEP` | unset | `1` keeps containers, volumes and the work directory |
 | `BENCH_WORK` | `$TMPDIR` | parent of the work directory (keys, state, exports) |
 
-Every container, volume and network of a run carries the label `i3cm.bench=bkbench-<random>`
-and has that prefix in its name; the run removes exactly those at its end, also after a
-failure, Ctrl-C, SIGTERM or SIGHUP. Nothing else on the host is touched. To remove the
-leftovers of a run killed with SIGKILL:
+Every container, volume and network of a run carries the label
+`i3cm.bench=bkbench-<start time>-<random>` and has that prefix in its name; the run removes
+exactly those at its end, also after a failure, Ctrl-C, SIGTERM, SIGHUP or a dropped terminal
+(every docker command is bounded in time), and a later run removes those of runs that began more
+than `BENCH_SWEEP_HOURS` ago. Nothing else on the host is touched. To remove the leftovers of a
+run killed with SIGKILL at once:
 
 ```sh
 docker ps -aq --filter label=i3cm.bench=<prefix> | xargs -r docker rm -f -v
@@ -115,19 +121,22 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
    refused with exit 2 and write nothing. Two tenants of one name in a set's list are covered by
    the flow tests only.
 8. **Never over an existing tenant:** `--as acme=<an existing name>` beside `--tenant beta`
-   refuses acme (`restore.tenant_exists`) and restores beta, the report names both, exit 1; the
+   refuses acme (`restore.tenant_exists`) and restores beta, the report names both, exit 3
+   (kernels before 0.12.10: 1); the
    existing tenant is unchanged. The same without `--as` where the id exists, and where only the
    name exists; after `purge-tenant` of the other tenant the same call succeeds.
 9. **Phase contents by origin:** `restore --phase rows --as acme=acme-b` while `acme` exists;
-   the report names the export id. `--phase contents --tenant acme` narrows to `acme-b`; a
+   the report names the export id, and the tenant list says `contentsPending: true`.
+   `--phase contents --tenant acme` narrows to `acme-b`; a
    tenant of no origin here is an error. A directory fetched again (another export id) is refused
    without `--export-id` (`restore.not_pending`) and taken with it; `acme-b` then equals the
    source, and `acme` of the instance is untouched.
 10. **Damaged directory:** one blob with other bytes, one missing. `--phase rows`, then
     `--phase contents` loads everything else and names both without stopping; both answer `503
     content.not_restored`; once the directory is set right a further run loads them. Counter-check
-    on a second copy: `--complete` before setting it right ends with exit 8, the report file names
-    the lost contents with their hashes, stdout names the objects without hashes, and both answer
+    on a second copy: `--complete` before setting it right ends with exit 8, `lost` is the number
+    of versions that hold the two contents (the kernel counts per version), in the report and for
+    the tenant, the report file names the lost contents with their hashes, stdout names the objects without hashes, and both answer
     `404 content.lost`.
 11. **Waived content:** a drone whose contents go only in a window hours away ships the rows of
     a new object, which is purged before its content goes: the set waives it. `fetch --until`
@@ -143,8 +152,10 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
     fixed command (`--server http://kern:8480 --token-file /run/secrets/token`), read-only, user
     10001, its secrets as files (`token`, `secret.s3-credentials`, `secret.ca-bundle`,
     `secret.webhook`), its settings as `base:DroneConfig` with the text `base:settings` attached
-    over the kernel's API. It ships to MinIO behind TLS by name on port 443, `docker stop` ends it
-    with exit 0 well within its grace, and `fetch` reads its set back with the key it logged.
+    over the kernel's API. It ships to MinIO behind TLS by name on port 443. Then the kernel is
+    paused while the drone asks it and `docker stop` comes: the round is cut off after the grace
+    (20 s) and the drone ends with exit 0 before the 30 s after which the deployment would kill
+    it. `fetch` reads its set back with the key it logged.
 14. **A large content** (`BENCH_LARGE`): one content of 256 MiB (an upload session in parts) is
     shipped, fetched and restored with its hash; the peak resident memory of the drone and of
     `fetch` stays within `BENCH_RSS_MAX_MIB`.

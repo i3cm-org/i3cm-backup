@@ -633,7 +633,7 @@ impl Runner {
                 let retry_at = now + chrono::Duration::from_std(retry_after(attempts)).unwrap_or_default();
                 let message = if self.drone.is_some() {
                     format!(
-                        "the configuration could not be applied: {e:#}; tried again at {} or when settings or secrets change",
+                        "the configuration could not be applied: {e:#}; tried again not before {}, or at once when settings or secrets change",
                         retry_at.format("%Y-%m-%dT%H:%M:%SZ")
                     )
                 } else {

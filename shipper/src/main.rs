@@ -312,6 +312,12 @@ fn sleep_or_stop(stop: &tokio::sync::watch::Receiver<bool>) -> impl FnMut(std::t
 /// next safe point (exit 0); a refused token or account ends the process (exit 4 or 3).
 async fn run(a: RunArgs) -> Result<()> {
     let grace = config::parse_duration(&a.stop_grace).context("--stop-grace")?;
+    if grace + HARD_STOP_AFTER_GRACE > std::time::Duration::from_secs(30) {
+        tracing::warn!(
+            "--stop-grace {} s: with the 5 s after it this is above the 30 s a deployment waits before it kills the container; keep it at 25 s or below",
+            grace.as_secs_f64()
+        );
+    }
     let stop = stop_signal(grace)?;
     let stopped = {
         let stop = stop.clone();
