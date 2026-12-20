@@ -4,11 +4,10 @@ This page takes an operator from nothing to a running backup with an in-house ta
 out of house. The full reference of every key, command, alert and file is
 [shipper/README.md](../../shipper/README.md).
 
-> **State.** The shipper on `main` reads a change journal of the shape of a kernel draft, which
-> released kernels do not have; on `main` it runs against the stand-in of the acceptance bench or a
-> directory in the exchange format. For kernel 0.12 the shipper is being rebuilt as a drone that
-> `i3cm-start` starts and that reads the kernel's backup routes (**in progress**). Targets, sets,
-> holders, replicas and `fetch` work as described here in both cases.
+> **Two ways to run.** Under `i3cm-start` the shipper runs as a drone: configuration from the
+> kernel, credentials from secrets, data in its volume; see [drone.md](drone.md). By hand, the
+> same program runs with a configuration file, as shown below; the commands around the drone
+> (`replicate`, `watch`, `fetch`, setup) always run this way, on hosts other than the instance.
 
 ## What you need
 
@@ -38,8 +37,8 @@ i3cm-shipper signing-keygen --out /etc/i3cm-replica/replica.key > replica.pub
 i3cm-shipper init-bucket --config admin.toml --target inhouse
 i3cm-shipper probe-lock  --config admin.toml --target inhouse     # must report the lock as working
 
-# 4. start; the first round starts the first set
-i3cm-shipper run --config config.toml
+# 4. start by hand; the first round starts the first set (as a drone: drone.md)
+i3cm-shipper run --config config.toml --server https://erp.example.org --token-file /etc/i3cm-shipper/token
 i3cm-shipper replicate --config replica.toml --from inhouse --to offsite --loop   # on the replica host
 ```
 
@@ -49,14 +48,14 @@ writes a signed acknowledgement back, which `run` reports as the replica's progr
 
 ## Watching it
 
-- `status --config F` prints, per target, the current set, replaced sets, progress per chain,
+- `status --config F` (in the drone: `status` without `--config`) prints, per target, the current set, replaced sets, progress per chain,
   pending contents and active alerts.
 - Alerts go to the log and, if configured, to a webhook as JSON. The important ones:
   `backup.lag_warn` and `backup.lag_alarm` (oldest incomplete entry older than 1 h / 24 h, both
   adjustable), `backup.fork` (a chain no longer continues the target), `backup.ship_error` and
   `backup.no_object_lock` (a target that does not take writes or has no lock),
   `backup.replica_behind`, and `backup.target_dead` from `watch`. The full list is in
-  [shipper/README.md §6](../../shipper/README.md#6-watermarks-acknowledgements-alerts).
+  [shipper/README.md §8](../../shipper/README.md#8-alerts).
 - Nothing warns yet when a set grows older than its retention; plan new sets yourself (an alert
   for it is **planned**).
 - `watch --config F --target T` is the dead man's switch: run it from cron on a host other than the
@@ -72,29 +71,24 @@ writes a signed acknowledgement back, which `run` reports as the replica's progr
 
 Pull keeps a taken-over instance away from the copy out of house. Push suits replicas that cannot
 reach in; prefer pushing from a host of its own. Details:
-[shipper/README.md §2](../../shipper/README.md#2-architecture).
+[shipper/README.md §9](../../shipper/README.md#9-commands) (`replicate`).
 
-## Kernel 0.12: account, scope, token, trust (in progress)
+## As a drone
 
-Proposed, not yet confirmed: when the shipper runs as a drone against the kernel's backup routes,
-the operator also:
+Setting up the deployment, rights, scope, configuration, secrets and the token file is in
+[drone.md](drone.md).
 
-- creates an ordinary account for it in the operator tenant, gives it the right `backup` and sets
-  the scope of tenants it may read;
-- issues it a token that expires (at most 90 days) and renews it in time; the token lies in a file
-  only the shipper reads;
-- approves the drone's deployment in `i3cm-start` with its data volume (positions, keys) and the
-  names of the targets it may reach by TLS.
-
-**Trust.** Whoever holds the operator right can give a drone the right `backup` and so, indirectly,
-read every tenant's data. Treat the backup account like an operator account.
+**Trust.** Whoever holds the operator right can give a drone the profile `base:backupReader` and
+so, indirectly, read every tenant's data. Treat the drone account like an operator account.
 
 **Redaction.** Old values of a redacted object stay readable in existing sets until those sets are
 retired; see [sets-and-erasure.md](sets-and-erasure.md).
 
 ## Next
 
+- Running as a drone: [drone.md](drone.md)
 - Erasure, new sets, retiring old sets: [sets-and-erasure.md](sets-and-erasure.md)
 - Restore: [restore.md](restore.md)
 - Infrastructure backup beside this one: [infrastructure-backup.md](infrastructure-backup.md)
+- Configuration, commands and limits: [shipper/README.md §6](../../shipper/README.md#6-configuration), [§9](../../shipper/README.md#9-commands), [§10](../../shipper/README.md#10-limits)
 - Required store permissions and state files: [shipper/README.md §11](../../shipper/README.md#11-store-permissions-and-state-files)

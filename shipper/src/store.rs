@@ -653,8 +653,12 @@ pub struct S3Config {
     /// Prefix of all keys of this instance in the bucket (e.g. `i3cm/<instance>/`).
     #[serde(default)]
     pub prefix: String,
-    pub access_key_file: std::path::PathBuf,
-    pub secret_key_file: std::path::PathBuf,
+    /// Files with the access key and the secret key (by hand); in the drone the keys come from
+    /// the secret `s3-credentials`.
+    #[serde(default)]
+    pub access_key_file: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub secret_key_file: Option<std::path::PathBuf>,
     #[serde(default = "yes")]
     pub path_style: bool,
 }
@@ -672,20 +676,47 @@ pub struct S3Store {
     prefix: String,
 }
 
+/// An access key pair for a target; never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct S3Keys {
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+impl std::fmt::Debug for S3Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("S3Keys(..)")
+    }
+}
+
 impl S3Store {
-    pub fn new(c: &S3Config) -> Result<S3Store> {
-        let ak = std::fs::read_to_string(&c.access_key_file).with_context(|| format!("cannot read {}", c.access_key_file.display()))?;
-        let sk = std::fs::read_to_string(&c.secret_key_file).with_context(|| format!("cannot read {}", c.secret_key_file.display()))?;
-        let creds = aws_sdk_s3::config::Credentials::new(ak.trim(), sk.trim(), None, None, "i3cm-shipper");
-        let conf = aws_sdk_s3::config::Builder::new()
+    /// A store with the keys from `access_key_file` and `secret_key_file`; `ca` adds certificates
+    /// (PEM) to the roots of the system.
+    pub fn new(c: &S3Config, ca: Option<&[u8]>) -> Result<S3Store> {
+        let read = |f: &Option<std::path::PathBuf>, what: &str| -> Result<String> {
+            let f = f.as_ref().with_context(|| format!("s3.{what} is not set"))?;
+            std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))
+        };
+        let keys = S3Keys {
+            access_key: read(&c.access_key_file, "access_key_file")?.trim().to_string(),
+            secret_key: read(&c.secret_key_file, "secret_key_file")?.trim().to_string(),
+        };
+        Self::with_keys(c, &keys, ca)
+    }
+
+    pub fn with_keys(c: &S3Config, keys: &S3Keys, ca: Option<&[u8]>) -> Result<S3Store> {
+        let creds = aws_sdk_s3::config::Credentials::new(&keys.access_key, &keys.secret_key, None, None, "i3cm-shipper");
+        let mut conf = aws_sdk_s3::config::Builder::new()
             .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
             .endpoint_url(&c.endpoint)
             .region(aws_sdk_s3::config::Region::new(c.region.clone()))
             .credentials_provider(creds)
-            .force_path_style(c.path_style)
-            .build();
+            .force_path_style(c.path_style);
+        if let Some(pem) = ca {
+            conf = crate::tls::s3_with_ca(conf, pem)?;
+        }
         Ok(S3Store {
-            client: aws_sdk_s3::Client::from_conf(conf),
+            client: aws_sdk_s3::Client::from_conf(conf.build()),
             bucket: c.bucket.clone(),
             prefix: c.prefix.clone(),
         })

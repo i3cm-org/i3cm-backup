@@ -49,11 +49,23 @@ pub fn alert(id: &str, level: &str, target: &str, chain: Option<&str>, since: Da
 
 impl Alerter {
     pub fn new(webhook: Option<String>) -> Alerter {
+        Self::with_ca(webhook, None)
+    }
+
+    /// An alerter whose webhook is also trusted with the certificates of `ca` (PEM), beside the
+    /// system's roots; redirects are not followed. Certificates that cannot be read are left out (the configuration checks
+    /// them before).
+    pub fn with_ca(webhook: Option<String>, ca: Option<&[u8]>) -> Alerter {
         Alerter {
             webhook,
-            client: reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().expect("http client"),
+            client: crate::tls::http_client(std::time::Duration::from_secs(10), ca),
             log: std::sync::Mutex::new(vec![]),
         }
+    }
+
+    /// The webhook address (never to be shown: it may carry a token).
+    pub fn webhook(&self) -> Option<&str> {
+        self.webhook.as_deref()
     }
 
     /// Replace the active alerts of the scope by `now_active`; send what was raised or cleared,

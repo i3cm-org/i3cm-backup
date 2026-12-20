@@ -93,6 +93,8 @@ pub struct Counters {
     pub ranges: BTreeMap<String, Vec<u64>>,
     /// Every content request: object id and the version asked for (`at`).
     pub asked: Vec<(String, Option<i64>)>,
+    /// Requests of `GET /v1/drones/me`, and the tokens they came with.
+    pub me: Vec<String>,
 }
 
 impl Counters {
@@ -126,6 +128,9 @@ pub struct MockKernel {
     /// Redactions with a replacement content carry the path of its bytes (`download`), as newer
     /// kernels write them; without, a reader takes the last link of the object.
     pub redaction_links: Mutex<bool>,
+    /// The drone's own entry for `GET /v1/drones/me` (`name`, `config` with `settings`); `None`:
+    /// `404 drone.not_a_drone`.
+    pub drone: Mutex<Option<Value>>,
 }
 
 pub fn uuid() -> String {
@@ -145,11 +150,20 @@ impl MockKernel {
             counters: Mutex::new(Counters::default()),
             part_size: Mutex::new(16 << 20),
             redaction_links: Mutex::new(false),
+            drone: Mutex::new(None),
         })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Make the account a drone named `name` whose `base:settings` are `settings`.
+    pub fn set_drone(&self, name: &str, settings: Value) {
+        *self.drone.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
+            "id": uuid(), "name": name, "profiles": ["base:backupReader", "backup:drone"], "state": "active",
+            "config": {"filters": [], "worker": null, "concurrency": null, "pollSeconds": null, "settings": settings},
+        }));
     }
 
     pub fn faults(&self) -> std::sync::MutexGuard<'_, Faults> {
@@ -582,7 +596,7 @@ impl MockKernel {
         }
         let want = format!("Bearer {}", self.token.lock().unwrap_or_else(|e| e.into_inner()));
         if h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some(want.as_str()) {
-            return Some(error(401, "auth.token_invalid", None));
+            return Some(error(401, "auth.invalid_token", None));
         }
         if backup_route {
             let mut f = self.faults();
@@ -594,6 +608,23 @@ impl MockKernel {
             }
         }
         None
+    }
+}
+
+async fn h_me(State(k): State<Arc<MockKernel>>, h: HeaderMap) -> Response {
+    let token = h
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_string();
+    k.counters.lock().unwrap_or_else(|e| e.into_inner()).me.push(token);
+    if let Some(r) = k.check(&h, false) {
+        return r;
+    }
+    match k.drone.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        Some(v) => axum::Json(v).into_response(),
+        None => error(404, "drone.not_a_drone", None),
     }
 }
 
@@ -760,6 +791,7 @@ pub fn router(k: Arc<MockKernel>) -> axum::Router {
         .route("/v1/backup/tenants", axum::routing::get(h_tenants))
         .route("/v1/backup/tenants/{id}/changes", axum::routing::get(h_changes))
         .route("/v1/objects/{id}/content", axum::routing::get(h_content))
+        .route("/v1/drones/me", axum::routing::get(h_me))
         .with_state(k)
 }
 

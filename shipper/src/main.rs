@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use i3cm_shipper::config::Config;
-use i3cm_shipper::source::{HttpSource, Source, SourceError};
+use i3cm_shipper::deploy::ConfigSource;
+use i3cm_shipper::source::{HttpSource, Source};
 use i3cm_shipper::store::{ObjectStore, S3Store};
 use i3cm_shipper::*;
 use std::path::PathBuf;
@@ -11,11 +12,40 @@ use std::sync::Arc;
 #[command(
     name = "i3cm-shipper",
     version,
-    about = "Backup drone of i3cm: ships the kernel's backup routes to S3-compatible targets with Object Lock"
+    about = "Backup drone of i3cm: ships the kernel's backup routes to S3-compatible targets with Object Lock",
+    long_about = "Backup drone of i3cm: ships the kernel's backup routes to S3-compatible targets with Object Lock.\n\n\
+                  Without a command it runs like `run`. Started with --token-file and without --config it runs as a \
+                  drone in its deployment: configuration from base:DroneConfig, keys from /run/secrets, data in /data."
 )]
 struct Cli {
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
+    #[command(flatten)]
+    run: RunArgs,
+}
+
+/// How `run` is started: by hand with `--config`, or as a drone with `--token-file` alone.
+#[derive(Args, Clone, Default)]
+struct RunArgs {
+    /// Configuration file (by hand). Without it the drone takes its configuration from the kernel.
+    #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
+    config: Option<PathBuf>,
+    /// Address of the instance, e.g. `https://erp.example.org`; in the drone `http://kern:8480`.
+    #[arg(long, env = "I3CM_SHIPPER_SERVER")]
+    server: Option<String>,
+    /// File holding the drone account's token; read again at every 401 and every minute.
+    #[arg(long, env = "I3CM_SHIPPER_TOKEN_FILE")]
+    token_file: Option<PathBuf>,
+    /// Allow a plain `http://` address by hand (tests against `mock`). The drone always may: its
+    /// way to the kernel is the relay inside its deployment.
+    #[arg(long, env = "I3CM_SHIPPER_INSECURE_HTTP")]
+    insecure_http: bool,
+    /// The drone's volume.
+    #[arg(long, env = "I3CM_SHIPPER_DATA_DIR", default_value = "/data", hide = true)]
+    data_dir: PathBuf,
+    /// Where the drone finds its secrets (`secret.<name>`).
+    #[arg(long, env = "I3CM_SHIPPER_SECRETS_DIR", default_value = "/run/secrets", hide = true)]
+    secrets_dir: PathBuf,
 }
 
 /// Where the kernel is, and the drone account's token.
@@ -35,13 +65,8 @@ struct Kernel {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Ship continuously to every target of the configuration.
-    Run {
-        #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
-        config: PathBuf,
-        #[command(flatten)]
-        kernel: Kernel,
-    },
+    /// Ship continuously to every target of the configuration (the default command).
+    Run(RunArgs),
     /// One round over every target, then exit (non-zero if a target had errors).
     Once {
         #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
@@ -210,20 +235,125 @@ enum Cmd {
         #[arg(long, default_value = "0s")]
         every: String,
     },
-    /// Print the state of every target.
+    /// Print the state of every target; without --config the drone's, from its volume.
     Status {
         #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
-        config: PathBuf,
+        config: Option<PathBuf>,
+        #[arg(long, env = "I3CM_SHIPPER_DATA_DIR", default_value = "/data", hide = true)]
+        data_dir: PathBuf,
     },
 }
 
 fn store_of(cfg: &Config, name: &str) -> Result<Arc<dyn ObjectStore>> {
-    Ok(Arc::new(S3Store::new(&cfg.target(name)?.s3)?))
+    Ok(Arc::new(S3Store::new(&cfg.target(name)?.s3, cfg.ca_pem.as_deref())?))
 }
 
 fn drone(cfg: &Config, kernel: &Kernel) -> Result<ship::Drone> {
-    let source: Arc<dyn Source> = Arc::new(HttpSource::new(&kernel.server, &kernel.token_file, kernel.insecure_http)?.with_line_max(cfg.buffer_budget / 2));
-    ship::Drone::new(cfg, source, &|name| store_of(cfg, name))
+    Ok(drone_with(cfg, kernel)?.0)
+}
+
+fn drone_with(cfg: &Config, kernel: &Kernel) -> Result<(ship::Drone, Arc<HttpSource>)> {
+    let http = Arc::new(HttpSource::new(&kernel.server, &kernel.token_file, kernel.insecure_http)?.with_line_max(cfg.buffer_budget / 2));
+    let source: Arc<dyn Source> = http.clone();
+    Ok((ship::Drone::new(cfg, source, &|name| store_of(cfg, name))?, http))
+}
+
+/// A flag raised by `SIGTERM` or `SIGINT`: the drone is PID 1 of its container and ends at the
+/// next safe point (between two rounds) with exit 0.
+fn stop_signal() -> Result<tokio::sync::watch::Receiver<bool>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        tracing::info!("stop signal: ending after the current step");
+        let _ = tx.send(true);
+    });
+    Ok(rx)
+}
+
+/// A pause that ends early when the stop signal comes.
+fn sleep_or_stop(stop: &tokio::sync::watch::Receiver<bool>) -> impl FnMut(std::time::Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + use<> {
+    let stop = stop.clone();
+    move |d| {
+        let mut stop = stop.clone();
+        Box::pin(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(d) => {}
+                _ = stop.wait_for(|v| *v) => {}
+            }
+        })
+    }
+}
+
+/// `run`: by hand with `--config`, else as a drone in its deployment. A stop signal ends it at the
+/// next safe point (exit 0); a refused token or account ends the process (exit 4 or 3).
+async fn run(a: RunArgs) -> Result<()> {
+    let stop = stop_signal()?;
+    let stopped = {
+        let stop = stop.clone();
+        move || *stop.borrow()
+    };
+    let server = a.server.context("--server is needed (in the drone: http://kern:8480)")?;
+    let token_file = a.token_file.context("--token-file is needed")?;
+    let Some(config) = a.config else {
+        let layout = deploy::Layout {
+            data_dir: a.data_dir,
+            secrets_dir: a.secrets_dir,
+        };
+        // plain http only to the relay inside the deployment (or by hand with --insecure-http)
+        let source = Arc::new(HttpSource::new(&server, &token_file, a.insecure_http || deploy::plain_http_allowed(&server))?);
+        let configs = Box::new(deploy::KernelConfig {
+            source: source.clone(),
+            layout: layout.clone(),
+        });
+        tracing::info!("running as a drone: configuration from the kernel, data in {}", layout.data_dir.display());
+        let mut r = deploy::Runner::new(layout, source, configs, deploy::s3_stores())?;
+        let code = deploy::run(&mut r, chrono::Utc::now, sleep_or_stop(&stop), None, &stopped).await;
+        // the targets are let go (their locks) before the process ends
+        drop(r);
+        if let Some(code) = code.filter(|c| *c != 0) {
+            std::process::exit(code);
+        }
+        return Ok(());
+    };
+    let cfg = match deploy::FileConfig(config).load().await {
+        Ok(l) => l.config,
+        Err(deploy::ConfigError::Invalid(m)) => bail!("{m}"),
+        Err(e) => bail!("{e:?}"),
+    };
+    let kernel = Kernel {
+        server,
+        token_file,
+        insecure_http: a.insecure_http,
+    };
+    let (mut d, source) = drone_with(&cfg, &kernel)?;
+    loop {
+        match ship::run_rounds(&mut d, cfg.poll(), chrono::Utc::now, sleep_or_stop(&stop), None, &stopped).await {
+            Err(e) => match source::unauthorized_in(&e) {
+                Some(u) if u.token_refused() => {
+                    tracing::error!("{e:#}");
+                    if !deploy::wait_for_token(&source, &mut sleep_or_stop(&stop), &stopped).await {
+                        if stopped() {
+                            return Ok(());
+                        }
+                        tracing::error!("no new token within 120 s; ending (exit 4)");
+                        std::process::exit(deploy::EXIT_TOKEN_REFUSED);
+                    }
+                }
+                Some(_) => {
+                    tracing::error!("{e:#}; the account is refused, ending (exit 3)");
+                    std::process::exit(deploy::EXIT_AUTH_REFUSED);
+                }
+                None => return Err(e),
+            },
+            Ok(()) => return Ok(()),
+        }
+    }
 }
 
 /// A copier from a target to a replica, with its process lock.
@@ -245,15 +375,15 @@ fn replicator(cfg: &Config, from: &str, to: &str, signing_key_file: &std::path::
         signer,
         trusted: cfg.trusted_heads_keys.clone(),
         alerts: cfg.alerts.clone(),
-        alerter: alerts::Alerter::new(cfg.alerts.webhook.clone()),
+        alerter: alerts::Alerter::with_ca(cfg.alerts.webhook.clone(), cfg.ca_pem.as_deref()),
         state: replicate::Replicator::load_state(&state_path)?,
         state_path,
     };
     Ok((r, lock))
 }
 
-fn unauthorized(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| matches!(c.downcast_ref::<SourceError>(), Some(SourceError::Unauthorized)))
+fn unauthorized(e: &anyhow::Error) -> Option<i32> {
+    source::unauthorized_in(e).map(|u| deploy::exit_code(&u))
 }
 
 /// Keys trusted for the drone's own head states and descriptors.
@@ -281,18 +411,11 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    match cli.cmd {
-        Cmd::Run { config, kernel } => {
-            let cfg = Config::load(&config)?;
-            let mut d = drone(&cfg, &kernel)?;
-            match ship::run_rounds(&mut d, cfg.poll(), chrono::Utc::now, tokio::time::sleep, None).await {
-                Err(e) if unauthorized(&e) => {
-                    tracing::error!("{e:#}");
-                    std::process::exit(4);
-                }
-                r => r?,
-            }
-        }
+    let Some(cmd) = cli.cmd else {
+        return run(cli.run).await;
+    };
+    match cmd {
+        Cmd::Run(a) => run(a).await?,
         Cmd::Once { config, kernel, advance } => {
             let cfg = Config::load(&config)?;
             let mut now = chrono::Utc::now();
@@ -306,9 +429,9 @@ async fn main() -> Result<()> {
                         std::process::exit(1);
                     }
                 }
-                Err(e) if unauthorized(&e) => {
+                Err(e) if unauthorized(&e).is_some() => {
                     eprintln!("{e:#}");
-                    std::process::exit(4);
+                    std::process::exit(unauthorized(&e).unwrap_or(deploy::EXIT_TOKEN_REFUSED));
                 }
                 Err(e) => return Err(e),
             }
@@ -375,7 +498,9 @@ async fn main() -> Result<()> {
             let mut active: std::collections::BTreeMap<String, state::Alert> = std::fs::read(&path).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
             let opath = cfg.state_dir.join(format!("watch-{}.outbox.json", keys::target_hash(&target)));
             let mut outbox: Vec<alerts::Queued> = std::fs::read(&opath).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
-            alerts::Alerter::new(cfg.alerts.webhook.clone()).sync(&mut active, &target, found, &mut outbox, now).await;
+            alerts::Alerter::with_ca(cfg.alerts.webhook.clone(), cfg.ca_pem.as_deref())
+                .sync(&mut active, &target, found, &mut outbox, now)
+                .await;
             state::write_atomic(&path, &serde_json::to_vec_pretty(&active)?)?;
             state::write_atomic(&opath, &serde_json::to_vec(&outbox)?)?;
             println!(
@@ -554,7 +679,7 @@ async fn main() -> Result<()> {
         }
         Cmd::InitBucket { config, target } => {
             let cfg = Config::load(&config)?;
-            let s = S3Store::new(&cfg.target(&target)?.s3)?;
+            let s = S3Store::new(&cfg.target(&target)?.s3, cfg.ca_pem.as_deref())?;
             s.create_bucket_with_lock().await?;
             if !s.lock_enabled().await? {
                 bail!("bucket created, but Object Lock is not enabled");
@@ -587,8 +712,26 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Status { config } => {
+        Cmd::Status { config: None, data_dir } => {
+            let layout = deploy::Layout { data_dir, ..Default::default() };
+            let f = layout.status_file();
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&f).with_context(|| format!("cannot read {} (no --config given, and no drone ran here)", f.display()))?)?;
+            if let Ok(k) = crypto::SigningKey::read(&layout.signing_key()) {
+                v["signing_key"] = k.public_hex().into();
+            }
+            let names: Vec<String> = v["targets"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect();
+            let mut states = serde_json::Map::new();
+            for t in names {
+                let s = state::StateFile::new(&layout.state_dir(), &t).load()?;
+                states.insert(t, ship::status_view(&s));
+            }
+            v["state"] = states.into();
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::Status { config: Some(config), .. } => {
             let cfg = Config::load(&config)?;
+            let signing_key = crypto::SigningKey::read(&cfg.signing_key_file).ok().map(|k| k.public_hex());
             for t in cfg.shipping_targets() {
                 let s = state::StateFile::new(&cfg.state_dir, &t.name).load()?;
                 println!(
@@ -596,6 +739,7 @@ async fn main() -> Result<()> {
                     serde_json::to_string_pretty(&serde_json::json!({
                         "target": t.name,
                         "drone": cfg.drone_name(),
+                        "signing_key": signing_key,
                         "profile": cfg.profile,
                         "mode": cfg.mode,
                         "effective": {
@@ -617,4 +761,40 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn command_line() {
+        Cli::command().debug_assert();
+        // the entry of the drone: no command means run, as a drone (no --config)
+        let c = Cli::try_parse_from(["i3cm-drone", "--server", "http://kern:8480", "--token-file", "/run/secrets/token"]).unwrap();
+        assert!(c.cmd.is_none());
+        assert_eq!(c.run.server.as_deref(), Some("http://kern:8480"));
+        assert!(c.run.config.is_none());
+        assert_eq!(c.run.data_dir, PathBuf::from("/data"));
+        assert_eq!(c.run.secrets_dir, PathBuf::from("/run/secrets"));
+        // by hand: run with a configuration file
+        let c = Cli::try_parse_from([
+            "i3cm-shipper",
+            "run",
+            "--config",
+            "/etc/s.toml",
+            "--server",
+            "https://erp.example.org",
+            "--token-file",
+            "/t",
+        ])
+        .unwrap();
+        match c.cmd {
+            Some(Cmd::Run(a)) => assert_eq!(a.config, Some(PathBuf::from("/etc/s.toml"))),
+            _ => panic!("not run"),
+        }
+        let c = Cli::try_parse_from(["i3cm-drone", "status"]).unwrap();
+        assert!(matches!(c.cmd, Some(Cmd::Status { config: None, .. })));
+    }
 }

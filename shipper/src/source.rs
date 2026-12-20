@@ -11,7 +11,10 @@
 //!   address comes ready in the field `download` of a content row.
 //!
 //! [`HttpSource`] reads them with the token of the drone account, re-read from its file at every
-//! `401` and otherwise every 60 s.
+//! `401` and otherwise every 60 s. A new token from the file is confirmed with `GET /v1/drones/me`
+//! before the previous one is let go; a token the kernel refuses there is dropped again, and the
+//! previous one stays in use. A missing, empty or unreadable file changes nothing while a token is
+//! held, and means "no token yet" before the first one.
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -23,8 +26,10 @@ use std::time::Duration;
 /// An error of the kernel (or of the way to it), in the classes the shipper acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceError {
-    /// `401`, also after reading the token file again.
-    Unauthorized,
+    /// `401`, also after reading the token file again, with the kernel's error id. A refused token
+    /// (`auth.invalid_token`, `auth.revoked_token`, `auth.expired_token`, or no id) is
+    /// [`SourceError::token_refused`]; any other `auth.*` id refuses the account itself.
+    Unauthorized(String),
     /// The token file is empty or missing: the token is not there yet.
     NoToken(String),
     /// `403 backup.right_required` (or another refusal).
@@ -41,6 +46,8 @@ pub enum SourceError {
     Lost,
     /// `404` otherwise (`object.not_found`): the content is gone.
     NotFound,
+    /// `404 drone.not_a_drone`: the account is no drone account (`GET /v1/drones/me`).
+    NotADrone,
     /// No connection, or a `5xx`.
     Unreachable(String),
     Other(String),
@@ -49,7 +56,8 @@ pub enum SourceError {
 impl std::fmt::Display for SourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SourceError::Unauthorized => write!(f, "the kernel refused the token (401)"),
+            SourceError::Unauthorized(id) if id.is_empty() => write!(f, "the kernel refused the token (401)"),
+            SourceError::Unauthorized(id) => write!(f, "the kernel refused the token (401 {id})"),
             SourceError::NoToken(m) => write!(f, "no token yet: {m}"),
             SourceError::Denied(m) => write!(f, "the kernel refused the request: {m}"),
             SourceError::TenantUnknown => write!(f, "backup.tenant_unknown"),
@@ -58,6 +66,7 @@ impl std::fmt::Display for SourceError {
             SourceError::NotRestored(d) => write!(f, "content.not_restored (retry after {}s)", d.as_secs()),
             SourceError::Lost => write!(f, "content.lost"),
             SourceError::NotFound => write!(f, "object.not_found"),
+            SourceError::NotADrone => write!(f, "drone.not_a_drone"),
             SourceError::Unreachable(m) => write!(f, "kernel not reachable: {m}"),
             SourceError::Other(m) => write!(f, "{m}"),
         }
@@ -65,6 +74,24 @@ impl std::fmt::Display for SourceError {
 }
 
 impl std::error::Error for SourceError {}
+
+/// The error ids of a `401` that refuse the token (and not the account).
+pub const TOKEN_REFUSALS: [&str; 3] = ["auth.invalid_token", "auth.revoked_token", "auth.expired_token"];
+
+impl SourceError {
+    /// A `401` that refuses the token: a new token file may cure it.
+    pub fn token_refused(&self) -> bool {
+        matches!(self, SourceError::Unauthorized(id) if id.is_empty() || TOKEN_REFUSALS.contains(&id.as_str()) || !id.starts_with("auth."))
+    }
+}
+
+/// The `401` in the chain of an error, if any.
+pub fn unauthorized_in(e: &anyhow::Error) -> Option<SourceError> {
+    e.chain().find_map(|c| match c.downcast_ref::<SourceError>() {
+        Some(u @ SourceError::Unauthorized(_)) => Some(u.clone()),
+        _ => None,
+    })
+}
 
 /// One row of the tenants route.
 #[derive(Debug, Clone, PartialEq)]
@@ -175,16 +202,46 @@ pub fn valid_link(link: &str) -> bool {
 pub struct HttpSource {
     base: String,
     token_file: PathBuf,
-    token: std::sync::Mutex<Option<(String, std::time::Instant)>>,
+    token: std::sync::Mutex<TokenState>,
     client: reqwest::Client,
-    line_max: usize,
+    line_max: std::sync::atomic::AtomicUsize,
+    reread: Duration,
+}
+
+/// The tokens of the drone: the one in use, the previous one while the new one is not confirmed,
+/// and the last one the kernel refused (not taken from the file again until another comes).
+#[derive(Default)]
+struct TokenState {
+    cur: Option<String>,
+    previous: Option<String>,
+    refused: Option<String>,
+    read_at: Option<std::time::Instant>,
+}
+
+/// What reading the token file did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reload {
+    /// A new token was taken (it waits for its confirmation if another was held).
+    Taken,
+    /// Nothing changed: the same token, the refused one, or no usable file.
+    Unchanged,
 }
 
 /// The token is read again after this long, and at every `401`.
-const TOKEN_REREAD: Duration = Duration::from_secs(60);
+pub const TOKEN_REREAD: Duration = Duration::from_secs(60);
+/// The most bytes of a token.
+const TOKEN_MAX: usize = 4096;
+
+/// A token as the file holds it: printable, without white space, at most 4096 bytes; a line end
+/// at the end is dropped. `None`: empty or not a token.
+fn plausible_token(raw: &str) -> Option<String> {
+    let t = raw.trim_end_matches(['\n', '\r']);
+    (!t.is_empty() && t.len() <= TOKEN_MAX && t.bytes().all(|b| b.is_ascii_graphic())).then(|| t.to_string())
+}
 
 impl HttpSource {
-    /// `base` must be `https://`; a plain `http://` address only with `insecure_http` (tests).
+    /// `base` must be `https://`; a plain `http://` address only with `insecure_http` (tests, and
+    /// the drone's relay to the kernel inside its deployment).
     pub fn new(base: &str, token_file: &Path, insecure_http: bool) -> Result<HttpSource> {
         let lower = base.to_ascii_lowercase();
         if lower.starts_with("http://") {
@@ -195,45 +252,164 @@ impl HttpSource {
         Ok(HttpSource {
             base: base.trim_end_matches('/').to_string(),
             token_file: token_file.into(),
-            token: std::sync::Mutex::new(None),
+            token: std::sync::Mutex::new(TokenState::default()),
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .read_timeout(Duration::from_secs(120))
                 // the token goes to the configured address only
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
-            line_max: LINE_MAX,
+            line_max: std::sync::atomic::AtomicUsize::new(LINE_MAX),
+            reread: TOKEN_REREAD,
         })
     }
 
     /// The most bytes of one line of `changes` (the drone sets half its buffer budget).
-    pub fn with_line_max(mut self, n: u64) -> HttpSource {
-        self.line_max = usize::try_from(n).unwrap_or(usize::MAX).max(64 << 10);
+    pub fn with_line_max(self, n: u64) -> HttpSource {
+        self.set_line_max(n);
         self
     }
 
-    fn token(&self, fresh: bool) -> Result<String, SourceError> {
-        let mut g = self.token.lock().unwrap_or_else(|e| e.into_inner());
-        if !fresh
-            && let Some((t, at)) = g.as_ref()
-            && at.elapsed() < TOKEN_REREAD
+    /// Change the most bytes of one line while the source is in use (the drone, when its
+    /// configuration changes).
+    pub fn set_line_max(&self, n: u64) {
+        let n = usize::try_from(n).unwrap_or(usize::MAX).max(64 << 10);
+        self.line_max.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn line_max(&self) -> usize {
+        self.line_max.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Read the token file this often (tests: zero, at every request).
+    pub fn with_reread(mut self, d: Duration) -> HttpSource {
+        self.reread = d;
+        self
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, TokenState> {
+        self.token.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Read the token file and take a new token from it. A missing, unreadable or empty file
+    /// changes nothing (a replacement in progress); the token in use and the refused one are not
+    /// taken again. A new token replaces the one in use; the confirmed one before it is held
+    /// until the new one is confirmed.
+    pub fn reload(&self) -> Reload {
+        let raw = std::fs::read_to_string(&self.token_file);
+        let mut g = self.state();
+        g.read_at = Some(std::time::Instant::now());
+        let t = match raw {
+            Ok(r) => match plausible_token(&r) {
+                Some(t) => t,
+                None => return Reload::Unchanged,
+            },
+            Err(e) => {
+                if g.cur.is_some() {
+                    tracing::warn!("token file {}: {e}; the token in use stays", self.token_file.display());
+                }
+                return Reload::Unchanged;
+            }
+        };
+        if g.cur.as_deref() == Some(t.as_str()) || g.refused.as_deref() == Some(t.as_str()) {
+            return Reload::Unchanged;
+        }
+        if let Some(old) = g.cur.take()
+            && g.previous.is_none()
+            && g.refused.as_deref() != Some(old.as_str())
         {
-            return Ok(t.clone());
+            g.previous = Some(old);
         }
-        let t = std::fs::read_to_string(&self.token_file).map_err(|e| SourceError::NoToken(format!("{}: {e}", self.token_file.display())))?;
-        let t = t.trim().to_string();
-        if t.is_empty() {
-            *g = None;
-            return Err(SourceError::NoToken(format!("{} is empty", self.token_file.display())));
+        g.cur = Some(t);
+        Reload::Taken
+    }
+
+    /// Whether a new token waits for its confirmation.
+    pub fn token_pending(&self) -> bool {
+        self.state().previous.is_some()
+    }
+
+    /// Mark the token in use as refused: it is not taken from the file again until another comes.
+    pub fn refuse_current(&self) {
+        let mut g = self.state();
+        if let Some(t) = g.cur.take() {
+            g.refused = Some(t);
         }
-        *g = Some((t.clone(), std::time::Instant::now()));
-        Ok(t)
+        if let Some(p) = g.previous.take() {
+            g.cur = Some(p);
+        }
+    }
+
+    /// Whether a token is in use.
+    pub fn has_token(&self) -> bool {
+        self.state().cur.is_some()
+    }
+
+    fn token(&self, fresh: bool) -> Result<String, SourceError> {
+        let due = {
+            let g = self.state();
+            fresh || g.cur.is_none() || g.read_at.is_none_or(|at| at.elapsed() >= self.reread)
+        };
+        if due {
+            self.reload();
+        }
+        let g = self.state();
+        g.cur.clone().ok_or_else(|| {
+            SourceError::NoToken(match std::fs::metadata(&self.token_file) {
+                Ok(_) => format!("{} holds no token", self.token_file.display()),
+                Err(e) => format!("{}: {e}", self.token_file.display()),
+            })
+        })
+    }
+
+    /// Confirm a new token with `GET /v1/drones/me`: an answer (or `404 drone.not_a_drone`) lets
+    /// the previous token go; a refusal of the token goes back to the previous one and remembers
+    /// the new one as refused; anything else keeps both until the next request.
+    pub async fn confirm(&self) {
+        let (cur, prev) = {
+            let g = self.state();
+            match (&g.cur, &g.previous) {
+                (Some(c), Some(p)) => (c.clone(), p.clone()),
+                _ => return,
+            }
+        };
+        let res = self.client.get(format!("{}/v1/drones/me", self.base)).bearer_auth(&cur).send().await;
+        let outcome = match res {
+            Ok(r) if r.status().is_success() => Some(true),
+            Ok(r) => match error_of(r).await {
+                SourceError::NotADrone => Some(true),
+                SourceError::Unauthorized(id) if TOKEN_REFUSALS.contains(&id.as_str()) || id.is_empty() => Some(false),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        let mut g = self.state();
+        if g.cur.as_deref() != Some(cur.as_str()) {
+            return;
+        }
+        match outcome {
+            Some(true) => {
+                tracing::info!("new token confirmed");
+                g.previous = None;
+            }
+            Some(false) => {
+                tracing::warn!("the kernel refused the new token from {}; the previous token stays in use", self.token_file.display());
+                g.refused = Some(cur);
+                g.cur = Some(prev);
+                g.previous = None;
+            }
+            None => {}
+        }
     }
 
     async fn send(&self, path: &str, range: Option<(u64, u64)>) -> Result<reqwest::Response, SourceError> {
         let mut fresh = false;
         loop {
-            let token = self.token(fresh)?;
+            self.token(fresh)?;
+            if self.token_pending() {
+                self.confirm().await;
+            }
+            let token = self.token(false)?;
             let mut req = self.client.get(format!("{}{path}", self.base)).bearer_auth(token);
             if let Some((off, len)) = range {
                 req = req.header(reqwest::header::RANGE, format!("bytes={off}-{}", off + len.max(1) - 1));
@@ -251,7 +427,23 @@ impl HttpSource {
             return Err(error_of(resp).await);
         }
     }
+
+    /// `GET` a JSON answer of the kernel with the drone's token (`/v1/drones/me`).
+    pub async fn get_json(&self, path: &str) -> Result<Value, SourceError> {
+        let resp = self.send(path, None).await?;
+        if resp.content_length().is_some_and(|n| n > JSON_MAX) {
+            return Err(SourceError::Other(format!("the answer of {path} is too large")));
+        }
+        let b = resp.bytes().await.map_err(|e| SourceError::Unreachable(e.without_url().to_string()))?;
+        if b.len() as u64 > JSON_MAX {
+            return Err(SourceError::Other(format!("the answer of {path} is too large")));
+        }
+        serde_json::from_slice(&b).map_err(|_| SourceError::Other(format!("the answer of {path} is not JSON")))
+    }
 }
+
+/// The most bytes of a JSON answer read with [`HttpSource::get_json`].
+const JSON_MAX: u64 = 4 << 20;
 
 fn retry_after(h: &reqwest::header::HeaderMap) -> Duration {
     Duration::from_secs(
@@ -290,10 +482,11 @@ async fn error_of(resp: reqwest::Response) -> SourceError {
     };
     let id = body["error_id"].as_str().unwrap_or_default().to_string();
     match (status, id.as_str()) {
-        (401, _) => SourceError::Unauthorized,
+        (401, _) => SourceError::Unauthorized(id),
         (403, _) => SourceError::Denied(if id.is_empty() { "403".into() } else { id }),
         (404, "backup.tenant_unknown") => SourceError::TenantUnknown,
         (404, "content.lost") => SourceError::Lost,
+        (404, "drone.not_a_drone") => SourceError::NotADrone,
         (404, _) => SourceError::NotFound,
         (400, "backup.after_invalid") => SourceError::AfterInvalid,
         (429, _) => SourceError::TooMany(retry),
@@ -373,7 +566,7 @@ impl Source for HttpSource {
             stream: Box::pin(resp.bytes_stream()),
             buf: vec![],
             done: false,
-            line_max: self.line_max,
+            line_max: self.line_max(),
         }))
     }
 
@@ -456,5 +649,52 @@ mod tests {
         let t = Tenant::from_value(serde_json::json!({"id":"a","name":"acme","seq":5,"lastSeqAt":"2026-12-07T10:00:00+00:00","lifeId":"l1","contentsPending":true})).unwrap();
         assert_eq!(t.seq, 5);
         assert_eq!(t.identity(), serde_json::json!({"id":"a","name":"acme","lifeId":"l1"}));
+    }
+
+    #[test]
+    fn token_file_contract() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("token");
+        let s = HttpSource::new("http://127.0.0.1:1", &f, true).unwrap();
+        // missing, then empty: no token yet
+        assert!(matches!(s.token(false), Err(SourceError::NoToken(_))));
+        std::fs::write(&f, "").unwrap();
+        assert!(matches!(s.token(false), Err(SourceError::NoToken(_))));
+        std::fs::write(&f, "t1\n").unwrap();
+        assert_eq!(s.token(false).unwrap(), "t1");
+        assert!(!s.token_pending(), "the first token needs no confirmation");
+        // while a token is held, a missing, empty or broken file changes nothing
+        for broken in [None, Some(""), Some("t 2"), Some("\u{1}x")] {
+            match broken {
+                None => std::fs::remove_file(&f).unwrap(),
+                Some(b) => std::fs::write(&f, b).unwrap(),
+            }
+            assert_eq!(s.reload(), Reload::Unchanged, "{broken:?}");
+            assert_eq!(s.token(true).unwrap(), "t1");
+        }
+        // a new token waits for its confirmation, the previous one is held
+        std::fs::write(&f, "t2").unwrap();
+        assert_eq!(s.reload(), Reload::Taken);
+        assert_eq!(s.token(false).unwrap(), "t2");
+        assert!(s.token_pending());
+        // refused: back to the previous one; the refused one is not taken again
+        s.refuse_current();
+        assert_eq!(s.token(false).unwrap(), "t1");
+        assert_eq!(s.reload(), Reload::Unchanged);
+        s.refuse_current();
+        assert!(!s.has_token());
+        std::fs::write(&f, "t3").unwrap();
+        assert_eq!(s.reload(), Reload::Taken);
+        assert!(!s.token_pending(), "nothing held to go back to");
+        assert_eq!(s.token(false).unwrap(), "t3");
+    }
+
+    #[test]
+    fn refusals_of_the_token_and_of_the_account() {
+        assert!(SourceError::Unauthorized("auth.invalid_token".into()).token_refused());
+        assert!(SourceError::Unauthorized("auth.revoked_token".into()).token_refused());
+        assert!(SourceError::Unauthorized(String::new()).token_refused());
+        assert!(!SourceError::Unauthorized("auth.account_inactive".into()).token_refused());
+        assert!(!SourceError::Denied("backup.right_required".into()).token_refused());
     }
 }

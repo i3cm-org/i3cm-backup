@@ -401,9 +401,13 @@ pub struct Config {
     /// Collected entries over all chains and targets; above it the largest go at once.
     #[serde(default = "buffer_budget", deserialize_with = "de_size")]
     pub buffer_budget: u64,
-    /// CA bundle for the way out (read by the drone's container setup).
+    /// Certificates (PEM) trusted for the targets and the webhook beside the system's roots; an
+    /// empty file means none. In the drone: the secret `ca-bundle`.
     #[serde(default)]
     pub ca_file: Option<PathBuf>,
+    /// The certificates of `ca_file`, read when the configuration is loaded.
+    #[serde(skip)]
+    pub ca_pem: Option<Vec<u8>>,
     #[serde(default)]
     pub alerts: Alerts,
     #[serde(default, rename = "target")]
@@ -489,7 +493,60 @@ impl Target {
 impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-        Self::parse(&text).with_context(|| format!("{} is not a valid configuration", path.display()))
+        let mut c = Self::parse(&text).with_context(|| format!("{} is not a valid configuration", path.display()))?;
+        if let Some(f) = &c.ca_file {
+            c.ca_pem = read_ca(f, true)?;
+        }
+        Ok(c)
+    }
+
+    /// The configuration of a drone from the settings of its `base:DroneConfig` (a JSON object
+    /// of the same shape as the file). The places on the volume are fixed and may not be given;
+    /// `drone` defaults to `name`, the name of the drone account. Checked like a file, and for
+    /// the way out of a deployment ([`Config::check_drone`]).
+    pub fn from_settings(settings: &serde_json::Value, data_dir: &Path, ca_file: &Path, name: Option<&str>) -> Result<Config> {
+        let mut m = settings.as_object().context("the settings are not a JSON object")?.clone();
+        if let Some(k) = DRONE_FIXED.iter().find(|k| m.contains_key(**k)) {
+            bail!("{k} is fixed in the drone and may not be set");
+        }
+        let path = |p: PathBuf| serde_json::Value::String(p.to_string_lossy().into_owned());
+        m.insert("state_dir".into(), path(data_dir.join("state")));
+        m.insert("keys_dir".into(), path(data_dir.join("keys")));
+        m.insert("signing_key_file".into(), path(data_dir.join("signing.key")));
+        let mut c: Config = serde_json::from_value(serde_json::Value::Object(m))?;
+        if c.drone.is_none() {
+            c.drone = name.map(String::from);
+        }
+        c.ca_file = Some(ca_file.into());
+        c.apply_profile();
+        c.validate()?;
+        c.check_drone()?;
+        Ok(c)
+    }
+
+    /// The rules of the way out of a deployment: every target and the webhook as
+    /// `https://<name>` on port 443, no address, no other port; no key files (the keys come from
+    /// the secret `s3-credentials`).
+    pub fn check_drone(&self) -> Result<()> {
+        for t in &self.targets {
+            check_drone_address(&t.s3.endpoint, false).with_context(|| format!("target {}: s3.endpoint", t.name))?;
+            if t.s3.access_key_file.is_some() || t.s3.secret_key_file.is_some() {
+                bail!(
+                    "target {}: s3.access_key_file and s3.secret_key_file are not used in the drone; the keys come from the secret s3-credentials",
+                    t.name
+                );
+            }
+        }
+        if let Some(w) = &self.alerts.webhook {
+            check_drone_address(w, true).context("alerts.webhook")?;
+        }
+        if let Some(r) = self.replicas.iter().find(|r| r.signing_key_file.is_some()) {
+            bail!(
+                "replica {}: signing_key_file belongs to the configuration of a copier (replicate), not of the drone",
+                r.name
+            );
+        }
+        Ok(())
     }
 
     /// Parse, fill the defaults of the profile, and check.
@@ -572,6 +629,69 @@ impl Config {
     pub fn shipping_targets(&self) -> impl Iterator<Item = &Target> {
         self.targets.iter().filter(|t| !self.replicas.iter().any(|r| r.name == t.name))
     }
+}
+
+/// Keys of the file that are fixed in the drone.
+pub const DRONE_FIXED: [&str; 4] = ["state_dir", "keys_dir", "signing_key_file", "ca_file"];
+
+/// An address on the way out of a deployment: `https://`, a full host name (no IP address), port
+/// 443, no user or password; `path`: a path and query are allowed (a webhook), else not (an S3
+/// endpoint).
+pub fn check_drone_address(addr: &str, path: bool) -> Result<()> {
+    // the address is never shown whole: a webhook may carry a token in its path or query
+    let u = reqwest::Url::parse(addr).map_err(|e| anyhow::anyhow!("the address is not valid ({e})"))?;
+    let host = u.host_str().unwrap_or_default();
+    if u.scheme() != "https" {
+        bail!("{} uses {}://; only https:// on port 443 is allowed in the drone", shown(&u), u.scheme());
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        bail!("an address with user or password is not allowed; put credentials into a secret");
+    }
+    if host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>().is_ok() {
+        bail!("{} names an IP address; the way out of the drone takes host names only", shown(&u));
+    }
+    if !host.contains('.') {
+        bail!("{} is not a full host name", shown(&u));
+    }
+    if u.port().is_some_and(|p| p != 443) {
+        bail!("{} uses port {}; only port 443 is allowed in the drone", shown(&u), u.port().unwrap_or_default());
+    }
+    if !path && (u.path() != "/" || u.query().is_some() || u.fragment().is_some()) {
+        bail!("{} has a path; an endpoint is scheme and host only", shown(&u));
+    }
+    Ok(())
+}
+
+/// An address as it may be shown: scheme, host and port, never path or query (a token may stand there).
+fn shown(u: &reqwest::Url) -> String {
+    match u.port() {
+        Some(p) => format!("{}://{}:{p}", u.scheme(), u.host_str().unwrap_or_default()),
+        None => format!("{}://{}", u.scheme(), u.host_str().unwrap_or_default()),
+    }
+}
+
+/// The certificates of a CA file (PEM). An empty file means none; a missing one too, unless
+/// `required`. A file that holds anything but certificates is refused.
+pub fn read_ca(path: &Path, required: bool) -> Result<Option<Vec<u8>>> {
+    let pem = match std::fs::read(path) {
+        Ok(p) => p,
+        Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow::anyhow!("cannot read {}: {e}", path.display())),
+    };
+    check_ca(&pem).with_context(|| format!("{}", path.display()))
+}
+
+/// Check PEM certificates; `None` when there are none (empty, or white space only).
+pub fn check_ca(pem: &[u8]) -> Result<Option<Vec<u8>>> {
+    if pem.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|_| anyhow::anyhow!("not a bundle of PEM certificates"))?;
+    let blocks = pem.windows(27).filter(|w| *w == b"-----BEGIN CERTIFICATE-----").count();
+    if certs.is_empty() || blocks != certs.len() || pem.windows(11).any(|w| w == b"PRIVATE KEY") {
+        bail!("not a bundle of PEM certificates");
+    }
+    Ok(Some(pem.to_vec()))
 }
 
 #[cfg(test)]
@@ -693,5 +813,74 @@ secret_key_file = "/s"
         assert!(e.contains("tenants"), "{e}");
         assert!(Config::parse(&BASE.replace("name = \"inhouse\"", "name = \"In_house\"")).is_err());
         assert!(Config::parse(&BASE.replace("instance = \"demo\"", "instance = \"demo\"\ndownloads = 9")).is_err());
+    }
+
+    #[test]
+    fn drone_addresses_are_https_names_on_443() {
+        for ok in ["https://s3.example.org", "https://s3.example.org:443/", "https://S3.Example.org"] {
+            check_drone_address(ok, false).unwrap();
+        }
+        check_drone_address("https://hooks.example.org/a/b?x=1", true).unwrap();
+        for bad in [
+            "http://s3.example.org",
+            "https://s3.example.org:9000",
+            "https://192.0.2.1",
+            "https://[2001:db8::1]",
+            "https://minio",
+            "https://user:pw@s3.example.org",
+            "https://s3.example.org/bucket",
+            "s3.example.org",
+        ] {
+            assert!(check_drone_address(bad, false).is_err(), "{bad}");
+        }
+        // an error shows no path or query: a token may stand there; also when it is no address
+        for bad in [
+            "http://hooks.example.org/t0ken?k=s3cret",
+            "https://hooks.example.org:99999/t0ken",
+            "hooks.example.org/t0ken",
+            "https://u:s3cret@hooks.example.org/t0ken",
+        ] {
+            let e = format!("{:#}", check_drone_address(bad, true).unwrap_err());
+            assert!(!e.contains("t0ken") && !e.contains("s3cret"), "{e}");
+        }
+    }
+
+    #[test]
+    fn ca_bundles() {
+        let ca = include_bytes!("../tests/support/test-ca.pem");
+        assert_eq!(check_ca(ca).unwrap().as_deref(), Some(&ca[..]));
+        let two = [&ca[..], &ca[..]].concat();
+        assert!(check_ca(&two).unwrap().is_some());
+        assert_eq!(check_ca(b"").unwrap(), None);
+        assert_eq!(check_ca(b" \n").unwrap(), None);
+        assert!(check_ca(b"hello").is_err());
+        assert!(check_ca(b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n").is_err());
+        assert!(check_ca(&[&ca[..], b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"].concat()).is_err());
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(read_ca(&d.path().join("none"), false).unwrap(), None);
+        assert!(read_ca(&d.path().join("none"), true).is_err());
+    }
+
+    #[test]
+    fn drone_settings() {
+        let s = serde_json::json!({"instance": "demo", "target": [{"name": "inhouse", "encrypt": false, "s3": {"endpoint": "https://s3.example.org", "bucket": "b"}}]});
+        let c = Config::from_settings(&s, Path::new("/data"), Path::new("/run/secrets/secret.ca-bundle"), Some("backup-1")).unwrap();
+        assert_eq!(c.state_dir, Path::new("/data/state"));
+        assert_eq!(c.keys_dir, Path::new("/data/keys"));
+        assert_eq!(c.signing_key_file, Path::new("/data/signing.key"));
+        assert_eq!(c.ca_file.as_deref(), Some(Path::new("/run/secrets/secret.ca-bundle")));
+        assert_eq!(c.drone_name(), "backup-1");
+        assert_eq!(c.poll().as_secs(), 10);
+        for k in DRONE_FIXED {
+            let mut b = s.clone();
+            b[k] = serde_json::json!("/x");
+            let e = format!("{:#}", Config::from_settings(&b, Path::new("/data"), Path::new("/c"), None).unwrap_err());
+            assert!(e.contains(k), "{e}");
+        }
+        let mut b = s.clone();
+        b["target"][0]["s3"]["endpoint"] = serde_json::json!("http://minio:9000");
+        assert!(Config::from_settings(&b, Path::new("/data"), Path::new("/c"), None).is_err());
+        // by hand plain http stays possible
+        assert!(Config::parse(BASE).is_ok());
     }
 }
