@@ -1,0 +1,32 @@
+# Checks the kernel module `backup` (module/) on every push: the declaration tests and the page
+# logic, typecat check against the kernel the module needs (v0.12.8, its minKernel), pack
+# (unsigned) and `i3cm-server module check` (in the kernel image if it can be pulled, else with a
+# server built from the kernel tag). All of it is module/check.sh.
+# Releasing a signed package is a later step, not part of this workflow.
+name: module
+
+on:
+  push:
+    branches: ["**"]
+    paths: ["module/**", "shipper/drone-manifest.json", ".github/workflows/module.yml"]
+  pull_request:
+    paths: ["module/**", "shipper/drone-manifest.json", ".github/workflows/module.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  module:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Check the module
+        run: sh module/check.sh

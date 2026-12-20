@@ -31,6 +31,7 @@ database cluster and the file store, not in its place.
 | Folder | What it is | State |
 |---|---|---|
 | [`shipper/`](shipper/README.md) | `i3cm-shipper`: writes backup sets to targets, replicates them, fetches them for a restore | built; its source interface is being changed (see below) |
+| [`module/`](module/README.md) | the kernel module `backup`: targets, holders and run records as objects, profiles, the drone form, the administration page "Backup" | in progress |
 | [`abnahme/`](abnahme/README.md) | `i3cm-abnahme`: acceptance bench (load, cut, reference restore, table-by-table comparison) | built, against a stand-in of the kernel |
 | [`docs/`](docs/README.md) | Reference documentation: architecture, operation, formats, decisions | |
 

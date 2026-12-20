@@ -1,0 +1,16 @@
+{
+  "format": 2,
+  "drones": {
+    "shipper": {
+      "description": "Ships the instance's backup to S3-compatible targets with Object Lock",
+      "image": "ghcr.io/i3cm-org/i3cm-shipper",
+      "size": "M",
+      "egressDynamic": [{ "port": 443, "max": 8 }],
+      "data": "required",
+      "dataMb": 512,
+      "secrets": ["s3-credentials", "ca-bundle", "webhook"],
+      "stopGrace": 30,
+      "profiles": ["base:backupReader", "backup:drone"]
+    }
+  }
+}
