@@ -444,6 +444,24 @@ fn run_interval() -> Duration {
 /// For tests only: `1` lets `run_retention` go down to one minute.
 pub const SHORT_RETENTION: &str = "I3CM_SHIPPER_SHORT_RETENTION";
 
+/// Whether the test switch is set; logged once when it is.
+pub fn short_retention() -> bool {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let on = std::env::var(SHORT_RETENTION).is_ok_and(|v| v == "1");
+    if on {
+        WARNED.call_once(|| {
+            tracing::warn!("{SHORT_RETENTION}=1 is set: for tests only; run_retention below 2d is allowed and then a full record of a run is due every 30s");
+        });
+    }
+    on
+}
+
+/// Whether a name of the instance or the drone is safe in a filter and a path: `A-Z`, `a-z`,
+/// `0-9`, `.`, `_`, `-`, 1 to 64 characters.
+pub fn valid_name(n: &str) -> bool {
+    (1..=64).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 fn run_retention() -> Duration {
     Duration::from_secs(30 * 86400)
 }
@@ -593,6 +611,12 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if !valid_name(&self.instance) {
+            bail!("instance may use only A-Z, a-z, 0-9, '.', '_' and '-', 1 to 64 characters");
+        }
+        if !valid_name(&self.drone_name()) {
+            bail!("drone may use only A-Z, a-z, 0-9, '.', '_' and '-', 1 to 64 characters");
+        }
         if !(1..=8).contains(&self.downloads) {
             bail!("downloads must be 1 to 8");
         }
@@ -610,7 +634,7 @@ impl Config {
         }
         // at least two days: full records come once a day, and the page needs the newest full
         // record and every one after it. Tests may shorten it (`I3CM_SHIPPER_SHORT_RETENTION=1`).
-        let floor = if std::env::var(SHORT_RETENTION).is_ok_and(|v| v == "1") { 60 } else { 2 * 86400 };
+        let floor = if short_retention() { 60 } else { 2 * 86400 };
         if !(Duration::from_secs(floor)..=Duration::from_secs(3650 * 86400)).contains(&self.run_retention) {
             bail!("run_retention must be 2d to 3650d");
         }
@@ -918,5 +942,12 @@ secret_key_file = "/s"
         assert!(Config::from_settings(&b, Path::new("/data"), Path::new("/c"), None).is_err());
         // by hand plain http stays possible
         assert!(Config::parse(BASE).is_ok());
+    }
+
+    #[test]
+    fn names_of_instance_and_drone_are_safe() {
+        assert!(valid_name("erp-prod_1.a") && !valid_name("") && !valid_name("it's") && !valid_name(&"a".repeat(65)));
+        assert!(Config::parse(&BASE.replace("instance = \"demo\"", "instance = \"de mo\"")).is_err());
+        assert!(Config::parse(&BASE.replace("instance = \"demo\"", "instance = \"demo\"\ndrone = \"d'1\"")).is_err());
     }
 }

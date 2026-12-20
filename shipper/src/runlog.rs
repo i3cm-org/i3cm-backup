@@ -31,10 +31,11 @@ use std::time::Duration;
 /// A full record at least this often.
 pub const FULL_EVERY: Duration = Duration::from_secs(86400);
 
-/// How often a full record is due: [`FULL_EVERY`], or every 30 s when tests shorten the retention
-/// (`I3CM_SHIPPER_SHORT_RETENTION=1`), so that a full record lies within it.
-pub fn full_every() -> Duration {
-    if std::env::var(crate::config::SHORT_RETENTION).is_ok_and(|v| v == "1") {
+/// How often a full record is due: [`FULL_EVERY`], or every 30 s while the test switch
+/// (`I3CM_SHIPPER_SHORT_RETENTION=1`) is set and `run_retention` is below two days, so that a
+/// full record lies within it. The switch alone changes nothing.
+pub fn full_every(retention: Duration) -> Duration {
+    if crate::config::short_retention() && retention < 2 * FULL_EVERY {
         Duration::from_secs(30)
     } else {
         FULL_EVERY
@@ -198,11 +199,11 @@ fn alert_key(a: &Alert) -> String {
 
 /// Whether a record is due now: `Some(full)`, else `None`. `forced` comes back true when it is
 /// written early for a change of the alerts.
-pub fn due(log: Option<&TargetLog>, v: &TargetView, now: DateTime<Utc>, interval: Duration) -> Option<(bool, bool)> {
+pub fn due(log: Option<&TargetLog>, v: &TargetView, now: DateTime<Utc>, interval: Duration, full_every: Duration) -> Option<(bool, bool)> {
     let empty = TargetLog::default();
     let log = log.unwrap_or(&empty);
     let since = |t: Option<DateTime<Utc>>, d: Duration| t.is_none_or(|t| (now - t).to_std().unwrap_or_default() >= d);
-    let full = since(log.last_full_at, full_every());
+    let full = since(log.last_full_at, full_every);
     let interval_ok = since(log.last_at, interval);
     let progressed = v.tenants.iter().any(|t| {
         let r = log.tenants.get(&t.id).cloned().unwrap_or_default();
@@ -538,17 +539,17 @@ mod tests {
         let mut log = TargetLog::default();
         // the first record is full
         let v = view(vec![tv(5, 5, 5)], vec![]);
-        assert_eq!(due(None, &v, at(0), MIN5), Some((true, false)));
+        assert_eq!(due(None, &v, at(0), MIN5, FULL_EVERY), Some((true, false)));
         written(&mut log, &v, at(0), true, false);
         // nothing new: none
-        assert_eq!(due(Some(&log), &v, at(1000), MIN5), None);
+        assert_eq!(due(Some(&log), &v, at(1000), MIN5, FULL_EVERY), None);
         // only records of runs were shipped (shipped moves, foreign does not): none
         let v = view(vec![tv(7, 7, 5)], vec![]);
-        assert_eq!(due(Some(&log), &v, at(1000), MIN5), None);
+        assert_eq!(due(Some(&log), &v, at(1000), MIN5, FULL_EVERY), None);
         // progress: within the interval it waits, after it a record
         let v = view(vec![tv(9, 9, 9)], vec![]);
-        assert_eq!(due(Some(&log), &v, at(100), MIN5), None);
-        assert_eq!(due(Some(&log), &v, at(300), MIN5), Some((false, false)));
+        assert_eq!(due(Some(&log), &v, at(100), MIN5, FULL_EVERY), None);
+        assert_eq!(due(Some(&log), &v, at(300), MIN5, FULL_EVERY), Some((false, false)));
         // the record names the tenant that advanced
         let r = record(Some(&log), &v, "d1", at(300), false);
         assert_eq!(r["tenants"][0]["shippedSeq"], 9);
@@ -558,29 +559,29 @@ mod tests {
         let late = view(vec![tv(9, 8, 9)], vec![]);
         let mut l2 = log.clone();
         written(&mut l2, &late, at(300), false, false);
-        assert_eq!(due(Some(&l2), &v, at(1000), MIN5), Some((false, false)));
+        assert_eq!(due(Some(&l2), &v, at(1000), MIN5, FULL_EVERY), Some((false, false)));
         // contents of records of runs only: none
         let own = view(vec![tv(12, 12, 9)], vec![]);
-        assert_eq!(due(Some(&log), &own, at(1000), MIN5), None);
+        assert_eq!(due(Some(&log), &own, at(1000), MIN5, FULL_EVERY), None);
         // an alert: at once, also within the interval; a second change waits
         let a = view(vec![tv(9, 9, 9)], vec![al("backup.target_not_ready", "warn")]);
-        assert_eq!(due(Some(&log), &a, at(310), MIN5), Some((false, true)));
+        assert_eq!(due(Some(&log), &a, at(310), MIN5, FULL_EVERY), Some((false, true)));
         written(&mut log, &a, at(310), false, true);
         let b = view(vec![tv(9, 9, 9)], vec![]);
-        assert_eq!(due(Some(&log), &b, at(320), MIN5), None, "a flapping alert waits");
-        assert_eq!(due(Some(&log), &b, at(610), MIN5), Some((false, false)));
+        assert_eq!(due(Some(&log), &b, at(320), MIN5, FULL_EVERY), None, "a flapping alert waits");
+        assert_eq!(due(Some(&log), &b, at(610), MIN5, FULL_EVERY), Some((false, false)));
         let r = record(Some(&log), &a, "d1", at(310), false);
         assert_eq!(r["alerts"][0]["level"], "warning");
         written(&mut log, &b, at(610), false, false);
         // a day after the last full record: a full one, naming every tenant
-        assert_eq!(due(Some(&log), &b, at(86400), MIN5), Some((true, false)));
+        assert_eq!(due(Some(&log), &b, at(86400), MIN5, FULL_EVERY), Some((true, false)));
         let r = record(Some(&log), &b, "d1", at(86400), true);
         assert_eq!(r["tenants"].as_array().unwrap().len(), 1);
         assert_eq!(r["full"], true);
         // a new set is an event
         let mut n = b.clone();
         n.set = Some("s2".into());
-        assert_eq!(due(Some(&log), &n, at(1000), MIN5), Some((false, false)));
+        assert_eq!(due(Some(&log), &n, at(1000), MIN5, FULL_EVERY), Some((false, false)));
         assert_eq!(record(Some(&log), &n, "d1", at(1000), false)["events"][0]["kind"], "new_set");
     }
 
@@ -637,7 +638,7 @@ mod tests {
         v.holders = vec!["age1aaa".into()];
         written(&mut log, &v, at(0), true, false);
         v.holders.push("age1bbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
-        assert_eq!(due(Some(&log), &v, at(1000), MIN5), Some((false, false)));
+        assert_eq!(due(Some(&log), &v, at(1000), MIN5, FULL_EVERY), Some((false, false)));
         let r = record(Some(&log), &v, "d1", at(1000), false);
         assert_eq!(r["events"][0]["kind"], "holder_added");
         assert_eq!(r["events"][0]["detail"], "age1bbbbbbbbbbbb…");

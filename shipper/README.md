@@ -173,7 +173,7 @@ TOML, unknown keys are refused. Sizes take `KiB`, `MiB`, `GiB`; durations `s`, `
 
 ```toml
 instance = "erp-prod"
-drone = "erp-prod-fast"            # default: the instance name
+drone = "erp-prod-fast"            # default: the instance name; A-Z a-z 0-9 . _ -, at most 64
 profile = "fast"                   # fast | remote
 mode = "continuous"                # continuous | snapshot
 state_dir = "/data/state"
@@ -412,6 +412,10 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 | `backup.config_invalid` | (drone) the configuration or a secret cannot be read or is not allowed; the one in effect stays. Also while a `/data/config.toml` lies on the volume |
 | `backup.target_not_ready` | (drone) a target has no matching keys in `s3-credentials`; the other targets run |
 | `backup.config_invalid` per target | (drone with the module `backup`) a `backup:Target` object fails a check; the other targets run |
+| `backup.config_invalid`, key `module-unreadable` | (drone with the module `backup`) no `backup:Target` object is readable; the instance targets of the settings keep running |
+| `backup.config_invalid`, key `nothing-runs` (level `alarm`) | (drone with the module `backup`) no target runs: the drone backs up nothing |
+| `backup.config_invalid`, key `run-retention` | (drone with the module `backup`) the drone cannot read its records of runs, or the kernel refused their retention; a kernel not reachable for a moment raises none (another try in 5 minutes) |
+| `backup.config_invalid` (module unreadable) | (drone with the module `backup`) the module's objects could not be read for 10 minutes (a holder the drone may not read, say); the configuration in effect stays |
 | `backup.target_dead` | (`watch`, `replicate`) no head state for `dead`; not for sealed sets or sets whose chains are all closed |
 | `backup.set_invalid`, `backup.set_without_heads`, `backup.heads_invalid`, `backup.heads_rollback` | (`replicate`, `watch`) a descriptor or head state does not verify, two sets run at once, a set has no head state |
 | `backup.replica_behind`, `backup.replica_error` | (`replicate`) |
