@@ -8,7 +8,10 @@ kernel's `i3cm-server restore`, then compares the restored tenants with the sour
 
 Python standard library only. Run it through run.sh, which builds the shipper and the kernel
 image first. Everything it starts carries the label `i3cm.bench=<prefix>` and is removed at the
-end, also after a failure (BENCH_KEEP=1 keeps it for a look).
+end, also after a failure, Ctrl-C, SIGTERM or SIGHUP (BENCH_KEEP=1 keeps it for a look).
+Secrets are made per run; the kernel and PostgreSQL read theirs from files in a volume of the
+run, MinIO and the kernel's operator secret come from env files (mode 0600) in the work
+directory. Run it on a Docker host you do not share with untrusted users.
 """
 
 import datetime
@@ -17,6 +20,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -24,19 +28,28 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+from collections import Counter
 
 SHIPPER = os.environ["SHIPPER"]
 KERNEL_IMAGE = os.environ["KERNEL_IMAGE"]
-PG_IMAGE = os.environ.get("PG_IMAGE", "docker.io/library/postgres:16")
-MINIO_IMAGE = os.environ.get("MINIO_IMAGE", "cgr.dev/chainguard/minio:latest")
+# pinned, so that runs months apart compare (PostgreSQL 16.16; MinIO RELEASE.2026-12-14)
+PG_IMAGE = os.environ.get(
+    "PG_IMAGE", "docker.io/library/postgres:16.16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea")
+MINIO_IMAGE = os.environ.get(
+    "MINIO_IMAGE", "cgr.dev/chainguard/minio@sha256:e4d7e793dd1057d6b5c1157100022f00b3f78ca562aded06e88a6c32f75cb9a6")
 KEEP = os.environ.get("BENCH_KEEP") == "1"
 PFX = os.environ.get("BENCH_PREFIX") or "bkbench-" + secrets.token_hex(4)
 LABEL = f"i3cm.bench={PFX}"
 NET = f"{PFX}-net"
 PG_PW = secrets.token_hex(16)
 OP_TOKEN = secrets.token_hex(24)
-WORK = tempfile.mkdtemp(prefix=f"{PFX}-", dir=os.environ.get("BENCH_WORK") or None)
+WORK = None  # made by run()
+SECRETS = f"{PFX}-secrets"  # volume with the secrets the containers read from files
 DOC = "dms:Document"
+# a text type of the document type that is no derived text (the dms module defines it)
+TEXT = os.environ.get("BENCH_TEXT_TYPE", "dms:txt")
+# transactions the kernel writes by itself (schedules of modules), allowed after a drone's state
+BACKGROUND = {"generator", "escalate"}
 
 RESULTS = []  # (name, ok, detail)
 PROCS = []
@@ -95,6 +108,8 @@ def cleanup():
     if KEEP:
         log(f"BENCH_KEEP=1: containers, volumes and {WORK} kept (label {LABEL})")
         return
+    if WORK is None:
+        return
     ids = docker("ps", "-aq", "--filter", f"label={LABEL}", check_rc=False).stdout.split()
     if ids:
         docker("rm", "-f", "-v", *ids, check_rc=False)
@@ -106,6 +121,22 @@ def cleanup():
         docker("network", "rm", *nets, check_rc=False)
     shutil.rmtree(WORK, ignore_errors=True)
     log(f"cleaned up {len(ids)} containers, {len(vols)} volumes, {len(nets)} networks")
+
+
+def put_secret(name, value, uid):
+    """A file in the secrets volume, owned by `uid` with mode 0400; the value goes over stdin."""
+    docker("run", "--rm", "-i", "--label", LABEL, "--network", "none", "--user", "0", "--entrypoint", "sh",
+           "-v", f"{SECRETS}:/s", KERNEL_IMAGE, "-c", f"cat > /s/{name} && chown {uid} /s/{name} && chmod 0400 /s/{name}",
+           input=value)
+
+
+def env_file(name, values):
+    """An env file (mode 0600) in the work directory, removed with it."""
+    path = os.path.join(WORK, "secrets", name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.writelines(f"{k}={v}\n" for k, v in values.items())
+    return path
 
 
 def port_of(container, inner):
@@ -158,18 +189,21 @@ class Kernel:
         self.container = f"{PFX}-{name}"
         self.modules = volume(f"{name}-modules")
         self.data = volume(f"{name}-data")
-        self.dburl = f"postgresql://postgres:{PG_PW}@{PFX}-pg:5432/{db}"
+        put_secret(f"db-{name}", f"postgresql://postgres:{PG_PW}@{PFX}-pg:5432/{db}\n", 10001)
 
     def common(self):
         return ["--network", NET, "--label", LABEL, "--read-only", "--cap-drop=ALL", "--security-opt", "no-new-privileges",
                 "--user", "10001:10001", "--tmpfs", "/tmp", "-v", f"{self.modules}:/var/lib/i3cm/modules",
-                "-v", f"{self.data}:/var/lib/i3cm/data", "-e", f"I3CM_DATABASE_URL={self.dburl}"]
+                "-v", f"{self.data}:/var/lib/i3cm/data", "-v", f"{SECRETS}:/run/bench:ro",
+                "-e", f"I3CM_DATABASE_URL_FILE=/run/bench/db-{self.name}"]
 
     def start(self):
-        docker("run", "-d", "--name", self.container, *self.common(), "-e", f"I3CM_OPERATOR_TOKEN={OP_TOKEN}",
+        docker("run", "-d", "--name", self.container, *self.common(), "--env-file", OP_ENV,
                "-p", "127.0.0.1::8480", KERNEL_IMAGE)
         self.base = f"http://127.0.0.1:{port_of(self.container, 8480)}"
         for _ in range(180):
+            if docker("inspect", "-f", "{{.State.Running}}", self.container, check_rc=False, quiet=True).stdout.strip() != "true":
+                break
             try:
                 st, _, b = http("GET", self.base + "/health?format=json", timeout=5)
                 if st == 200 and "syncing" not in js(b):
@@ -177,11 +211,18 @@ class Kernel:
             except Exception:
                 pass
             time.sleep(1)
-        else:
+        try:
+            st = http("GET", self.base + "/health", timeout=5)[0] if self.running() else 0
+        except Exception:
+            st = 0
+        if st != 200:
             logs = docker("logs", "--tail", "50", self.container, check_rc=False)
             raise Fatal(f"kernel {self.name} did not start: {logs.stdout[-2000:]}{logs.stderr[-2000:]}")
         st, _, b = http("GET", self.base + "/v1/version")
         log(f"kernel {self.name} at {self.base}: {js(b).get('version')}")
+
+    def running(self):
+        return docker("inspect", "-f", "{{.State.Running}}", self.container, check_rc=False, quiet=True).stdout.strip() == "true"
 
     def cli(self, *args, extra=(), check_rc=True):
         return docker("run", "--rm", *self.common(), *extra, KERNEL_IMAGE, *args, check_rc=check_rc)
@@ -239,7 +280,7 @@ class Tenant:
         ops = [{"op": "create", "ref": "d", "types": {DOC: {"title": title}}}]
         if content:
             ops.append({"op": "content", "id": "d", "ticket": self.upload(*content), "mediaType": content[2], "filename": content[1]})
-        if text is not None and TEXT:
+        if text is not None:
             ops.append({"op": "text", "id": "d", "textType": TEXT, "content": text})
         r = self.order(ops, what)
         return r["created"]["d"]
@@ -250,7 +291,7 @@ class Tenant:
             ops.append({"op": "update", "id": oid, "types": {DOC: {"title": title}}})
         if content:
             ops.append({"op": "content", "id": oid, "ticket": self.upload(*content), "mediaType": content[2], "filename": content[1]})
-        if text is not None and TEXT:
+        if text is not None:
             ops.append({"op": "text", "id": oid, "textType": TEXT, "content": text})
         if not ops:
             return None
@@ -501,7 +542,7 @@ def grep_dir(d, needles):
     for root, _, files in os.walk(d):
         for f in files:
             p = os.path.join(root, f)
-            if "/shipper/" in p:
+            if os.path.relpath(p, d).split(os.sep)[0] == "shipper":
                 continue
             with open(p, "rb") as fh:
                 data = fh.read()
@@ -518,15 +559,19 @@ def grep_dir(d, needles):
 
 
 def main():
-    global TEXT, HOLDER_KEY
+    global HOLDER_KEY, OP_ENV
     os.makedirs(os.path.join(WORK, "secrets"), mode=0o700)
     os.makedirs(os.path.join(WORK, "exports"), mode=0o700)
     log(f"bench {PFX}, work {WORK}, kernel image {KERNEL_IMAGE}")
     docker("network", "create", "--label", LABEL, NET)
+    volume("secrets")
+    OP_ENV = env_file("kernel.env", {"I3CM_OPERATOR_TOKEN": OP_TOKEN})
 
     # ---- infrastructure
-    docker("run", "-d", "--name", f"{PFX}-pg", "--network", NET, "--label", LABEL, "-e", f"POSTGRES_PASSWORD={PG_PW}",
-           "-e", "POSTGRES_DB=src", "--tmpfs", "/var/lib/postgresql/data", PG_IMAGE)
+    put_secret("pg-password", PG_PW, 999)
+    docker("run", "-d", "--name", f"{PFX}-pg", "--network", NET, "--label", LABEL, "-v", f"{SECRETS}:/run/bench:ro",
+           "-e", "POSTGRES_PASSWORD_FILE=/run/bench/pg-password", "-e", "POSTGRES_DB=src", "--tmpfs", "/var/lib/postgresql/data",
+           PG_IMAGE)
     ok = 0
     for _ in range(90):
         if docker("exec", f"{PFX}-pg", "psql", "-U", "postgres", "-d", "src", "-Atc", "SELECT 1", check_rc=False, quiet=True).returncode == 0:
@@ -534,22 +579,27 @@ def main():
             if ok >= 3:
                 break
         time.sleep(1)
+    need(ok >= 3, "PostgreSQL answers", docker("logs", "--tail", "20", f"{PFX}-pg", check_rc=False).stderr[-1500:])
     docker("exec", f"{PFX}-pg", "psql", "-U", "postgres", "-c", "CREATE DATABASE dst")
     mu, mp = secrets.token_hex(8), secrets.token_hex(16)
     for n, v in (("minio-user", mu), ("minio-password", mp)):
-        with open(os.path.join(WORK, "secrets", n), "w") as f:
+        fd = os.open(os.path.join(WORK, "secrets", n), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
             f.write(v)
-    docker("run", "-d", "--name", f"{PFX}-minio", "--network", NET, "--label", LABEL, "--user", "0", "-e", f"MINIO_ROOT_USER={mu}",
-           "-e", f"MINIO_ROOT_PASSWORD={mp}", "--tmpfs", "/data", "-p", "127.0.0.1::9000", MINIO_IMAGE, "server", "/data",
-           "--address", ":9000")
+    docker("run", "-d", "--name", f"{PFX}-minio", "--network", NET, "--label", LABEL, "--user", "0",
+           "--env-file", env_file("minio.env", {"MINIO_ROOT_USER": mu, "MINIO_ROOT_PASSWORD": mp}),
+           "--tmpfs", "/data", "-p", "127.0.0.1::9000", MINIO_IMAGE, "server", "/data", "--address", ":9000")
     minio = f"http://127.0.0.1:{port_of(f'{PFX}-minio', 9000)}"
+    ready = False
     for _ in range(60):
         try:
             if http("GET", minio + "/minio/health/ready", timeout=3)[0] == 200:
+                ready = True
                 break
         except Exception:
             pass
         time.sleep(1)
+    need(ready, "MinIO answers", docker("logs", "--tail", "20", f"{PFX}-minio", check_rc=False).stderr[-1500:])
 
     src, dst = Kernel("src", "src"), Kernel("dst", "dst")
     src.start()
@@ -561,16 +611,6 @@ def main():
     beta = src.init_tenant("beta")
     st, ty = acme.api("GET", f"/v1/types/{DOC}")
     need(st == 200, f"type {DOC} in a new tenant", ty)
-    tts = ty.get("textTypes") or []
-    TEXT = next((t if isinstance(t, str) else t.get("name") for t in tts if "md" in (t if isinstance(t, str) else t.get("name", ""))), None)
-    TEXT = TEXT or (tts[0] if tts and isinstance(tts[0], str) else (tts[0].get("name") if tts else None))
-    log(f"{DOC}: text types {tts}, using {TEXT}")
-    if not TEXT:
-        st, all_types = acme.api("GET", "/v1/types")
-        lst = all_types if isinstance(all_types, list) else all_types.get("types", [])
-        log("types with text types: " + json.dumps([(t.get("name"), t.get("textTypes"), bool(t.get("content")))
-                                                  for t in lst if isinstance(t, dict) and t.get("textTypes")])[:3000])
-        log("first type entry: " + json.dumps(lst[:1])[:1500])
 
     def reader(name, scope):
         st, d = ops.api("POST", "/v1/drones", {"name": name, "profiles": ["base:backupReader"], "ttl": 30})
@@ -599,6 +639,8 @@ def main():
     pdf_old = b"%PDF-1.4 invoice R, recipient Alice Example, 4711 EUR\n" + os.urandom(2000)
     big = os.urandom(6 * 1024 * 1024 + 12345)
     x = acme.create("X first", (b"x v1 " + os.urandom(300), "x.bin", "application/octet-stream"), "x text v1")
+    st, xo = acme.api("GET", f"/v1/objects/{x}")
+    need(st == 200 and TEXT in json.dumps(xo.get("texts")), f"a document carries the text {TEXT}", xo.get("texts"))
     y = acme.create("Y shared", (shared, "s.txt", "text/plain"))
     z = acme.create("Z to delete", (b"z " + os.urandom(100), "z.bin", "application/octet-stream"))
     r = acme.create("Invoice R to Alice Example", (pdf_old, "r.pdf", "application/pdf"), "R says Alice Example owes 4711")
@@ -668,26 +710,37 @@ def main():
     check(p.returncode == 4, "a refused token ends the shipper with exit 4", f"exit {p.returncode}: {p.stderr[-300:]}")
 
     # ---- case 3: fetch everything, verify, restore one tenant under its id, compare
+    s_ship = s2  # the kernel's seq per tenant both drones reached
     d_all, rc, rep, err = a.fetch("all")
     check(rc == 0 and rep.get("ok"), "fetch of every tenant from the encrypted target", f"exit {rc} {json.dumps(rep)[:600]} {err[-600:]}")
     rc, out = verify_export(d_all)
     check(rc == 0, "verify-export --complete", out[-800:])
     for t in (acme, beta):
-        ex = export_lines(d_all, t.id)
-        rt = route_lines(src, tok_a, t.id)
-        last = json.loads(ex[-1])["seq"] if ex else 0
-        beyond = [json.loads(l) for l in rt if json.loads(l)["seq"] > last and "txn" in json.loads(l)]
-        if beyond:
-            log(f"{t.name}: the route holds {len(beyond)} transactions after the export's state {last}: "
-                + json.dumps([(h["seq"], h["txn"].get("function"), h["txn"].get("module"), [a.get("action") for a in h["txn"].get("audit", [])])
-                              for h in beyond])[:800])
-        rt = [l for l in rt if json.loads(l)["seq"] <= last]
-        ex_ns = [l for l in ex if b'"op":"state"' not in l.replace(b" ", b"")]
-        rt_ns = [l for l in rt if b'"op":"state"' not in l.replace(b" ", b"")]
+        ex = [(l, json.loads(l)) for l in export_lines(d_all, t.id)]
+        rt = [(l, json.loads(l)) for l in route_lines(src, tok_a, t.id)]
+        last = ex[-1][1]["seq"] if ex else 0
+        check(last >= s_ship[t.id]["seq"], f"export of {t.name} reaches the seq the drones shipped",
+              f"export ends at {last}, shipped {s_ship[t.id]['seq']}")
+        beyond = [j["txn"] for _, j in rt if j["seq"] > last and "txn" in j]
+        check(all(h.get("function") in BACKGROUND for h in beyond),
+              f"{t.name}: after the export's state only the kernel's background transactions",
+              json.dumps([(h["seq"], h.get("function"), h.get("module")) for h in beyond])[:800])
+        rt = [(l, j) for l, j in rt if j["seq"] <= last]
+        ex_ns = [l for l, j in ex if j.get("op") != "state"]
+        rt_ns = [l for l, j in rt if j.get("op") != "state"]
         first = next((i for i, (u, v) in enumerate(zip(ex_ns, rt_ns)) if u != v), None)
-        check(ex_ns == rt_ns, f"export of {t.name} equals the changes route byte for byte (state rows aside)",
+        check(ex_ns == rt_ns, f"export of {t.name} equals the changes route byte for byte (rows state apart)",
               f"{len(ex_ns)} vs {len(rt_ns)} lines; first difference at {first}: "
               f"{(ex_ns[first][:300] if first is not None else b'')!r} / {(rt_ns[first][:300] if first is not None else b'')!r}")
+        # A state row moves to the transaction that writes it last: the route holds each where it
+        # is now, the export also where it was when read. Every state row of the route must lie in
+        # the export as it is; the export may hold older places of the same row besides.
+        canon = lambda j: json.dumps(j, sort_keys=True)
+        ex_st = Counter(canon(j) for _, j in ex if j.get("op") == "state")
+        rt_st = Counter(canon(j) for _, j in rt if j.get("op") == "state")
+        missing = rt_st - ex_st
+        check(not missing, f"export of {t.name} holds every state row of the route",
+              f"{sum(rt_st.values())} in the route, {sum(missing.values())} missing: {list(missing)[:3]}")
     with open(os.path.join(d_all, "tenants.json")) as f:
         tj = json.load(f)
     names = sorted(t.get("name") for t in tj.get("tenants", []))
@@ -753,7 +806,7 @@ def main():
           "after the contents the restore target's drone holds acme-fast complete", list((stc.get("alerts") or {}).keys()))
     cdr.stop()
 
-    # ---- case 5: an earlier state, by seq and by time
+    # ---- case 4: an earlier state, by seq and by time
     d_alt, rc, rep, err = a.fetch("alt", "--tenant", "acme", "--until", str(S1))
     check(rc == 0, f"fetch --tenant acme --until {S1}", f"exit {rc} {err[-600:]}")
     rc, report, out = restore(dst, d_alt, "--as", "acme=acme-alt", name="alt")
@@ -776,14 +829,14 @@ def main():
     check(rc == 0, "restore of the state by time", out[-800:])
     same("acme-t equals acme at S1", snap_acme_s1, Tenant(dst, "acme-t", dst.token("acme-t")), acme_ids)
 
-    # ---- case 4: redaction with a replaced content, a second redaction, a purge
+    # ---- case 5: redaction with a replaced content, a second redaction, a purge
     pdf_new = b"%PDF-1.4 redacted\n"
     ticket = acme.upload(pdf_new, "removed.pdf", "application/pdf")
     # The document type keeps the hash of its content in an attribute of its own (contentHash):
     # replacing the content alone leaves the old hash in every version, and so in every new set.
     body = {"object": r, "reason": "bench redaction",
             "attributes": {f"{DOC}.title": "xxx", f"{DOC}.contentHash": f"sha256:{sha(pdf_new)}"},
-            **({"texts": {TEXT: "xxx"}} if TEXT else {}),
+            "texts": {TEXT: "xxx"},
             "content": {"ticket": ticket, "deleteBlob": True, "mediaType": "application/pdf", "filename": "removed.pdf"}}
     st, red = src.op("POST", f"/v1/operator/tenants/{acme.id}/redact", body)
     if st != 200:
@@ -825,24 +878,28 @@ def main():
     if os.path.exists(later):
         with open(later) as f:
             later_seqs = sorted({json.loads(l)["seq"] for l in f if l.strip()})
-    check(rc == 0 and len(later_seqs) == 3 and later_seqs[-1] <= S5,
-          "fetch --until S2 names the two redactions and the purge after the state", f"exit {rc} later {later_seqs} {err[-300:]}")
+    removals = sorted({l["seq"] for l in rt if l.get("op") in ("redacted", "purged") and l["seq"] > S2})
+    check(rc == 0 and len(removals) == 3 and later_seqs == removals,
+          "fetch --until S2 names the two redactions and the purge after the state, and nothing else",
+          f"exit {rc} later {later_seqs}, route {removals} {err[-300:]}")
     rc, report, out = restore(dst, d_bef, "--as", "acme=acme-before", name="before")
     check(rc == 0, "restore --as acme=acme-before (state before the redactions)", out[-800:])
     same("acme-before equals acme at S2 (old values, old content, P there)", snap_acme_s2, Tenant(dst, "acme-before", dst.token("acme-before")), acme_ids)
 
-    # ---- the integration case's last steps: a new set holds no old value, the old one may not go yet
+    # ---- case 6: a new set holds no old value; the old set may not go yet
     old_set = a.status()["cur"]["set"]
     a.stop()
     a.generation = 1
     a.write_config()
     a.start(src)
-    end = time.time() + 240
+    end, switched = time.time() + 240, False
     while time.time() < end:
         s = a.status()
         if s.get("cur", {}).get("set") not in (None, old_set) and not s.get("next"):
+            switched = True
             break
         time.sleep(2)
+    need(switched, "drone a switched to a new set in time", json.dumps(a.status())[:800] + a.tail())
     s = a.caught_up(src, {acme.id, beta.id})
     new_set = s["cur"]["set"]
     check(new_set != old_set and old_set in s.get("old_sets", []), "raised generation: drone a switched to a new set",
@@ -862,7 +919,12 @@ def main():
 
 
 def run():
+    global WORK
     done = False
+    # SIGTERM and SIGHUP end the run like Ctrl-C: through `finally`, so everything is removed
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda n, _f: sys.exit(128 + n))
+    WORK = tempfile.mkdtemp(prefix=f"{PFX}-", dir=os.environ.get("BENCH_WORK") or None)
     try:
         main()
         done = True
@@ -891,8 +953,8 @@ def run():
     sys.exit(0 if done and not failed else 1)
 
 
-TEXT = None
 HOLDER_KEY = None
+OP_ENV = None
 
 if __name__ == "__main__":
     run()

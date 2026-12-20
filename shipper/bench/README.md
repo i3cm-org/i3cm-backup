@@ -6,7 +6,12 @@ Object Lock, `fetch` brings the sets back into the exchange format, and the kern
 source over the API, version by version, with the hashes of every content and text.
 
 It needs a Docker host with network access (images, the kernel's source and its module
-packages), Rust, git and Python 3 (standard library only). Nothing is installed on the host.
+packages), Rust (unless `SHIPPER` names a built binary), git and Python 3 (standard library
+only). Nothing is installed on the host. Run it on a host you do not share with untrusted
+users: the secrets of a run are random and live only as long as the run, but the containers
+see them while it lasts (PostgreSQL and the kernel's database address from files in a volume of
+the run; MinIO and the kernel's operator secret from env files of mode 0600 in the work
+directory).
 
 ## Running it
 
@@ -22,23 +27,25 @@ is 0 only when every check passed.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `KERNEL_REF` | `v0.12.8` | kernel tag to build |
+| `SHIPPER` | (built) | a shipper binary built elsewhere; then `run.sh` builds nothing |
+| `KERNEL_REF` | `v0.12.8` | kernel tag to build (a tag: the image is kept by its name) |
 | `KERNEL_REPO` | `https://github.com/i3cm-org/i3cm-base` | where to clone it from |
 | `KERNEL_IMAGE` | (built) | use this image instead, e.g. `ghcr.io/i3cm-org/i3cm-kernel:v0.12.8` |
-| `PG_IMAGE` | `docker.io/library/postgres:16` | database |
-| `MINIO_IMAGE` | `cgr.dev/chainguard/minio:latest` | S3 target with Object Lock |
+| `PG_IMAGE` | PostgreSQL 16.16, pinned by digest | database |
+| `MINIO_IMAGE` | MinIO RELEASE.2026-12-14, pinned by digest | S3 target with Object Lock |
+| `BENCH_TEXT_TYPE` | `dms:txt` | the text type written on documents (the run stops if it does not work) |
 | `BENCH_KEEP` | unset | `1` keeps containers, volumes and the work directory |
 | `BENCH_WORK` | `$TMPDIR` | parent of the work directory (keys, state, exports) |
 
 Every container, volume and network of a run carries the label `i3cm.bench=bkbench-<random>`
-and has that prefix in its name; the run removes exactly those at its end, also after a failure
-or an interrupt. Nothing else on the host is touched. To remove the leftovers of a run killed
-hard:
+and has that prefix in its name; the run removes exactly those at its end, also after a
+failure, Ctrl-C, SIGTERM or SIGHUP. Nothing else on the host is touched. To remove the
+leftovers of a run killed with SIGKILL:
 
 ```sh
-docker rm -f -v $(docker ps -aq --filter label=i3cm.bench=<prefix>)
-docker volume rm $(docker volume ls -q --filter label=i3cm.bench=<prefix>)
-docker network rm $(docker network ls -q --filter label=i3cm.bench=<prefix>)
+docker ps -aq --filter label=i3cm.bench=<prefix> | xargs -r docker rm -f -v
+docker volume ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker volume rm
+docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker network rm
 ```
 
 ## Set-up
@@ -63,11 +70,13 @@ docker network rm $(docker network ls -q --filter label=i3cm.bench=<prefix>)
    object, a frozen one, texts.
 2. **Two drones ship:** both catch up (`shipped_seq` and `complete_seq` reach the kernel's `seq`
    per tenant, nothing pending), head states advance; the scope decides which tenants each
-   reads. One drone stands while the other ships more; after its restart both targets hold the
-   same `seq` per tenant. A token the kernel refuses ends the shipper with exit code 4.
-3. **Fetch and restore:** `fetch` of every tenant, `verify-export --complete`; the rows under
-   `changes/` equal the kernel's `changes` route byte for byte (rows `state` aside, which move
-   to the transaction that writes them last); `restore --tenant beta` under its id; two phases
+   reads. One drone stands while the other ships more; after its restart both targets reach the
+   kernel's `seq` per tenant. A token the kernel refuses ends the shipper with exit code 4.
+3. **Fetch and restore:** `fetch` of every tenant, `verify-export --complete`; the export reaches the
+   seq both drones shipped, and the kernel wrote nothing after it but its own background
+   transactions; the rows under `changes/` equal the kernel's `changes` route byte for byte,
+   and every row `state` of the route lies in the export (such a row moves to the transaction
+   that writes it last, so the export may also hold where it was before); `restore --tenant beta` under its id; two phases
    under a new name: `fetch --phase rows`, `restore --phase rows` (content answers
    `503 content.not_restored`), `fetch --phase contents`, `restore --phase contents` (found by
    origin), `--complete`, a further run refused. Meanwhile a third drone with `allTenants` runs
@@ -76,15 +85,16 @@ docker network rm $(docker network ls -q --filter label=i3cm.bench=<prefix>)
    `backup.content_unavailable` or `backup.source_unreachable`, and is complete after the last
    contents run. Each restored tenant is compared with a snapshot of the source taken at the
    same state.
-4. **Redaction and purge:** one object redacted with a replaced content (`deleteBlob`), one
+4. **Earlier states:** `fetch --until <seq>` and `fetch --until-time <time>`, restored under new
+   names; equal to the snapshot at that state; the copy's tokens are revoked and counted.
+5. **Redaction and purge:** one object redacted with a replaced content (`deleteBlob`), one
    redacted in an attribute only, one purged; the route carries the `redacted` lines (the one
    with a content with its link); a restore of the newest state carries the replacement in every
    version and lacks the purged object; a restore of the state before keeps the old values and
-   the old content, and `fetch` lists the three later transactions in `shipper/later/`.
+   the old content, and `fetch` lists exactly the three later transactions with a redaction or a purge in
+   `shipper/later/`.
    The document type of the `dms` module keeps the hash of its content in an attribute of its
    own (`contentHash`); the redaction replaces it as well, or the old hash stays in every version.
-5. **Earlier states:** `fetch --until <seq>` and `fetch --until-time <time>`, restored under new
-   names; equal to the snapshot at that state; the copy's tokens are revoked and counted.
 6. **New set after a redaction:** raising `policy.set.generation` makes the drone build a new
    set; a fetch of it holds neither the old title nor the old content's hash, a fetch of the old
    set holds both, and `retire-set` of the old set is refused during its retention.

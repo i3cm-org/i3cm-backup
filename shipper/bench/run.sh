@@ -5,14 +5,17 @@
 #
 #   sh shipper/bench/run.sh          from the repository root (or any directory)
 #
-# Environment: KERNEL_REF, KERNEL_REPO, KERNEL_IMAGE (kernel-image.sh), PG_IMAGE, MINIO_IMAGE,
+# Environment: SHIPPER (a prebuilt binary; then nothing is built), KERNEL_REF, KERNEL_REPO, KERNEL_IMAGE (kernel-image.sh), PG_IMAGE, MINIO_IMAGE,
 # BENCH_KEEP=1 (keep containers, volumes and the work directory), BENCH_WORK (parent of the work
 # directory, default $TMPDIR).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 crate=$(cd "$here/.." && pwd)
-cargo build --release --locked --manifest-path "$crate/Cargo.toml" --bin i3cm-shipper
-SHIPPER="$crate/target/release/i3cm-shipper"
+# SHIPPER: a shipper binary built elsewhere; otherwise it is built here
+if [ -z "${SHIPPER:-}" ]; then
+  cargo build --release --locked --manifest-path "$crate/Cargo.toml" --bin i3cm-shipper
+  SHIPPER="$crate/target/release/i3cm-shipper"
+fi
 KERNEL_IMAGE=$(sh "$here/kernel-image.sh")
 export SHIPPER KERNEL_IMAGE
 exec python3 -I "$here/bench.py"
