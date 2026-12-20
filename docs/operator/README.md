@@ -97,4 +97,4 @@ retired; see [sets-and-erasure.md](sets-and-erasure.md).
 - Erasure, new sets, retiring old sets: [sets-and-erasure.md](sets-and-erasure.md)
 - Restore: [restore.md](restore.md)
 - Infrastructure backup beside this one: [infrastructure-backup.md](infrastructure-backup.md)
-- Required store permissions and state files: [shipper/README.md §8](../../shipper/README.md#8-operating-notes)
+- Required store permissions and state files: [shipper/README.md §11](../../shipper/README.md#11-store-permissions-and-state-files)

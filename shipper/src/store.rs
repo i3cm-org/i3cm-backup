@@ -34,8 +34,12 @@ pub struct Meta {
     /// SHA-256 of a record written whole.
     pub sha256: Option<String>,
     pub retain_until: Option<DateTime<Utc>>,
-    /// Size and SHA-256 of every part of a record in parts.
+    /// Size and SHA-256 of every part of a record in parts. `head` never fills it (an S3 HEAD
+    /// does not name the parts); `head_full` does.
     pub parts: Vec<PartRef>,
+    /// The store says the record was written in parts (an ETag ending in `-<n>`, or a composite
+    /// checksum).
+    pub in_parts: bool,
 }
 
 impl Meta {
@@ -47,6 +51,48 @@ impl Meta {
             None => None,
         }
     }
+}
+
+/// One page of the parts of a record, as a store lists them.
+#[derive(Debug, Clone, Default)]
+pub struct PartsPage {
+    pub parts: Vec<PartRef>,
+    /// More parts follow, after `next`.
+    pub truncated: bool,
+    pub next: Option<String>,
+    /// The number of parts the store says the record has.
+    pub total: Option<usize>,
+}
+
+/// Every part of a record of `size` bytes, page by page from `page` (called with the marker of
+/// the page before). A listing that ends early, does not advance, or whose parts do not add up
+/// to the record's size or to the count the store names is refused, never taken as complete.
+pub async fn collect_parts<F, Fut>(key: &str, size: u64, mut page: F) -> Result<Vec<PartRef>>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<PartsPage>>,
+{
+    let mut out: Vec<PartRef> = vec![];
+    let mut marker: Option<String> = None;
+    let mut total = None;
+    loop {
+        let p = page(marker.clone()).await?;
+        total = p.total.or(total);
+        out.extend(p.parts);
+        anyhow::ensure!(out.len() <= 10_000, "{key}: the store lists more than 10000 parts");
+        if !p.truncated {
+            break;
+        }
+        let next = p.next.with_context(|| format!("{key}: the store's listing of parts is cut short without a marker"))?;
+        anyhow::ensure!(marker.as_deref() != Some(next.as_str()), "{key}: the store's listing of parts does not advance");
+        marker = Some(next);
+    }
+    if let Some(t) = total {
+        anyhow::ensure!(out.len() == t, "{key}: the store listed {} of {t} parts", out.len());
+    }
+    let sum: u64 = out.iter().map(|p| p.size).sum();
+    anyhow::ensure!(out.is_empty() || sum == size, "{key}: the parts listed add up to {sum} bytes, the record has {size}");
+    Ok(out)
 }
 
 /// A part uploaded, with the tag the store gave it.
@@ -74,7 +120,19 @@ pub trait ObjectStore: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
     /// `len` bytes of an object from `offset` (a part of a record in parts).
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>>;
+    /// The record's size, checksum mark and retention, as a HEAD answers: without its parts.
     async fn head(&self, key: &str) -> Result<Option<Meta>>;
+    /// Size and SHA-256 of every part of a record in parts of `size` bytes (empty for a record
+    /// written whole).
+    async fn parts(&self, key: &str, size: u64) -> Result<Vec<PartRef>>;
+    /// `head`, and for a record in parts also its parts, so that `checksum` names it.
+    async fn head_full(&self, key: &str) -> Result<Option<Meta>> {
+        let Some(mut m) = self.head(key).await? else { return Ok(None) };
+        if m.sha256.is_none() && m.in_parts {
+            m.parts = self.parts(key, m.size).await?;
+        }
+        Ok(Some(m))
+    }
     /// All keys below `prefix` after `start_after`, sorted.
     async fn list(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>>;
     /// Whether the bucket has Object Lock enabled.
@@ -144,6 +202,9 @@ impl ObjectStore for Sub {
     }
     async fn head(&self, key: &str) -> Result<Option<Meta>> {
         self.inner.head(&self.k(key)).await
+    }
+    async fn parts(&self, key: &str, size: u64) -> Result<Vec<PartRef>> {
+        self.inner.parts(&self.k(key), size).await
     }
     async fn list(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>> {
         let after = start_after.map(|s| self.k(s));
@@ -220,6 +281,7 @@ impl MemObj {
             sha256: self.parts.is_empty().then(|| crate::journal::sha256_hex(&self.data)),
             retain_until: self.until,
             parts: self.parts.clone(),
+            in_parts: !self.parts.is_empty(),
         }
     }
 }
@@ -260,6 +322,11 @@ pub struct MemStore {
     pub largest_read: Mutex<u64>,
     /// Reads of keys that contain this text fail, this many times.
     pub fail_gets_matching: Mutex<Option<(String, u32)>>,
+    /// Parts listed per page (0: 2, so that every test with records in parts goes through the
+    /// paging).
+    pub parts_page: usize,
+    /// The listing of parts ends after the first page without saying so (a store that cuts it).
+    pub cut_parts: bool,
 }
 
 impl MemStore {
@@ -402,7 +469,26 @@ impl ObjectStore for MemStore {
                 bail!("simulated failure reading {key}");
             }
         }
-        Ok(self.objects.lock().unwrap().get(key).map(|o| o.meta()))
+        // like an S3 HEAD: the parts only through `parts`
+        Ok(self.objects.lock().unwrap().get(key).map(|o| Meta { parts: vec![], ..o.meta() }))
+    }
+    async fn parts(&self, key: &str, size: u64) -> Result<Vec<PartRef>> {
+        self.up(key)?;
+        let all = self.objects.lock().unwrap().get(key).map(|o| o.parts.clone()).unwrap_or_default();
+        let per = if self.parts_page == 0 { 2 } else { self.parts_page };
+        collect_parts(key, size, |marker| {
+            let from: usize = marker.and_then(|m| m.parse().ok()).unwrap_or(0);
+            let rest = &all[from.min(all.len())..];
+            let truncated = rest.len() > per && !self.cut_parts;
+            let page = PartsPage {
+                parts: rest.iter().take(per).cloned().collect(),
+                truncated,
+                next: truncated.then(|| (from + per).to_string()),
+                total: (!self.cut_parts).then_some(all.len()),
+            };
+            async move { Ok(page) }
+        })
+        .await
     }
     async fn list(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>> {
         self.up(prefix)?;
@@ -609,23 +695,34 @@ impl S3Store {
         format!("{}{}", self.prefix, key)
     }
 
-    /// Size and SHA-256 of every part of a record in parts.
-    async fn parts_of(&self, key: &str) -> Result<Vec<PartRef>> {
+    /// Size and SHA-256 of every part of a record in parts, page by page (a store lists at
+    /// most 1000 parts per answer).
+    async fn parts_of(&self, key: &str, size: u64) -> Result<Vec<PartRef>> {
         use base64::Engine;
-        let out = self
-            .client
-            .get_object_attributes()
-            .bucket(&self.bucket)
-            .key(self.k(key))
-            .object_attributes(aws_sdk_s3::types::ObjectAttributes::ObjectParts)
-            .max_parts(10_000)
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("parts of {key}: {}", aws_sdk_s3::error::DisplayErrorContext(e)))?;
-        let mut parts = vec![];
-        if let Some(op) = out.object_parts() {
+        collect_parts(key, size, |marker| async move {
+            let mut req = self
+                .client
+                .get_object_attributes()
+                .bucket(&self.bucket)
+                .key(self.k(key))
+                .object_attributes(aws_sdk_s3::types::ObjectAttributes::ObjectParts)
+                .max_parts(1000);
+            if let Some(m) = marker {
+                req = req.part_number_marker(m);
+            }
+            let out = req
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("parts of {key} (GetObjectAttributes): {}", aws_sdk_s3::error::DisplayErrorContext(e)))?;
+            let Some(op) = out.object_parts() else { return Ok(PartsPage::default()) };
+            let mut parts = vec![];
             for p in op.parts() {
-                let sum = p.checksum_sha256().with_context(|| format!("part {:?} of {key} has no SHA-256", p.part_number()))?;
+                let sum = p.checksum_sha256().with_context(|| {
+                    format!(
+                        "part {:?} of {key} has no SHA-256: the record was not written by the shipper, or the store does not keep checksums of parts",
+                        p.part_number()
+                    )
+                })?;
                 // a part's checksum is the base64 of its SHA-256
                 let raw = base64::engine::general_purpose::STANDARD
                     .decode(sum)
@@ -635,8 +732,14 @@ impl S3Store {
                     sha256: hex::encode(raw),
                 });
             }
-        }
-        Ok(parts)
+            Ok(PartsPage {
+                parts,
+                truncated: op.is_truncated() == Some(true),
+                next: op.next_part_number_marker().map(String::from),
+                total: op.total_parts_count().map(|n| n as usize),
+            })
+        })
+        .await
     }
 
     fn mode(m: LockMode) -> aws_sdk_s3::types::ObjectLockMode {
@@ -703,7 +806,7 @@ impl ObjectStore for S3Store {
                 if !precondition {
                     bail!("put {key}: {}", aws_sdk_s3::error::DisplayErrorContext(e));
                 }
-                let have = self.head(key).await?.with_context(|| format!("put {key}: refused as existing, but not found"))?;
+                let have = self.head_full(key).await?.with_context(|| format!("put {key}: refused as existing, but not found"))?;
                 check_same(key, &have, &sha)?;
                 Ok(Receipt {
                     key: key.into(),
@@ -753,17 +856,19 @@ impl ObjectStore for S3Store {
         {
             Ok(out) => {
                 let sha256 = out.metadata().and_then(|m| m.get("sha256")).cloned();
-                // a record in parts carries no sha256 mark: its parts are asked for
-                let parts = if sha256.is_none() && out.parts_count().unwrap_or(0) > 0 {
-                    self.parts_of(key).await?
-                } else {
-                    vec![]
-                };
+                // A record in parts carries no sha256 mark. HeadObject names the count of parts
+                // only when one part is asked for; the ETag (`<md5>-<n>`) and a composite checksum
+                // tell it without that. Its parts come from `parts` (`head_full`).
+                let etag = out.e_tag().unwrap_or_default().trim_matches('"');
+                let in_parts = etag.rsplit_once('-').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                    || out.checksum_sha256().is_some_and(|c| c.contains('-'))
+                    || out.checksum_type() == Some(&aws_sdk_s3::types::ChecksumType::Composite);
                 Ok(Some(Meta {
                     size: out.content_length().unwrap_or(0) as u64,
                     sha256,
                     retain_until: out.object_lock_retain_until_date().and_then(smithy_time),
-                    parts,
+                    parts: vec![],
+                    in_parts,
                 }))
             }
             Err(e) if e.as_service_error().is_some_and(|s| s.is_not_found()) => Ok(None),
@@ -771,6 +876,9 @@ impl ObjectStore for S3Store {
         }
     }
 
+    async fn parts(&self, key: &str, size: u64) -> Result<Vec<PartRef>> {
+        self.parts_of(key, size).await
+    }
     async fn list(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>> {
         let mut out = vec![];
         let mut token: Option<String> = None;
@@ -1030,7 +1138,7 @@ impl ObjectStore for S3Store {
                     bail!("complete {key}: {}", aws_sdk_s3::error::DisplayErrorContext(e));
                 }
                 let _ = self.multipart_abort(key, upload).await;
-                let have = self.head(key).await?.with_context(|| format!("complete {key}: refused as existing, but not found"))?;
+                let have = self.head_full(key).await?.with_context(|| format!("complete {key}: refused as existing, but not found"))?;
                 check_same(key, &have, &sum)?;
                 Ok(Receipt {
                     key: key.into(),
@@ -1107,6 +1215,103 @@ mod tests {
         assert_eq!(s.list("", Some("a")).await.unwrap().len(), 0);
     }
 
+    /// The parts of a record come page by page; a listing cut short, one that does not advance,
+    /// and one that does not add up are refused.
+    #[tokio::test]
+    async fn parts_in_pages() {
+        let p = |n: u64| PartRef {
+            size: n,
+            sha256: format!("{n:064x}"),
+        };
+        let pages = [
+            PartsPage {
+                parts: vec![p(5), p(5)],
+                truncated: true,
+                next: Some("2".into()),
+                total: Some(3),
+            },
+            PartsPage {
+                parts: vec![p(3)],
+                truncated: false,
+                next: None,
+                total: Some(3),
+            },
+        ];
+        let calls = Mutex::new(vec![]);
+        let got = collect_parts("k", 13, |m| {
+            calls.lock().unwrap().push(m.clone());
+            let page = pages[if m.is_some() { 1 } else { 0 }].clone();
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(*calls.lock().unwrap(), vec![None, Some("2".to_string())]);
+        // the first page alone, the store saying nothing of more: the count refuses it
+        let e = collect_parts("k", 13, |_| {
+            let page = PartsPage {
+                truncated: false,
+                ..pages[0].clone()
+            };
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("2 of 3 parts"), "{e}");
+        // without a count: the size refuses it
+        let e = collect_parts("k", 13, |_| {
+            let page = PartsPage {
+                truncated: false,
+                total: None,
+                ..pages[0].clone()
+            };
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("add up"), "{e}");
+        // cut short without a marker, or the same marker again
+        let e = collect_parts("k", 13, |_| {
+            let page = PartsPage { next: None, ..pages[0].clone() };
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("without a marker"), "{e}");
+        let e = collect_parts("k", 13, |_| {
+            let page = pages[0].clone();
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("does not advance"), "{e}");
+    }
+
+    /// A record of many parts in pages of one; a store that cuts the listing is caught.
+    #[tokio::test]
+    async fn many_parts_listed_in_pages() {
+        for cut in [false, true] {
+            let s = MemStore {
+                lock: true,
+                parts_page: 1,
+                cut_parts: cut,
+                ..Default::default()
+            };
+            let up = s.multipart_start("k", None).await.unwrap();
+            let mut done = vec![];
+            for n in 1..=5u32 {
+                done.push(s.multipart_part("k", &up, n, vec![n as u8; 3]).await.unwrap());
+            }
+            let r = s.multipart_complete("k", &up, &done).await.unwrap();
+            let m = s.head_full("k").await;
+            if cut {
+                assert!(m.unwrap_err().to_string().contains("add up"));
+            } else {
+                assert_eq!(m.unwrap().unwrap().checksum().unwrap(), r.sha256);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn records_in_parts() {
         let s = MemStore::new(true);
@@ -1116,7 +1321,10 @@ mod tests {
         let b = s.multipart_part("k", &up, 2, b"de".to_vec()).await.unwrap();
         assert!(s.head("k").await.unwrap().is_none(), "nothing visible before completion");
         let r = s.multipart_complete("k", &up, &[a.clone(), b.clone()]).await.unwrap();
-        let m = s.head("k").await.unwrap().unwrap();
+        // a HEAD does not name the parts (as on S3): the checksum needs them asked for
+        let h = s.head("k").await.unwrap().unwrap();
+        assert!(h.parts.is_empty() && h.in_parts && h.checksum().is_none());
+        let m = s.head_full("k").await.unwrap().unwrap();
         assert_eq!(m.parts.len(), 2);
         assert_eq!(m.checksum().unwrap(), r.sha256);
         assert!(m.sha256.is_none() && m.retain_until.is_some());

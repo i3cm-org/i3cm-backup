@@ -66,7 +66,7 @@ impl Env {
     /// Confirm a write: the object is there with the expected checksum and, where the target
     /// requires it, under retention. This is the target's acknowledgement.
     pub async fn confirm(&self, store: &dyn ObjectStore, r: &Receipt) -> Result<()> {
-        let m = store.head(&r.key).await?.with_context(|| format!("{} not found right after writing", r.key))?;
+        let m = store.head_full(&r.key).await?.with_context(|| format!("{} not found right after writing", r.key))?;
         if m.checksum().as_deref() != Some(r.sha256.as_str()) || m.size != r.size {
             bail!("{}: target holds other content than written", r.key);
         }
@@ -1299,7 +1299,7 @@ impl Live {
     ) -> Result<BlobRef, SourceError> {
         let other = |e: anyhow::Error| SourceError::Other(format!("{e:#}"));
         let bkey = layout::blob_key(p, name);
-        if let Some(m) = self.store.head(&bkey).await.map_err(other)? {
+        if let Some(m) = self.store.head_full(&bkey).await.map_err(other)? {
             return Ok(BlobRef {
                 name: name.into(),
                 size: m.size,
