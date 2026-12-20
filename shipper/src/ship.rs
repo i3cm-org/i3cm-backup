@@ -542,7 +542,7 @@ pub struct Live {
     /// The newest head state on the target was looked at since start.
     heads_checked: bool,
     /// The kernel refused the token (also after reading the file again): the drone ends.
-    unauthorized: bool,
+    unauthorized: Option<String>,
 }
 
 impl Live {
@@ -561,7 +561,7 @@ impl Live {
             behind: false,
             read_any: false,
             heads_checked: false,
-            unauthorized: false,
+            unauthorized: None,
         }
     }
 
@@ -1260,8 +1260,8 @@ impl Live {
                         self.event(&t, "backup.source_unreachable", "warn", format!("content: {m}"));
                         stop = true;
                     }
-                    Err(SourceError::Unauthorized) => {
-                        self.unauthorized = true;
+                    Err(SourceError::Unauthorized(id)) => {
+                        self.unauthorized = Some(id);
                         stop = true;
                     }
                     Err(SourceError::NoToken(m)) => {
@@ -1669,7 +1669,7 @@ where
                 }
                 next_pause(&reps, poll, &mut stalled)
             }
-            Err(e) if e.chain().any(|c| matches!(c.downcast_ref::<SourceError>(), Some(SourceError::Unauthorized))) => return Err(e),
+            Err(e) if crate::source::unauthorized_in(&e).is_some() => return Err(e),
             Err(e) => {
                 tracing::error!("{e:#}");
                 poll
@@ -1720,7 +1720,7 @@ impl Shipper {
             state,
             cur: None,
             next: None,
-            alerter: Alerter::new(cfg.alerts.webhook.clone()),
+            alerter: Alerter::with_ca(cfg.alerts.webhook.clone(), cfg.ca_pem.as_deref()),
             _lock: lock,
             lock_checked: false,
             trusted_heads,
@@ -2136,7 +2136,7 @@ impl Shipper {
             ChainError::Source(SourceError::Denied(m)) => {
                 live.event(tenant, "backup.source_denied", "alarm", format!("the kernel refused the changes ({m}); nothing is written"));
             }
-            ChainError::Source(SourceError::Unauthorized) => live.unauthorized = true,
+            ChainError::Source(SourceError::Unauthorized(id)) => live.unauthorized = Some(id),
             ChainError::Source(SourceError::NoToken(m)) => tracing::warn!(tenant, "no token yet: {m}"),
             ChainError::Source(e) => live.event(tenant, "backup.ship_error", "warn", format!("{e}")),
             ChainError::Fork(m) => live.event(tenant, "backup.fork", "alarm", m),
@@ -2593,7 +2593,7 @@ impl Drone {
                 self.unreachable_since = None;
                 t
             }
-            Err(SourceError::Unauthorized) => return Err(anyhow::Error::new(SourceError::Unauthorized)),
+            Err(e @ SourceError::Unauthorized(_)) => return Err(anyhow::Error::new(e)),
             Err(e) => {
                 let a = match &e {
                     SourceError::Denied(m) => Some(("backup.source_denied", "alarm", format!("the kernel refused the tenant list ({m}); nothing is written"))),
@@ -2670,9 +2670,11 @@ impl Drone {
             s.send_contents(&*self.source, &mut cache, now).await;
         }
         drop(cache);
-        let mut unauthorized = false;
+        let mut unauthorized = None;
         for l in self.shippers.iter_mut().flat_map(|s| s.cur.iter_mut().chain(s.next.iter_mut())) {
-            unauthorized |= std::mem::take(&mut l.unauthorized);
+            if let Some(id) = l.unauthorized.take() {
+                unauthorized = Some(id);
+            }
         }
         let mut out = vec![];
         for s in &mut self.shippers {
@@ -2683,9 +2685,9 @@ impl Drone {
             r.new_set = made.remove(&s.env.name);
             out.push(r);
         }
-        if unauthorized {
-            // what was written is saved; the drone ends (exit 4)
-            return Err(anyhow::Error::new(SourceError::Unauthorized));
+        if let Some(id) = unauthorized {
+            // what was written is saved; the drone waits for a new token or ends
+            return Err(anyhow::Error::new(SourceError::Unauthorized(id)));
         }
         Ok(out)
     }

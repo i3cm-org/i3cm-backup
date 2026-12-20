@@ -1,0 +1,75 @@
+# Builds the image i3cm-shipper from shipper/Dockerfile on every push and pull request and checks
+# it; nothing is pushed. Publishing (by digest), signing and the entry in the signed list of
+# images are separate steps that are not part of this workflow.
+#
+# Checks: user 10001, the program at /i3cm/i3cm-drone and nothing else to execute (no shell),
+# it runs on a read-only root file system, and started as a drone (the fixed command of a
+# deployment) without a token it creates its signing key in /data, names the public key and
+# waits instead of ending.
+name: image
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Build
+        working-directory: shipper
+        run: |
+          set -eu
+          epoch=$(git log -1 --format=%ct)
+          podman build -f Dockerfile --timestamp "$epoch" \
+            --build-arg SOURCE_DATE_EPOCH="$epoch" \
+            --build-arg CREATED="$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)" \
+            --build-arg REVISION="$GITHUB_SHA" \
+            --build-arg VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" \
+            --label org.i3cm.test=true \
+            -t localhost/i3cm-shipper:test .
+      - name: Check the image
+        run: |
+          set -eu
+          img=localhost/i3cm-shipper:test
+          [ "$(podman image inspect --format '{{ .Config.User }}' "$img")" = "10001:10001" ]
+          [ -z "$(podman image inspect --format '{{ .Config.Entrypoint }}' "$img" | tr -d '[]')" ]
+          c=$(podman create "$img")
+          podman export "$c" > "$RUNNER_TEMP/fs.tar"
+          podman rm "$c"
+          tar -tvf "$RUNNER_TEMP/fs.tar" --numeric-owner > "$RUNNER_TEMP/fs.txt"
+          cat "$RUNNER_TEMP/fs.txt"
+          grep -Eq '^-rwxr-xr-x 0/0 .* i3cm/i3cm-drone$' "$RUNNER_TEMP/fs.txt"
+          grep -Eq '^-r--r--r-- 0/0 .* etc/ssl/certs/ca-certificates.crt$' "$RUNNER_TEMP/fs.txt"
+          grep -Eq '^drwx------ 10001/10001 .* data/?$' "$RUNNER_TEMP/fs.txt"
+          # no shell, and nothing else to execute
+          ! grep -Eq ' (bin/sh|usr/bin/sh|bin/busybox)$' "$RUNNER_TEMP/fs.txt"
+          [ "$(grep -Ec '^-..x' "$RUNNER_TEMP/fs.txt")" -eq 1 ]
+          if podman run --rm --entrypoint /bin/sh "$img" -c true; then exit 1; fi
+          podman run --rm --read-only --network none "$img" /i3cm/i3cm-drone --version
+      - name: Start as a drone without a token
+        run: |
+          set -eu
+          img=localhost/i3cm-shipper:test
+          run() {
+            timeout 15 podman run --rm --read-only --network none --user 10001:10001 \
+              --tmpfs /tmp:rw,size=8m --tmpfs /data:rw,uid=10001,gid=10001,mode=0700 \
+              "$img" "$@" > "$RUNNER_TEMP/out.txt" 2>&1 || echo "exit $?" >> "$RUNNER_TEMP/out.txt"
+            cat "$RUNNER_TEMP/out.txt"
+          }
+          # the fixed command of a deployment; the token file is not there yet
+          run /i3cm/i3cm-drone --server http://kern:8480 --token-file /run/secrets/token
+          grep -q 'signing key created' "$RUNNER_TEMP/out.txt"
+          grep -q 'running as a drone' "$RUNNER_TEMP/out.txt"
+          # still running when the time was up: it waits for its token, it does not end
+          grep -q '^exit 124$' "$RUNNER_TEMP/out.txt"

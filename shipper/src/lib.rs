@@ -5,6 +5,7 @@
 pub mod alerts;
 pub mod config;
 pub mod crypto;
+pub mod deploy;
 pub mod fetch;
 pub mod journal;
 pub mod keys;

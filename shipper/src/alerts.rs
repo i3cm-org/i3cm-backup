@@ -49,9 +49,22 @@ pub fn alert(id: &str, level: &str, target: &str, chain: Option<&str>, since: Da
 
 impl Alerter {
     pub fn new(webhook: Option<String>) -> Alerter {
+        Self::with_ca(webhook, None)
+    }
+
+    /// An alerter whose webhook is also trusted with the certificates of `ca` (PEM), beside the
+    /// built-in roots. Certificates that cannot be read are left out (the configuration checks
+    /// them before).
+    pub fn with_ca(webhook: Option<String>, ca: Option<&[u8]>) -> Alerter {
+        let mut b = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10));
+        if let Some(pem) = ca {
+            for c in reqwest::Certificate::from_pem_bundle(pem).unwrap_or_default() {
+                b = b.add_root_certificate(c);
+            }
+        }
         Alerter {
             webhook,
-            client: reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().expect("http client"),
+            client: b.build().expect("http client"),
             log: std::sync::Mutex::new(vec![]),
         }
     }

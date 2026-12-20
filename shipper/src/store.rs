@@ -567,8 +567,12 @@ pub struct S3Config {
     /// Prefix of all keys of this instance in the bucket (e.g. `i3cm/<instance>/`).
     #[serde(default)]
     pub prefix: String,
-    pub access_key_file: std::path::PathBuf,
-    pub secret_key_file: std::path::PathBuf,
+    /// Files with the access key and the secret key (by hand); in the drone the keys come from
+    /// the secret `s3-credentials`.
+    #[serde(default)]
+    pub access_key_file: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub secret_key_file: Option<std::path::PathBuf>,
     #[serde(default = "yes")]
     pub path_style: bool,
 }
@@ -586,20 +590,54 @@ pub struct S3Store {
     prefix: String,
 }
 
+/// An access key pair for a target; never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct S3Keys {
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+impl std::fmt::Debug for S3Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("S3Keys(..)")
+    }
+}
+
 impl S3Store {
-    pub fn new(c: &S3Config) -> Result<S3Store> {
-        let ak = std::fs::read_to_string(&c.access_key_file).with_context(|| format!("cannot read {}", c.access_key_file.display()))?;
-        let sk = std::fs::read_to_string(&c.secret_key_file).with_context(|| format!("cannot read {}", c.secret_key_file.display()))?;
-        let creds = aws_sdk_s3::config::Credentials::new(ak.trim(), sk.trim(), None, None, "i3cm-shipper");
-        let conf = aws_sdk_s3::config::Builder::new()
+    /// A store with the keys from `access_key_file` and `secret_key_file`; `ca` adds certificates
+    /// (PEM) to the roots of the system.
+    pub fn new(c: &S3Config, ca: Option<&[u8]>) -> Result<S3Store> {
+        let read = |f: &Option<std::path::PathBuf>, what: &str| -> Result<String> {
+            let f = f.as_ref().with_context(|| format!("s3.{what} is not set"))?;
+            std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))
+        };
+        let keys = S3Keys {
+            access_key: read(&c.access_key_file, "access_key_file")?.trim().to_string(),
+            secret_key: read(&c.secret_key_file, "secret_key_file")?.trim().to_string(),
+        };
+        Self::with_keys(c, &keys, ca)
+    }
+
+    pub fn with_keys(c: &S3Config, keys: &S3Keys, ca: Option<&[u8]>) -> Result<S3Store> {
+        let creds = aws_sdk_s3::config::Credentials::new(&keys.access_key, &keys.secret_key, None, None, "i3cm-shipper");
+        let mut conf = aws_sdk_s3::config::Builder::new()
             .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
             .endpoint_url(&c.endpoint)
             .region(aws_sdk_s3::config::Region::new(c.region.clone()))
             .credentials_provider(creds)
-            .force_path_style(c.path_style)
-            .build();
+            .force_path_style(c.path_style);
+        if let Some(pem) = ca {
+            use aws_smithy_http_client::tls;
+            let trust = tls::TrustStore::default().with_pem_certificate(pem.to_vec());
+            let ctx = tls::TlsContext::builder().with_trust_store(trust).build().context("TLS context with the own CA")?;
+            let http = aws_smithy_http_client::Builder::new()
+                .tls_provider(tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc))
+                .tls_context(ctx)
+                .build_https();
+            conf = conf.http_client(http);
+        }
         Ok(S3Store {
-            client: aws_sdk_s3::Client::from_conf(conf),
+            client: aws_sdk_s3::Client::from_conf(conf.build()),
             bucket: c.bucket.clone(),
             prefix: c.prefix.clone(),
         })
@@ -1144,5 +1182,21 @@ mod tests {
         let up = a.multipart_start("c/x", None).await.unwrap();
         let l = a.multipart_list("c/").await.unwrap();
         assert_eq!(l.iter().map(|x| (x.0.clone(), x.1.clone())).collect::<Vec<_>>(), vec![("c/x".to_string(), up)]);
+    }
+
+    #[tokio::test]
+    async fn s3_client_with_an_own_ca() {
+        let c: S3Config = toml::from_str("endpoint = \"https://s3.example.org\"\nbucket = \"b\"").unwrap();
+        assert!(c.path_style && c.access_key_file.is_none());
+        let keys = S3Keys {
+            access_key: "a".into(),
+            secret_key: "s".into(),
+        };
+        assert_eq!(format!("{keys:?}"), "S3Keys(..)");
+        S3Store::with_keys(&c, &keys, Some(include_bytes!("../tests/support/test-ca.pem"))).unwrap();
+        S3Store::with_keys(&c, &keys, None).unwrap();
+        // by hand the keys come from files, and a missing one is named
+        let e = format!("{:#}", S3Store::new(&c, None).err().unwrap());
+        assert!(e.contains("access_key_file"), "{e}");
     }
 }

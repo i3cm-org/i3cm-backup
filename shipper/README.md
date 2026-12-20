@@ -7,7 +7,9 @@ also replicates targets, watches them, and fetches a set back into an exchange f
 restore.
 
 The drone holds no database credentials and never writes to the kernel. It is an ordinary
-account with read access to the backup routes; its token is read from a file.
+account with read access to the backup routes; its token is read from a file. Under `i3cm-start`
+it runs as a drone in its own container and takes its configuration from the kernel and its
+credentials from secrets (section 6); by hand it runs with a configuration file.
 
 ## 1. What it does
 
@@ -33,7 +35,7 @@ plaintext of tenants on disk.
 
 One round:
 
-1. `tenants` is read once. `401` ends the drone (exit 4); `403` writes nothing, not even a head
+1. `tenants` is read once. `401` ends the round (see *Token* in section 6); `403` writes nothing, not even a head
    state (`backup.source_denied`); an unreachable kernel writes head states only and raises
    `backup.source_unreachable` after `alerts.warn` (warning) and `alerts.alarm` (alarm).
 2. Every target is prepared: Object Lock and conditional writes are probed once per start
@@ -53,8 +55,8 @@ One round:
    round follows after a second instead of `poll_interval`. A round that read but wrote nothing
    and failed (the target refuses writes) doubles the pause, from `poll_interval` up to 15 min,
    until a round writes again. `429 backup.too_many` on `changes` waits as told
-   and asks again; `403` raises `backup.source_denied` for the target; `401` ends the drone
-   after the round (exit 4).
+   and asks again; `403` raises `backup.source_denied` for the target; `401` ends the round
+   after what was read is written.
 4. Collected entries are written by the flush rule of the target. When the collected entries of
    all targets together exceed `buffer_budget`, the largest collected chains are written at
    once, also in the middle of the round.
@@ -174,6 +176,7 @@ mode = "continuous"                # continuous | snapshot
 state_dir = "/data/state"
 keys_dir = "/data/keys"
 signing_key_file = "/run/secrets/signing.key"
+ca_file = "/etc/i3cm-shipper/ca.pem"      # own CA beside the system's roots; empty file: none
 heads_interval = "5m"
 # poll_interval = "10s"            # from the profile unless given
 max_rows = 10000
@@ -228,11 +231,63 @@ unknown, `downloads` lies outside 1 to 8, `part_size` outside 5 MiB to 1 GiB, `i
 for a tenant target, or a replica has no target of its `via` name.
 
 **Kernel.** `run`, `once` and `new-set` take `--server <url>` and `--token-file <file>` (or
-`I3CM_SHIPPER_SERVER`, `I3CM_SHIPPER_TOKEN_FILE`). The address must be `https://`; a plain
-`http://` address is refused unless `--insecure-http` (`I3CM_SHIPPER_INSECURE_HTTP`) is given,
-meant for tests against `mock`. Redirects are not followed. The token file is read again every
-minute and after every `401`; an empty or missing file skips the round. A tenant row without
-`seq` makes the answer of `tenants` invalid.
+`I3CM_SHIPPER_SERVER`, `I3CM_SHIPPER_TOKEN_FILE`). By hand the address must be `https://`; a
+plain `http://` address is refused unless `--insecure-http` (`I3CM_SHIPPER_INSECURE_HTTP`) is
+given, meant for tests against `mock`. As a drone the address is the relay of its deployment
+(`http://kern:8480`) and plain `http://` is allowed. Redirects are not followed. A tenant row
+without `seq` makes the answer of `tenants` invalid.
+
+**Token.** The token file is read again every 60 s and at once after a `401`. While a token is
+held, a missing, unreadable or empty file changes nothing; before the first token the drone
+waits (no request, no alert). A line end at the end of the file is dropped; a file with white
+space or control characters inside is no token. A new token is confirmed with
+`GET /v1/drones/me` before the previous one is let go; refused there (`401`), the drone goes back
+to the previous token and does not take the refused one again until the file holds another.
+When the kernel refuses the token in use (`auth.invalid_token`, `auth.revoked_token`,
+`auth.expired_token`) and there is no previous one, the drone reads the file after 1, 2, 4 and
+8 s, then every 15 s, and goes on with a new token; after 120 s without one it ends with **exit
+4**. Another `auth.*` id refuses the account: **exit 3** at once. What was written is kept
+either way. `once` ends at the first refusal with the same codes.
+
+**CA.** `ca_file` (PEM) adds certificates to the system's roots for the targets and the webhook;
+an empty file adds none; anything but certificates is refused.
+
+### Running as a drone
+
+Started with `--token-file` and without `--config` (the fixed command of a deployment is
+`/i3cm/i3cm-drone --server http://kern:8480 --token-file /run/secrets/token`; no command means
+`run`), the shipper runs as a drone:
+
+- **Configuration** from the settings of its `base:DroneConfig` (`GET /v1/drones/me`, field
+  `config.settings`), read every 60 s: a JSON object with the keys of the file. `state_dir`,
+  `keys_dir`, `signing_key_file` and `ca_file` are fixed (`/data/state`, `/data/keys`,
+  `/data/signing.key`, `/run/secrets/secret.ca-bundle`) and refused when given;
+  `s3.access_key_file` and `s3.secret_key_file` are refused. `drone` defaults to the name of the
+  drone account.
+- **Only TLS with names:** every `s3.endpoint` is `https://<host>` on port 443 without a path,
+  the webhook `https://<host>/…` on port 443; `http://`, another port, an IP address or a user in
+  the address is refused. `path_style` stays `true`.
+- **Secrets** in `/run/secrets/secret.<name>`: `s3-credentials` (`{"<target>": {"access_key",
+  "secret_key", "endpoint", "bucket"}}`; `endpoint` and `bucket` optional for instance targets,
+  required for tenant targets, and when given they must match the target), `ca-bundle` (PEM, may
+  be empty), `webhook` (an address that replaces `alerts.webhook`, may be empty). Values are
+  never logged; an error about `s3-credentials` names line and column only.
+- **Not ready:** a target without a matching entry in `s3-credentials`, or whose host is not
+  among the deployment's egress names when the kernel names them (`config.egressHosts`), raises
+  `backup.target_not_ready` and is left out with the replicas filled from it; the other targets
+  run.
+- **Refused configuration:** settings that cannot be read or are not allowed, or secrets that are
+  not what they should be, change nothing in running operation and raise
+  `backup.config_invalid`; at the start nothing runs until a valid configuration comes. A
+  `/data/config.toml` is not read; while it lies there, `backup.config_invalid` says so.
+- **Changes** of the settings or the secrets take effect at the next reading: the drone lets go of
+  its targets and takes them again; collected entries not yet written are read again.
+- **Volume:** only `/data` is written. The signing key is created at the first start; its public
+  part is logged (`signing key created`) and shown by `status`. `/data/state/drone.json` holds the
+  drone's name, signing key, targets, targets not ready and its own alerts.
+- **Image** (`Dockerfile`): the program at `/i3cm/i3cm-drone`, user 10001, a read-only root file
+  system, the CA roots at `/etc/ssl/certs/ca-certificates.crt`; no shell. The manifest of the
+  kind of drone is `drone-manifest.json`.
 
 ## 7. What lies on a target
 
@@ -277,6 +332,8 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 | `backup.fork` | the target holds manifests the state does not follow |
 | `backup.retention_error` | the retention could not be renewed |
 | `backup.snapshot_complete` | (info) a snapshot set is sealed |
+| `backup.config_invalid` | (drone) the configuration or a secret cannot be read or is not allowed; the one in effect stays. Also while a `/data/config.toml` lies on the volume |
+| `backup.target_not_ready` | (drone) a target has no matching keys in `s3-credentials`, or its host is not an egress name; the other targets run |
 | `backup.target_dead` | (`watch`, `replicate`) no head state for `dead`; not for sealed sets or sets whose chains are all closed |
 | `backup.set_invalid`, `backup.set_without_heads`, `backup.heads_invalid`, `backup.heads_rollback` | (`replicate`, `watch`) a descriptor or head state does not verify, two sets run at once, a set has no head state |
 | `backup.replica_behind`, `backup.replica_error` | (`replicate`) |
@@ -285,14 +342,15 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 
 | Command | |
 |---|---|
-| `run --config C --server U --token-file F` | ship continuously |
+| `run --config C --server U --token-file F` | ship continuously, by hand |
+| `[run] --server U --token-file F` | ship continuously as a drone (no `--config`); no command means `run` |
 | `once …` | one round, then exit |
 | `new-set --config C --server U --token-file F --target T [--force]` | begin a new set beside the current one |
 | `replicate --config C --from T --to R [--loop]` | copy a target's sets to a replica (pull, or push beside the in-house target) |
 | `watch --config C --target T` | dead man's switch: exit 2 if the newest head state is too old |
 | `fetch --config C --target T --identities I --out DIR [--set S] [--tenant X]… [--until SEQ \| --until-time T] [--phase rows\|contents\|all]` | a set in the exchange format, up to a state, in one run or in two phases |
 | `verify-export DIR [--complete]` | check an exchange directory as the restore reads it (`--complete`: pending contents are errors) |
-| `sets`, `status` | list the sets of a target; effective configuration and, per chain, positions and counts (never a content's hash) |
+| `sets`, `status` | list the sets of a target; effective configuration, public signing key and, per chain, positions and counts (never a content's hash). `status` without `--config` reads the drone's volume (`/data`) |
 | `holder-keygen`, `holder-add`, `set-key` | holders and data keys |
 | `signing-keygen`, `init-bucket`, `probe-lock`, `retire-set` | setup and retirement |
 | `mock --listen A --token-file F` | an in-memory stand-in for the kernel's backup routes (a test tool) |

@@ -1,0 +1,616 @@
+//! The drone in its deployment: started with `--token-file` and without `--config`.
+//!
+//! * **Configuration** comes from a [`ConfigSource`]: in the drone the settings of its
+//!   `base:DroneConfig` (`GET /v1/drones/me`, read every 60 s), by hand a file. The shape is the
+//!   same. A configuration that cannot be read or is not allowed changes nothing in running
+//!   operation and raises `backup.config_invalid`; a `config.toml` on the volume is not read and
+//!   raises it as a hint.
+//! * **Secrets** lie under `<secrets>/secret.<name>`: `s3-credentials` (the keys per target),
+//!   `ca-bundle` (own CA certificates, may be empty), `webhook` (the address for alerts, may be
+//!   empty). A target without its keys raises `backup.target_not_ready`; the others run.
+//! * **Volume:** only `<data>` is written: `state/`, `keys/`, `signing.key`. The signing key is
+//!   created at the first start; its public part is logged and shown by `status`.
+//! * **Token:** a token the kernel refuses is waited on for 120 s (the file read after 1, 2, 4, 8
+//!   s, then every 15 s); then the drone ends with exit 4. A refusal of the account itself
+//!   (another `auth.*` id) ends it at once with exit 3.
+
+use crate::alerts::{Alerter, Queued, alert};
+use crate::config::{Config, Target};
+use crate::source::{HttpSource, Reload, SourceError};
+use crate::state::Alert;
+use crate::store::{ObjectStore, S3Keys};
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The configuration is read again this often.
+pub const CONFIG_EVERY: Duration = Duration::from_secs(60);
+/// Pause while there is no token or no configuration yet.
+pub const WAIT_SHORT: Duration = Duration::from_secs(5);
+/// Pauses while a refused token waits for a new token file: 120 s together.
+pub const TOKEN_WAIT: [u64; 11] = [1, 2, 4, 8, 15, 15, 15, 15, 15, 15, 15];
+
+/// Exit code: the token was refused and no new token came.
+pub const EXIT_TOKEN_REFUSED: i32 = 4;
+/// Exit code: the account was refused (no new token can help).
+pub const EXIT_AUTH_REFUSED: i32 = 3;
+
+/// Where the drone keeps its data and finds its secrets.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    pub data_dir: PathBuf,
+    pub secrets_dir: PathBuf,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Layout {
+            data_dir: "/data".into(),
+            secrets_dir: "/run/secrets".into(),
+        }
+    }
+}
+
+impl Layout {
+    pub fn state_dir(&self) -> PathBuf {
+        self.data_dir.join("state")
+    }
+    pub fn signing_key(&self) -> PathBuf {
+        self.data_dir.join("signing.key")
+    }
+    pub fn config_toml(&self) -> PathBuf {
+        self.data_dir.join("config.toml")
+    }
+    pub fn secret(&self, name: &str) -> PathBuf {
+        self.secrets_dir.join(format!("secret.{name}"))
+    }
+    /// The drone's status file (read by `status`).
+    pub fn status_file(&self) -> PathBuf {
+        self.state_dir().join("drone.json")
+    }
+}
+
+/// One entry of the secret `s3-credentials`. `endpoint` and `bucket` are optional for instance
+/// targets and required for tenant targets; when given they must match the target.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct S3Secret {
+    pub access_key: String,
+    pub secret_key: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub bucket: Option<String>,
+}
+
+impl std::fmt::Debug for S3Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Secret")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parse the secret `s3-credentials`. The error never quotes the content.
+pub fn parse_credentials(data: &[u8]) -> Result<BTreeMap<String, S3Secret>, String> {
+    if data.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_slice::<BTreeMap<String, S3Secret>>(data).map_err(|e| {
+        format!(
+            "the secret s3-credentials is not a JSON object of targets with access_key, secret_key and optional endpoint and bucket (line {}, column {})",
+            e.line(),
+            e.column()
+        )
+    })
+}
+
+fn same_endpoint(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/').eq_ignore_ascii_case(b.trim_end_matches('/'))
+}
+
+/// Why a target cannot run with these credentials, or its keys.
+pub fn target_keys(t: &Target, creds: &BTreeMap<String, S3Secret>, egress: Option<&[String]>) -> Result<S3Keys, String> {
+    let c = creds.get(&t.name).ok_or_else(|| "no entry in the secret s3-credentials".to_string())?;
+    if c.access_key.is_empty() || c.secret_key.is_empty() {
+        return Err("its entry in the secret s3-credentials has an empty key".into());
+    }
+    let tenant = t.scope == crate::config::ScopeKind::Tenant;
+    match &c.endpoint {
+        Some(e) if !same_endpoint(e, &t.s3.endpoint) => return Err("the endpoint of its entry in the secret s3-credentials differs from the target".into()),
+        None if tenant => return Err("a tenant target needs endpoint and bucket in its entry of the secret s3-credentials".into()),
+        _ => {}
+    }
+    match &c.bucket {
+        Some(b) if *b != t.s3.bucket => return Err("the bucket of its entry in the secret s3-credentials differs from the target".into()),
+        None if tenant => return Err("a tenant target needs endpoint and bucket in its entry of the secret s3-credentials".into()),
+        _ => {}
+    }
+    if let Some(hosts) = egress {
+        let host = reqwest::Url::parse(&t.s3.endpoint)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+            return Err(format!("its host {host} is not among the egress names of the drone"));
+        }
+    }
+    Ok(S3Keys {
+        access_key: c.access_key.clone(),
+        secret_key: c.secret_key.clone(),
+    })
+}
+
+/// A configuration as a [`ConfigSource`] gives it.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub config: Config,
+    /// The egress names of the deployment (`egressHosts`), when the kernel names them.
+    pub egress: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// Not there now (no token yet, kernel not reachable): nothing changes, no alert.
+    Unavailable(String),
+    /// Not readable or not allowed: nothing changes, `backup.config_invalid`.
+    Invalid(String),
+    /// The kernel refused the token.
+    Refused(SourceError),
+}
+
+/// Where the configuration comes from.
+#[async_trait]
+pub trait ConfigSource: Send + Sync {
+    async fn load(&self) -> Result<Loaded, ConfigError>;
+}
+
+/// The configuration file (by hand).
+pub struct FileConfig(pub PathBuf);
+
+#[async_trait]
+impl ConfigSource for FileConfig {
+    async fn load(&self) -> Result<Loaded, ConfigError> {
+        Config::load(&self.0)
+            .map(|config| Loaded { config, egress: None })
+            .map_err(|e| ConfigError::Invalid(format!("{e:#}")))
+    }
+}
+
+/// The settings of the drone's `base:DroneConfig` (`GET /v1/drones/me`).
+pub struct KernelConfig {
+    pub source: Arc<HttpSource>,
+    pub layout: Layout,
+}
+
+/// The configuration of a drone from its entry of `GET /v1/drones/me`.
+pub fn from_entry(me: &Value, layout: &Layout) -> Result<Loaded, ConfigError> {
+    let settings = &me["config"]["settings"];
+    if !settings.is_object() {
+        return Err(ConfigError::Invalid(
+            "the drone has no settings: attach base:DroneConfig with the text base:settings (a JSON object)".into(),
+        ));
+    }
+    let name = me["name"].as_str().map(|n| n.strip_prefix("drone:").unwrap_or(n).to_string());
+    let config = Config::from_settings(settings, &layout.data_dir, &layout.secret("ca-bundle"), name.as_deref())
+        .map_err(|e| ConfigError::Invalid(format!("base:settings of the drone: {e:#}")))?;
+    let egress = me["config"]["egressHosts"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|h| h.as_str().map(String::from)).collect());
+    Ok(Loaded { config, egress })
+}
+
+#[async_trait]
+impl ConfigSource for KernelConfig {
+    async fn load(&self) -> Result<Loaded, ConfigError> {
+        let me = match self.source.get_json("/v1/drones/me").await {
+            Ok(v) => v,
+            Err(e @ SourceError::Unauthorized(_)) => return Err(ConfigError::Refused(e)),
+            Err(SourceError::NotADrone) => return Err(ConfigError::Invalid("the token's account is not a drone account (drone.not_a_drone)".into())),
+            Err(SourceError::Denied(m)) => return Err(ConfigError::Invalid(format!("the kernel refused the drone's own entry ({m})"))),
+            Err(e) => return Err(ConfigError::Unavailable(e.to_string())),
+        };
+        from_entry(&me, &self.layout)
+    }
+}
+
+/// The signing key on the volume, created at the first start; its public part (hex), and whether
+/// it was created now.
+pub fn ensure_signing_key(path: &Path) -> Result<(String, bool)> {
+    if path.exists() {
+        return Ok((crate::crypto::SigningKey::read(path)?.public_hex(), false));
+    }
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let k = crate::crypto::SigningKey::generate();
+    crate::crypto::write_secret(path, hex::encode(k.key.to_bytes()).as_bytes())?;
+    Ok((k.public_hex(), true))
+}
+
+/// Builds the store of a target from its keys and the own CA.
+pub type Stores = Box<dyn Fn(&Target, &S3Keys, Option<&[u8]>) -> Result<Arc<dyn ObjectStore>> + Send + Sync>;
+
+/// The S3 store of a target.
+pub fn s3_stores() -> Stores {
+    Box::new(|t, keys, ca| Ok(Arc::new(crate::store::S3Store::with_keys(&t.s3, keys, ca)?) as Arc<dyn ObjectStore>))
+}
+
+/// Why the drone stops: the kernel refused its token or its account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stop(pub SourceError);
+
+/// Active alerts of the drone itself (configuration, targets not ready), with their outbox.
+#[derive(Debug, Default, serde::Serialize, Deserialize)]
+struct DroneAlerts {
+    active: BTreeMap<String, Alert>,
+    outbox: Vec<Queued>,
+}
+
+/// The drone in its deployment.
+pub struct Runner {
+    pub layout: Layout,
+    pub source: Arc<HttpSource>,
+    configs: Box<dyn ConfigSource>,
+    stores: Stores,
+    /// The running drone, if a configuration was applied.
+    pub drone: Option<crate::ship::Drone>,
+    /// The configuration in effect (targets that are not ready left out).
+    pub config: Option<Config>,
+    /// Targets of the configuration that are not ready, with the reason.
+    pub not_ready: BTreeMap<String, String>,
+    pub signing_public: String,
+    /// What the configuration in effect was built from (settings, keys, CA).
+    fingerprint: Option<String>,
+    next_config: Option<DateTime<Utc>>,
+    config_alert: Option<Alert>,
+    alerter: Alerter,
+    alerts: DroneAlerts,
+    stalled: u32,
+    waiting: bool,
+}
+
+/// The scope of the drone's own alerts that belong to no target.
+pub const DRONE_SCOPE: &str = "drone";
+
+impl Runner {
+    pub fn new(layout: Layout, source: Arc<HttpSource>, configs: Box<dyn ConfigSource>, stores: Stores) -> Result<Runner> {
+        std::fs::create_dir_all(layout.state_dir()).with_context(|| format!("cannot create {}", layout.state_dir().display()))?;
+        let (public, created) = ensure_signing_key(&layout.signing_key())?;
+        if created {
+            tracing::info!(public_key = %public, "signing key created; add its public key to trusted_heads_keys of watch, replicate and fetch");
+        } else {
+            tracing::info!(public_key = %public, "signing key");
+        }
+        let alerts = std::fs::read(alerts_path(&layout)).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+        Ok(Runner {
+            layout,
+            source,
+            configs,
+            stores,
+            drone: None,
+            config: None,
+            not_ready: BTreeMap::new(),
+            signing_public: public,
+            fingerprint: None,
+            next_config: None,
+            config_alert: None,
+            alerter: Alerter::new(None),
+            alerts,
+            stalled: 0,
+            waiting: false,
+        })
+    }
+
+    /// The active alerts of the drone itself.
+    pub fn alerts(&self) -> Vec<&Alert> {
+        self.alerts.active.values().collect()
+    }
+
+    pub fn has_alert(&self, id: &str) -> bool {
+        self.alerts.active.values().any(|a| a.id == id)
+    }
+
+    /// Events sent (or meant for the webhook) since start.
+    pub fn alert_log(&self) -> Vec<Value> {
+        self.alerter.log.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Read the configuration again at the next tick.
+    pub fn reload_config(&mut self) {
+        self.next_config = None;
+    }
+
+    /// One step: read the configuration when due, then one round. The pause until the next step.
+    pub async fn tick(&mut self, now: DateTime<Utc>) -> Result<Duration, Stop> {
+        if self.next_config.is_none_or(|t| now >= t) {
+            self.refresh(now).await?;
+        }
+        let until_config = self.next_config.map(|t| (t - now).to_std().unwrap_or_default()).unwrap_or(CONFIG_EVERY);
+        let pause = match (self.drone.as_mut(), self.config.as_ref()) {
+            (Some(d), Some(cfg)) => match d.round(now).await {
+                Ok(reps) => {
+                    for r in reps.iter().filter(|r| !r.errors.is_empty()) {
+                        tracing::error!(target = %r.target, "{}", r.errors.join("; "));
+                    }
+                    crate::ship::next_pause(&reps, cfg.poll(), &mut self.stalled)
+                }
+                Err(e) => match crate::source::unauthorized_in(&e) {
+                    Some(u) => {
+                        self.sync_alerts(now).await;
+                        return Err(Stop(u));
+                    }
+                    None => {
+                        tracing::error!("{e:#}");
+                        cfg.poll()
+                    }
+                },
+            },
+            _ if self.waiting => WAIT_SHORT,
+            _ => until_config,
+        };
+        self.sync_alerts(now).await;
+        if let Err(e) = self.write_status(now) {
+            tracing::warn!("status file: {e:#}");
+        }
+        Ok(pause.min(until_config).max(Duration::from_millis(1)))
+    }
+
+    /// Read the configuration and the secrets; apply them when they changed.
+    async fn refresh(&mut self, now: DateTime<Utc>) -> Result<(), Stop> {
+        self.next_config = Some(now + chrono::Duration::from_std(CONFIG_EVERY).unwrap_or_default());
+        match self.configs.load().await {
+            Ok(loaded) => {
+                self.waiting = false;
+                match self.apply(loaded) {
+                    Ok(()) => self.config_alert = None,
+                    Err(m) => self.config_alert = Some(self.config_invalid(now, m)),
+                }
+            }
+            Err(ConfigError::Unavailable(m)) => {
+                self.waiting = self.drone.is_none();
+                if self.waiting {
+                    // nothing to run yet: ask again soon
+                    self.next_config = Some(now + chrono::Duration::from_std(WAIT_SHORT).unwrap_or_default());
+                }
+                tracing::warn!("configuration not available: {m}");
+            }
+            Err(ConfigError::Invalid(m)) => {
+                self.waiting = false;
+                self.config_alert = Some(self.config_invalid(now, m));
+            }
+            Err(ConfigError::Refused(e)) => return Err(Stop(e)),
+        }
+        Ok(())
+    }
+
+    fn config_invalid(&self, _now: DateTime<Utc>, m: String) -> Alert {
+        let m = if self.drone.is_some() {
+            format!("{m}; the configuration in effect stays")
+        } else {
+            format!("{m}; nothing runs until a valid configuration comes")
+        };
+        tracing::warn!("backup.config_invalid: {m}");
+        // `since` is kept by the alerter while the alert stays
+        alert("backup.config_invalid", "warn", DRONE_SCOPE, None, Utc::now(), m)
+    }
+
+    /// Apply a configuration with the secrets of now. An error leaves the configuration in effect.
+    fn apply(&mut self, loaded: Loaded) -> Result<(), String> {
+        let mut cfg = loaded.config;
+        let ca = crate::config::read_ca(&self.layout.secret("ca-bundle"), false).map_err(|e| format!("the secret ca-bundle: {e:#}"))?;
+        cfg.ca_pem = ca;
+        match std::fs::read(self.layout.secret("webhook")) {
+            Ok(w) => {
+                let w = String::from_utf8(w).map_err(|_| "the secret webhook is not text".to_string())?;
+                let w = w.trim();
+                if !w.is_empty() {
+                    crate::config::check_drone_address(w, true).map_err(|e| format!("the secret webhook: {e:#}"))?;
+                    cfg.alerts.webhook = Some(w.to_string());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("the secret webhook: {e}")),
+        }
+        let creds = match std::fs::read(self.layout.secret("s3-credentials")) {
+            Ok(d) => parse_credentials(&d)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(format!("the secret s3-credentials: {e}")),
+        };
+        let mut keys = BTreeMap::new();
+        let mut not_ready = BTreeMap::new();
+        for t in cfg.shipping_targets() {
+            match target_keys(t, &creds, loaded.egress.as_deref()) {
+                Ok(k) => {
+                    keys.insert(t.name.clone(), k);
+                }
+                Err(why) => {
+                    not_ready.insert(t.name.clone(), why);
+                }
+            }
+        }
+        // a target that is not ready is left out, with the replicas filled from it
+        let gone: BTreeSet<String> = not_ready.keys().cloned().collect();
+        cfg.replicas.retain(|r| !gone.contains(&r.via));
+        let replicas: BTreeSet<String> = cfg.replicas.iter().map(|r| r.name.clone()).collect();
+        cfg.targets
+            .retain(|t| !gone.contains(&t.name) && (keys.contains_key(&t.name) || replicas.contains(&t.name)));
+        let fingerprint = {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(format!("{cfg:?}"));
+            for (n, k) in &keys {
+                h.update(format!("\0{n}\0{}\0{}", k.access_key, k.secret_key));
+            }
+            hex::encode(h.finalize())
+        };
+        self.not_ready = not_ready;
+        for (t, why) in &self.not_ready {
+            tracing::warn!(target = %t, "backup.target_not_ready: {why}");
+        }
+        if self.fingerprint.as_deref() == Some(fingerprint.as_str()) {
+            return Ok(());
+        }
+        // the old drone lets go of its targets (locks) before the new one takes them
+        self.drone = None;
+        self.config = None;
+        self.fingerprint = None;
+        let ca = cfg.ca_pem.clone();
+        let stores = &self.stores;
+        let built = crate::ship::Drone::new(&cfg, self.source.clone(), &|name| {
+            let t = cfg.target(name)?;
+            let k = keys.get(name).with_context(|| format!("no keys for target {name}"))?;
+            stores(t, k, ca.as_deref())
+        });
+        match built {
+            Ok(d) => {
+                tracing::info!(
+                    drone = %cfg.drone_name(),
+                    targets = ?d.shippers.iter().map(|s| s.name().to_string()).collect::<Vec<_>>(),
+                    "configuration applied"
+                );
+                self.alerter = Alerter::with_ca(cfg.alerts.webhook.clone(), cfg.ca_pem.as_deref());
+                self.drone = Some(d);
+                self.config = Some(cfg);
+                self.fingerprint = Some(fingerprint);
+                Ok(())
+            }
+            Err(e) => Err(format!("the configuration could not be applied: {e:#}")),
+        }
+    }
+
+    /// Raise and clear the drone's own alerts.
+    async fn sync_alerts(&mut self, now: DateTime<Utc>) {
+        let mut found: Vec<Alert> = vec![];
+        if self.layout.config_toml().exists() {
+            found.push(alert(
+                "backup.config_invalid",
+                "warn",
+                DRONE_SCOPE,
+                Some("config.toml"),
+                now,
+                format!(
+                    "{} is not read in the drone; the configuration comes from base:DroneConfig. Remove the file",
+                    self.layout.config_toml().display()
+                ),
+            ));
+        }
+        found.extend(self.config_alert.clone());
+        for (t, why) in &self.not_ready {
+            found.push(alert("backup.target_not_ready", "warn", t, None, now, why.clone()));
+        }
+        let mut scopes: BTreeSet<String> = self.alerts.active.values().map(|a| a.target.clone()).collect();
+        scopes.extend(found.iter().map(|a| a.target.clone()));
+        for scope in scopes {
+            let mine: Vec<Alert> = found.iter().filter(|a| a.target == scope).cloned().collect();
+            self.alerter.sync(&mut self.alerts.active, &scope, mine, &mut self.alerts.outbox, now).await;
+        }
+        if let Ok(d) = serde_json::to_vec_pretty(&self.alerts)
+            && let Err(e) = crate::state::write_atomic(&alerts_path(&self.layout), &d)
+        {
+            tracing::warn!("alerts of the drone: {e:#}");
+        }
+    }
+
+    /// The status file for `status`: name, signing key, targets, alerts of the drone.
+    fn write_status(&self, now: DateTime<Utc>) -> Result<()> {
+        let v = serde_json::json!({
+            "at": now,
+            "drone": self.config.as_ref().map(|c| c.drone_name()),
+            "instance": self.config.as_ref().map(|c| c.instance.clone()),
+            "profile": self.config.as_ref().map(|c| c.profile),
+            "mode": self.config.as_ref().map(|c| c.mode),
+            "signing_key": self.signing_public,
+            "targets": self.config.as_ref().map(|c| c.shipping_targets().map(|t| t.name.clone()).collect::<Vec<_>>()).unwrap_or_default(),
+            "not_ready": self.not_ready,
+            "alerts": self.alerts.active.values().collect::<Vec<_>>(),
+        });
+        crate::state::write_atomic(&self.layout.status_file(), &serde_json::to_vec_pretty(&v)?)
+    }
+}
+
+fn alerts_path(layout: &Layout) -> PathBuf {
+    layout.state_dir().join("drone-alerts.json")
+}
+
+/// After a refused token: whether a token is there again. The refused token is let go (the one
+/// before it, if any, is used again); the file is read after 1, 2, 4 and 8 s, then every 15 s,
+/// 120 s together.
+pub async fn wait_for_token<S, F>(source: &HttpSource, sleep: &mut S) -> bool
+where
+    S: FnMut(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    source.refuse_current();
+    if source.has_token() {
+        tracing::warn!("the kernel refused the token; the previous token is used again");
+        return true;
+    }
+    tracing::warn!("the kernel refused the token; waiting up to 120 s for a new token file");
+    for s in TOKEN_WAIT {
+        sleep(Duration::from_secs(s)).await;
+        if source.reload() == Reload::Taken {
+            tracing::info!("new token taken from the file");
+            return true;
+        }
+    }
+    false
+}
+
+/// The exit code for a stop: 4 when the token was refused and no new one came, 3 when the
+/// account was refused.
+pub fn exit_code(e: &SourceError) -> i32 {
+    if e.token_refused() { EXIT_TOKEN_REFUSED } else { EXIT_AUTH_REFUSED }
+}
+
+/// Steps of the drone until `until` (if given; `None` then) or until it must end: the exit code.
+pub async fn run<C, S, F>(r: &mut Runner, mut clock: C, mut sleep: S, until: Option<DateTime<Utc>>) -> Option<i32>
+where
+    C: FnMut() -> DateTime<Utc>,
+    S: FnMut(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    loop {
+        let now = clock();
+        if until.is_some_and(|u| now >= u) {
+            return None;
+        }
+        match r.tick(now).await {
+            Ok(p) => sleep(p).await,
+            Err(Stop(e)) if e.token_refused() => {
+                tracing::error!("{e}");
+                if !wait_for_token(&r.source, &mut sleep).await {
+                    tracing::error!("no new token within 120 s; ending (exit 4)");
+                    return Some(EXIT_TOKEN_REFUSED);
+                }
+            }
+            Err(Stop(e)) => {
+                tracing::error!("{e}; the account is refused, ending (exit 3)");
+                return Some(EXIT_AUTH_REFUSED);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_never_show_their_values() {
+        let c = parse_credentials(br#"{"inhouse":{"access_key":"AK1","secret_key":"SK1"}}"#).unwrap();
+        assert!(!format!("{c:?}").contains("SK1") && !format!("{c:?}").contains("AK1"));
+        let e = parse_credentials(br#"{"inhouse":{"access_key":"AK1","secret_key":"SK1","extra":"XSECRETX"}}"#).unwrap_err();
+        assert!(!e.contains("XSECRETX") && !e.contains("SK1"), "{e}");
+        let e = parse_credentials(br#"{"inhouse":"SK1"}"#).unwrap_err();
+        assert!(!e.contains("SK1"), "{e}");
+        assert!(parse_credentials(b"  \n").unwrap().is_empty());
+    }
+}

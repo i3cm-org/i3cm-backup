@@ -396,10 +396,7 @@ async fn refused_account_and_empty_scope_and_bad_token() {
     // the token is refused and the file holds no other
     *w.k.token.lock().unwrap() = "other".into();
     let e = w.d().round(later(180)).await.unwrap_err();
-    assert!(
-        e.chain()
-            .any(|c| matches!(c.downcast_ref::<source::SourceError>(), Some(source::SourceError::Unauthorized)))
-    );
+    assert!(source::unauthorized_in(&e).is_some_and(|u| u.token_refused()));
     // a new token in the file is read at once
     std::fs::write(w.dir.path().join("token"), "other").unwrap();
     assert!(w.d().round(later(240)).await.is_ok());
@@ -429,13 +426,10 @@ async fn refusals_of_changes_alone() {
     // the token is refused at the changes, also after reading the file again: the drone ends,
     // what it wrote before is kept
     w.k.put_object(&a, "z", None);
-    w.k.faults().refuse = Some((401, "auth.token_invalid".into()));
+    w.k.faults().refuse = Some((401, "auth.invalid_token".into()));
     w.k.faults().refuse_changes = 2;
     let e = w.d().round(later(240)).await.unwrap_err();
-    assert!(
-        e.chain()
-            .any(|c| matches!(c.downcast_ref::<source::SourceError>(), Some(source::SourceError::Unauthorized)))
-    );
+    assert!(source::unauthorized_in(&e).is_some_and(|u| u.token_refused()));
     w.round(later(300)).await;
     assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0));
 }

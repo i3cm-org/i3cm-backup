@@ -1819,6 +1819,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-s3",
+ "aws-smithy-http-client",
  "aws-smithy-types",
  "axum",
  "base64 0.22.1",
