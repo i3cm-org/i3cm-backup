@@ -40,6 +40,11 @@ struct RunArgs {
     /// way to the kernel is the relay inside its deployment.
     #[arg(long, env = "I3CM_SHIPPER_INSECURE_HTTP")]
     insecure_http: bool,
+    /// After a stop signal, the longest the current round may go on (e.g. `20s`): then it is cut
+    /// off and the program ends with exit 0 (the state survives that like a crash). Keep it below
+    /// the time the deployment waits before it kills the container (30 s).
+    #[arg(long, env = "I3CM_SHIPPER_STOP_GRACE", default_value = "20s")]
+    stop_grace: String,
     /// The drone's volume.
     #[arg(long, env = "I3CM_SHIPPER_DATA_DIR", default_value = "/data", hide = true)]
     data_dir: PathBuf,
@@ -258,9 +263,15 @@ fn drone_with(cfg: &Config, kernel: &Kernel) -> Result<(ship::Drone, Arc<HttpSou
     Ok((ship::Drone::new(cfg, source, &|name| store_of(cfg, name))?, http))
 }
 
+/// How much longer than the grace a round that does not even give way to the cut-off (a step that
+/// blocks its thread) may take before the process ends regardless.
+const HARD_STOP_AFTER_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A flag raised by `SIGTERM` or `SIGINT`: the drone is PID 1 of its container and ends at the
-/// next safe point (between two rounds) with exit 0.
-fn stop_signal() -> Result<tokio::sync::watch::Receiver<bool>> {
+/// next safe point (between two rounds) with exit 0. A round still running `grace` after the
+/// signal is cut off ([`deploy::within_grace`]); should even that not come through, the process
+/// ends with exit 0 a few seconds later all the same (the state survives it like a crash).
+fn stop_signal(grace: std::time::Duration) -> Result<tokio::sync::watch::Receiver<bool>> {
     use tokio::signal::unix::{SignalKind, signal};
     let (tx, rx) = tokio::sync::watch::channel(false);
     let mut term = signal(SignalKind::terminate())?;
@@ -270,8 +281,15 @@ fn stop_signal() -> Result<tokio::sync::watch::Receiver<bool>> {
             _ = term.recv() => {}
             _ = int.recv() => {}
         }
-        tracing::info!("stop signal: ending after the current step");
+        tracing::info!("stop signal: ending after the current step, at most {} s from now", grace.as_secs_f64());
         let _ = tx.send(true);
+        std::thread::spawn(move || {
+            std::thread::sleep(grace + HARD_STOP_AFTER_GRACE);
+            tracing::warn!("the round could not be cut off in time; ending at once (exit 0)");
+            std::process::exit(0);
+        });
+        // the sender stays: a closed channel would end every pause at once
+        std::future::pending::<()>().await;
     });
     Ok(rx)
 }
@@ -293,7 +311,14 @@ fn sleep_or_stop(stop: &tokio::sync::watch::Receiver<bool>) -> impl FnMut(std::t
 /// `run`: by hand with `--config`, else as a drone in its deployment. A stop signal ends it at the
 /// next safe point (exit 0); a refused token or account ends the process (exit 4 or 3).
 async fn run(a: RunArgs) -> Result<()> {
-    let stop = stop_signal()?;
+    let grace = config::parse_duration(&a.stop_grace).context("--stop-grace")?;
+    if grace + HARD_STOP_AFTER_GRACE > std::time::Duration::from_secs(30) {
+        tracing::warn!(
+            "--stop-grace {} s: with the 5 s after it this is above the 30 s a deployment waits before it kills the container; keep it at 25 s or below",
+            grace.as_secs_f64()
+        );
+    }
+    let stop = stop_signal(grace)?;
     let stopped = {
         let stop = stop.clone();
         move || *stop.borrow()
@@ -313,7 +338,9 @@ async fn run(a: RunArgs) -> Result<()> {
         });
         tracing::info!("running as a drone: configuration from the kernel, data in {}", layout.data_dir.display());
         let mut r = deploy::Runner::new(layout, source, configs, deploy::s3_stores())?;
-        let code = deploy::run(&mut r, chrono::Utc::now, sleep_or_stop(&stop), None, &stopped).await;
+        let code = deploy::within_grace(deploy::run(&mut r, chrono::Utc::now, sleep_or_stop(&stop), None, &stopped), stop.clone(), grace)
+            .await
+            .unwrap_or(Some(0));
         // the targets are let go (their locks) before the process ends
         drop(r);
         if let Some(code) = code.filter(|c| *c != 0) {
@@ -332,28 +359,34 @@ async fn run(a: RunArgs) -> Result<()> {
         insecure_http: a.insecure_http,
     };
     let (mut d, source) = drone_with(&cfg, &kernel)?;
-    loop {
-        match ship::run_rounds(&mut d, cfg.poll(), chrono::Utc::now, sleep_or_stop(&stop), None, &stopped).await {
-            Err(e) => match source::unauthorized_in(&e) {
-                Some(u) if u.token_refused() => {
-                    tracing::error!("{e:#}");
-                    if !deploy::wait_for_token(&source, &mut sleep_or_stop(&stop), &stopped).await {
-                        if stopped() {
-                            return Ok(());
+    let rounds = async {
+        loop {
+            match ship::run_rounds(&mut d, cfg.poll(), chrono::Utc::now, sleep_or_stop(&stop), None, &stopped).await {
+                Err(e) => match source::unauthorized_in(&e) {
+                    Some(u) if u.token_refused() => {
+                        tracing::error!("{e:#}");
+                        if !deploy::wait_for_token(&source, &mut sleep_or_stop(&stop), &stopped).await {
+                            if stopped() {
+                                return Ok(());
+                            }
+                            tracing::error!("no new token within 120 s; ending (exit 4)");
+                            std::process::exit(deploy::EXIT_TOKEN_REFUSED);
                         }
-                        tracing::error!("no new token within 120 s; ending (exit 4)");
-                        std::process::exit(deploy::EXIT_TOKEN_REFUSED);
                     }
-                }
-                Some(_) => {
-                    tracing::error!("{e:#}; the account is refused, ending (exit 3)");
-                    std::process::exit(deploy::EXIT_AUTH_REFUSED);
-                }
-                None => return Err(e),
-            },
-            Ok(()) => return Ok(()),
+                    Some(_) => {
+                        tracing::error!("{e:#}; the account is refused, ending (exit 3)");
+                        std::process::exit(deploy::EXIT_AUTH_REFUSED);
+                    }
+                    None => return Err(e),
+                },
+                Ok(()) => return Ok(()),
+            }
         }
-    }
+    };
+    let out = deploy::within_grace(rounds, stop.clone(), grace).await.unwrap_or(Ok(()));
+    // the targets are let go (their locks) before the process ends
+    drop(d);
+    out
 }
 
 /// A copier from a target to a replica, with its process lock.

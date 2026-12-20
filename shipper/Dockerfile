@@ -21,7 +21,8 @@
 #   secret ca-bundle and is added to them.
 #
 # The program is PID 1 of its container: SIGTERM and SIGINT end it at the next safe point (between
-# two rounds) with exit 0. The image sets no ENTRYPOINT, so the fixed command of the deployment runs as it is given.
+# two rounds) with exit 0; a round still running 20 s after the signal (--stop-grace) is cut off.
+# The image sets no ENTRYPOINT, so the fixed command of the deployment runs as it is given.
 # By hand: `podman run ... i3cm-shipper /i3cm/i3cm-drone run --config /etc/i3cm-shipper.toml ...`.
 #
 # Each platform is built natively (or under emulation): the build stage runs on the target

@@ -12,7 +12,7 @@ sets up and what the drone expects in its container. The configuration itself is
 | Image | `i3cm-shipper`, built from [`shipper/Dockerfile`](../../shipper/Dockerfile): one static program at `/i3cm/i3cm-drone`, the CA roots, nothing else (no shell) |
 | User, file system | UID 10001, read-only root file system; the program writes only below `/data` and nothing to `/tmp` |
 | Command | fixed by the deployment: `/i3cm/i3cm-drone --server http://kern:8480 --token-file /run/secrets/token`. Without a command the program runs `run`; without `--config` it runs as a drone. Plain `http://` is taken only for the relay `kern` (or the loopback); any other kernel address must be `https://` |
-| End | the program is PID 1: `SIGTERM` (or `SIGINT`) ends it after the step in progress, with exit 0; the targets are let go. Entries collected but not yet written are read again from the kernel at the next start |
+| End | the program is PID 1: `SIGTERM` (or `SIGINT`) ends it after the step in progress, with exit 0; the targets are let go. A step still running 20 s after the signal (`--stop-grace`, `I3CM_SHIPPER_STOP_GRACE`) is cut off where it waits, with a warning in the log, and the program ends with exit 0 all the same, within the 30 s the deployment waits before it kills the container. Cutting off is safe: the state is left as after a crash, and it is made to survive crashes. Entries collected but not yet written are read again from the kernel at the next start |
 | Manifest of the kind | [`shipper/drone-manifest.json`](../../shipper/drone-manifest.json) |
 
 The manifest asks for:
@@ -53,7 +53,11 @@ The manifest asks for:
 
 The drone reads its configuration every minute; a target whose keys are missing or do not match
 raises `backup.target_not_ready` and the others run. A configuration that is refused keeps the
-one in effect and raises `backup.config_invalid`.
+one in effect and raises `backup.config_invalid`. A configuration that passes every check but
+cannot be built (a target whose lock another process holds, a key directory that cannot be read)
+is not tried again at every reading: only when the settings or the secrets change, otherwise
+after 5 minutes, then 10, 20, 40 and at most every 60 minutes. The alert stays meanwhile and
+names the time of the next try.
 
 ## The token
 

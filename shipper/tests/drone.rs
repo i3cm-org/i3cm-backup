@@ -559,6 +559,52 @@ async fn stop_signal_ends_between_rounds_with_exit_0() {
 }
 
 #[tokio::test]
+async fn a_round_that_hangs_on_the_kernel_is_cut_off_after_the_grace() {
+    let mut d = Dep::new(&["inhouse"]).await;
+    let a = d.k.add_tenant("acme");
+    d.k.put_object(&a, "x", None);
+    d.tick(later(60)).await;
+    assert_eq!(d.shipped("inhouse", &a), 1);
+    // the kernel stops answering in the middle of the work; the stop signal comes meanwhile
+    d.k.put_object(&a, "y", None);
+    d.k.faults().hang = true;
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let stopped = {
+        let rx = rx.clone();
+        move || *rx.borrow()
+    };
+    let asked = d.k.counters().backup_requests();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let _ = tx.send(true);
+        std::future::pending::<()>().await;
+    });
+    let t = std::time::Instant::now();
+    let t0 = later(61);
+    let r = d.r.as_mut().unwrap();
+    let out = deploy::within_grace(deploy::run(r, move || t0, tokio::time::sleep, None, &stopped), rx, std::time::Duration::from_millis(500)).await;
+    let took = t.elapsed();
+    assert!(out.is_none(), "cut off, not ended by itself: {out:?}");
+    assert!(d.k.counters().backup_requests() > asked, "the round was waiting on the kernel");
+    assert!(
+        took >= std::time::Duration::from_millis(700) && took < std::time::Duration::from_secs(5),
+        "signal after 0.3 s, then 0.5 s grace: {took:?}"
+    );
+    // dropping the runner lets go of the target's lock at once
+    d.r = None;
+    let lock = d.layout.state_dir().join(format!("t-{}.lock", i3cm_shipper::keys::target_hash("inhouse")));
+    let f = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
+    f.try_lock().expect("the lock is free after the cut-off");
+    drop(f);
+    // the state is whole: a new drone goes on from what was confirmed
+    d.k.faults().hang = false;
+    d.start();
+    d.tick(later(180)).await;
+    assert_eq!(d.targets(), vec!["inhouse"]);
+    assert_eq!(d.shipped("inhouse", &a), 2);
+}
+
+#[tokio::test]
 async fn a_configuration_the_drone_cannot_build_keeps_the_running_one() {
     let mut d = Dep::new(&["inhouse"]).await;
     let a = d.k.add_tenant("acme");
@@ -586,9 +632,61 @@ async fn a_configuration_the_drone_cannot_build_keeps_the_running_one() {
     assert_eq!(d.targets(), vec!["inhouse"]);
     assert_eq!(d.shipped("inhouse", &a), 2, "the drone in effect goes on");
     assert_eq!(d.r().config.as_ref().unwrap().targets.len(), 1);
-    // the lock is free again: the new configuration is taken
-    drop(held);
+    assert!(detail.contains("tried again not before"), "{detail}");
+    // the same configuration is not built again at the next readings: the drone in effect keeps
+    // its targets and goes on, the alert stays
+    let builds = d.built.lock().unwrap().len();
+    d.k.put_object(&a, "z", None);
     d.tick(later(243)).await;
+    assert_eq!(d.built.lock().unwrap().len(), builds, "no teardown and rebuild every minute");
+    assert!(d.drone_alert("backup.config_invalid", "drone"));
+    assert_eq!(d.shipped("inhouse", &a), 3);
+    // the lock is free again; the configuration is tried again when its time comes (5 minutes)
+    drop(held);
+    d.tick(later(304)).await;
+    assert_eq!(d.built.lock().unwrap().len(), builds);
+    assert_eq!(d.targets(), vec!["inhouse"]);
+    d.tick(later(182 + 301)).await;
+    assert_eq!(d.targets(), vec!["inhouse", "offsite"]);
+    assert!(!d.drone_alert("backup.config_invalid", "drone"));
+}
+
+#[tokio::test]
+async fn a_changed_configuration_is_tried_at_once_and_the_failed_one_waits_longer() {
+    let mut d = Dep::new(&["inhouse"]).await;
+    let a = d.k.add_tenant("acme");
+    d.k.put_object(&a, "x", None);
+    d.tick(later(60)).await;
+    d.secret("s3-credentials", creds(&["inhouse", "offsite"]));
+    d.k.set_drone("backup-1", settings(&["inhouse", "offsite"]));
+    let lock = d.layout.state_dir().join(format!("t-{}.lock", i3cm_shipper::keys::target_hash("offsite")));
+    let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock).unwrap();
+    held.try_lock().unwrap();
+    d.tick(later(121)).await;
+    let builds = d.built.lock().unwrap().len();
+    // the settings change: tried at once (it still fails: the lock is held)
+    let mut s = settings(&["inhouse", "offsite"]);
+    s["poll_interval"] = json!("30s");
+    d.k.set_drone("backup-1", s.clone());
+    d.tick(later(182)).await;
+    assert!(d.built.lock().unwrap().len() > builds, "a changed configuration is tried at once");
+    assert!(d.drone_alert("backup.config_invalid", "drone"));
+    assert_eq!(d.targets(), vec!["inhouse"]);
+    // a second failure of the same configuration: tried again after 5 minutes, then after 10
+    let builds = d.built.lock().unwrap().len();
+    d.tick(later(182 + 301)).await;
+    let after_second = d.built.lock().unwrap().len();
+    assert!(after_second > builds, "tried again after 5 minutes");
+    d.tick(later(182 + 301 + 301)).await;
+    assert_eq!(d.built.lock().unwrap().len(), after_second, "the next wait is 10 minutes");
+    let detail = d.r().alerts().iter().find(|a| a.id == "backup.config_invalid").unwrap().detail.clone();
+    assert!(detail.contains("locked") && detail.contains("stays"), "{detail}");
+    // a change of the secrets counts as well: the lock is free, the new keys are taken at once
+    drop(held);
+    let mut c: Value = serde_json::from_str(&creds(&["inhouse", "offsite"])).unwrap();
+    c["offsite"]["secret_key"] = json!("SK-offsite-new");
+    d.secret("s3-credentials", c.to_string());
+    d.tick(later(182 + 301 + 362)).await;
     assert_eq!(d.targets(), vec!["inhouse", "offsite"]);
     assert!(!d.drone_alert("backup.config_invalid", "drone"));
 }

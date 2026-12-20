@@ -284,14 +284,24 @@ Started with `--token-file` and without `--config` (the fixed command of a deplo
 - **Kernel address:** plain `http://` only to `kern` (the relay of the deployment) or the
   loopback; otherwise `https://` as by hand.
 - **End:** `SIGTERM` or `SIGINT` end the drone (and `run` by hand) after the step in progress,
-  with exit 0.
+  with exit 0. A step still running after `--stop-grace` (default `20s`, also
+  `I3CM_SHIPPER_STOP_GRACE`) is cut off where it waits, with a warning, and the program ends with
+  exit 0; should the step not even give way to that, the process ends 5 s later regardless. Keep
+  the grace at 25 s or below (the deployment kills the container after 30 s; above it the drone
+  warns at its start). A second signal changes nothing: by hand, Ctrl-C ends the program within
+  the grace too. The
+  state survives this as it survives a crash (state files replaced atomically, nothing
+  unconfirmed counted as written, uploads left open aborted later).
 - **Memory:** one line of `changes` is at most `buffer_budget / 2`, in the drone at most 16 MiB.
 - **Refused configuration:** settings that cannot be read or are not allowed, or secrets that are
   not what they should be, change nothing in running operation and raise
   `backup.config_invalid`; at the start nothing runs until a valid configuration comes. A
   `/data/config.toml` is not read; while it lies there, `backup.config_invalid` says so.
 - **Changes** of the settings or the secrets take effect at the next reading: the drone lets go of
-  its targets and takes them again; collected entries not yet written are read again.
+  its targets and takes them again; collected entries not yet written are read again. A
+  configuration that cannot be built (the one in effect is then built again) is tried again only
+  when settings or secrets change, or after 5, 10, 20, 40 and then every 60 minutes;
+  `backup.config_invalid` stays meanwhile.
 - **Volume:** only `/data` is written. The signing key is created at the first start; its public
   part is logged (`signing key created`) and shown by `status`. `/data/state/drone.json` holds the
   drone's name, signing key, targets, targets not ready and its own alerts.
@@ -418,11 +428,23 @@ plain text of the tenants: `fetch` creates its directories with mode 0700 and it
   and `shipper/contents.ndjson`.
 - **`verify-export`** reads every file line by line and checks what the restore checks on the
   directory alone; it cannot check the tables, columns and modules of the instance restored into.
-- **The restore's exit codes** (kernel): 0 restored; 1 a tenant failed; 8 restored, but contents
-  were missing in the directory and are lost (`content.lost`); 9 the `--report` file could not
-  be written.
+- **The restore's exit codes** (kernel): 0 restored; 3 every tenant that failed was refused
+  because the instance holds its id or name already (`restore.tenant_exists`; kernels before
+  0.12.10 exit 1 here); 1 a tenant failed otherwise (also mixed with `restore.tenant_exists`); 8
+  restored, but contents were missing in the directory and are lost (`content.lost`); 9 the
+  `--report` file could not be written. The others are restored in any case; the report names
+  each tenant with its result.
 
 ## 10. Limits
+
+**Known limits**
+
+- **Only MinIO is tested as a store.** AWS S3 and other S3-compatible stores are untested: how
+  they keep and report checksums of parts, how they name a record in parts (ETag, composite
+  checksum), how strictly Object Lock refuses deletes and overwrites, and how
+  `GetObjectAttributes` lists the parts of a record may differ. Before relying on another store,
+  run `init-bucket`, `probe-lock` and one round with a record in parts against it (the drone's
+  start check writes such a probe) and fetch it back.
 
 - `fetch` holds per tenant the content versions open at the end and the objects redacted or
   purged, and per set the listing of its contents (from the manifests); rows and contents are
@@ -448,12 +470,12 @@ and `kms:GenerateDataKey` are needed as well.
 | `fetch`, `watch`, `sets`, `set-key` | `s3:GetObject`, `s3:ListBucket` |
 | `retire-set` | `s3:ListBucketVersions`, `s3:DeleteObjectVersion` (and `s3:GetObject`, `s3:ListBucket`) |
 | `probe-lock` | the drone's, plus `s3:DeleteObject` and `s3:DeleteObjectVersion`: the probe checks that the store refuses the delete, so it needs credentials that could delete |
-| `init-bucket` | `s3:CreateBucket` with Object Lock |
+| `init-bucket` | `s3:CreateBucket` with Object Lock; on AWS also `s3:PutBucketObjectLockConfiguration` and `s3:PutBucketVersioning` (creating a bucket with Object Lock sets both), and `s3:GetBucketObjectLockConfiguration` for the check after creating it |
 
 The drone never deletes. A record in parts is confirmed after writing by reading its parts
 (GetObjectAttributes, page by page); a store that does not keep a SHA-256 per part cannot hold
-records in parts, and the drone says so at its start check. Tested against MinIO; AWS S3 and
-other stores are not tested yet.
+records in parts, and the drone says so at its start check. Tested against MinIO only; see
+[§10](#10-limits).
 
 **State files** below `state_dir` (one volume with `keys_dir`; neither holds plaintext of
 tenants): `t-<target>.json` (position, anchors and pending contents per chain),
