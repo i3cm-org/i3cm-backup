@@ -12,7 +12,7 @@ account with read access to the backup routes; its token is read from a file.
 ## 1. What it does
 
 - **Reads** `GET /v1/backup/tenants` once per round and, per target and tenant,
-  `GET /v1/backup/changes/<tenant>?after=<n>&max_rows=<m>` (NDJSON: one head line per
+  `GET /v1/backup/tenants/<tenant>/changes?after=<n>&maxRows=<m>` (NDJSON: one head line per
   transaction, its rows, an end line). Contents come from the link a content row carries.
 - **Keeps its own position per target and tenant.** A target that fails does not hold up any
   other target; a tenant that fails does not hold up any other tenant.
