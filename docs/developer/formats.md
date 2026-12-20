@@ -1,6 +1,6 @@
 # Formats: what lies on a target, and the exchange format
 
-The full key-by-key description is [shipper/README.md §5](../../shipper/README.md#5-what-lies-on-a-target).
+The full key-by-key description is [shipper/README.md §7](../../shipper/README.md#7-what-lies-on-a-target).
 This page gives the model behind it.
 
 ## A target

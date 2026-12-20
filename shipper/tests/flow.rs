@@ -1805,7 +1805,7 @@ async fn run_for(w: &mut World, start: DateTime<Utc>, secs: i64) -> u32 {
             async {}
         }
     };
-    ship::run_rounds(w.d(), std::time::Duration::from_secs(10), clock, sleep, Some(start + Duration::seconds(secs)))
+    ship::run_rounds(w.d(), std::time::Duration::from_secs(10), clock, sleep, Some(start + Duration::seconds(secs)), &|| false)
         .await
         .unwrap();
     w.k.counters().changes - before

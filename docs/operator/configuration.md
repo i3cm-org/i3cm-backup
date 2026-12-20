@@ -53,7 +53,9 @@ drone accounts). What differs from the file:
 
 **A configuration that is refused changes nothing.** When the settings cannot be read or are not
 allowed (an unknown key, a fixed place, an address against the rules, a secret that is not what
-it should be), the drone keeps running with the configuration in effect and raises
+it should be, the drone's own signing key among `trusted_ack_keys`, `signing_key_file` of a
+replica), or the drone cannot be built with it (for example a target another process holds),
+the drone keeps running with the configuration in effect and raises
 `backup.config_invalid` with the reason; at the start it runs nothing until a valid one comes.
 The alert ends with the next valid configuration. A file `/data/config.toml` is not read in the
 drone; while it is there, `backup.config_invalid` says so.
@@ -70,11 +72,13 @@ The deployment does not start without its secrets; each may hold nothing where n
 |---|---|
 | `s3-credentials` | a JSON object: `{"<target>": {"access_key": "…", "secret_key": "…", "endpoint": "…", "bucket": "…"}, …}`. `endpoint` and `bucket` are optional for instance targets and required for tenant targets; when they are given, the drone uses the target only if they match its `s3.endpoint` and `s3.bucket` |
 | `ca-bundle` | PEM certificates of an own CA, trusted for the targets and the webhook beside the roots of the image; empty: no own CA |
-| `webhook` | the address for alerts when it carries a token (the kernel refuses such a value in the settings); empty: the webhook of the settings, if any |
+| `webhook` | the address for alerts when it carries a token (the kernel refuses such a value in the settings); empty: the webhook of the settings, if any. Read also while no valid configuration runs, so `backup.config_invalid` reaches it. The address is never shown, also not in an error |
 
-A target without its entry in `s3-credentials`, with an entry that does not match, or whose
-host is not among the drone's egress names (when the kernel names them) is **not ready**: it
-raises `backup.target_not_ready` with the reason and is left out; the other targets run. A
+A target without its entry in `s3-credentials`, or with an entry that does not match, is **not
+ready**: it raises `backup.target_not_ready` with the reason and is left out; the other targets
+run. A host of a target or of the webhook that is not among the egress names the kernel lists
+for the drone (`egressHosts`, the names asked for) gives a warning in the log and in `status`;
+the drone cannot see whether a name was approved, so the target still runs. A
 replica filled from it is left out with it. Once the entry is there, the target runs from the
 next reading of the configuration. The values of the secrets are never logged or shown; an
 error about `s3-credentials` names line and column only.

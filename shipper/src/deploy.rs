@@ -33,6 +33,10 @@ use std::time::Duration;
 pub const CONFIG_EVERY: Duration = Duration::from_secs(60);
 /// Pause while there is no token or no configuration yet.
 pub const WAIT_SHORT: Duration = Duration::from_secs(5);
+/// The most bytes of one line of `changes` in the drone (half of `buffer_budget`, at most this):
+/// a line is held a few times over while it is parsed, beside the collected entries, within the
+/// memory of a drone of size M.
+pub const DRONE_LINE_MAX: u64 = 16 << 20;
 /// Pauses while a refused token waits for a new token file: 120 s together.
 pub const TOKEN_WAIT: [u64; 11] = [1, 2, 4, 8, 15, 15, 15, 15, 15, 15, 15];
 
@@ -117,7 +121,7 @@ fn same_endpoint(a: &str, b: &str) -> bool {
 }
 
 /// Why a target cannot run with these credentials, or its keys.
-pub fn target_keys(t: &Target, creds: &BTreeMap<String, S3Secret>, egress: Option<&[String]>) -> Result<S3Keys, String> {
+pub fn target_keys(t: &Target, creds: &BTreeMap<String, S3Secret>) -> Result<S3Keys, String> {
     let c = creds.get(&t.name).ok_or_else(|| "no entry in the secret s3-credentials".to_string())?;
     if c.access_key.is_empty() || c.secret_key.is_empty() {
         return Err("its entry in the secret s3-credentials has an empty key".into());
@@ -133,19 +137,64 @@ pub fn target_keys(t: &Target, creds: &BTreeMap<String, S3Secret>, egress: Optio
         None if tenant => return Err("a tenant target needs endpoint and bucket in its entry of the secret s3-credentials".into()),
         _ => {}
     }
-    if let Some(hosts) = egress {
-        let host = reqwest::Url::parse(&t.s3.endpoint)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-            .unwrap_or_default();
-        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
-            return Err(format!("its host {host} is not among the egress names of the drone"));
-        }
-    }
     Ok(S3Keys {
         access_key: c.access_key.clone(),
         secret_key: c.secret_key.clone(),
     })
+}
+
+/// A host name as an egress name lists it: lower case, without `https://`, port 443, path or a
+/// dot at the end.
+pub fn norm_host(h: &str) -> String {
+    let h = h.trim().to_ascii_lowercase();
+    let h = h.strip_prefix("https://").unwrap_or(&h);
+    let h = h.split('/').next().unwrap_or_default();
+    let h = h.strip_suffix(":443").unwrap_or(h);
+    h.trim_end_matches('.').to_string()
+}
+
+fn host_of(url: &str) -> Option<String> {
+    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(norm_host))
+}
+
+/// The most names on the way out the kind of drone asks for (`egressDynamic`).
+pub const EGRESS_MAX: usize = 8;
+
+/// Warnings about the way out (never errors: the drone does not see which names were approved):
+/// more hosts than the deployment may name, and, when the kernel lists the names asked for
+/// (`egressHosts`), hosts of targets or of the webhook that are not among them.
+pub fn egress_warnings(cfg: &Config, egress: Option<&[String]>) -> Vec<String> {
+    let mut hosts: Vec<(String, String)> = cfg
+        .shipping_targets()
+        .filter_map(|t| host_of(&t.s3.endpoint).map(|h| (format!("target {}", t.name), h)))
+        .collect();
+    if let Some(h) = cfg.alerts.webhook.as_deref().and_then(host_of) {
+        hosts.push(("the webhook".into(), h));
+    }
+    let mut out = vec![];
+    let distinct: BTreeSet<&str> = hosts.iter().map(|(_, h)| h.as_str()).collect();
+    if distinct.len() > EGRESS_MAX {
+        out.push(format!("{} hosts on the way out; a deployment may name at most {EGRESS_MAX}", distinct.len()));
+    }
+    if let Some(list) = egress {
+        let names: BTreeSet<String> = list.iter().map(|h| norm_host(h)).collect();
+        for (what, h) in &hosts {
+            if !names.contains(h) {
+                out.push(format!(
+                    "{what}: host {h} is not among the egress names of the deployment; it cannot be reached until it is named and approved"
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Whether the drone may speak plain `http://` to the kernel at `server`: only to the relay of its
+/// deployment (`kern`) or on the loopback.
+pub fn plain_http_allowed(server: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(server) else { return false };
+    let host = u.host_str().unwrap_or_default().trim_matches(|c| c == '[' || c == ']');
+    u.scheme() == "http" && (host == "kern" || host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
 /// A configuration as a [`ConfigSource`] gives it.
@@ -267,7 +316,12 @@ pub struct Runner {
     /// Targets of the configuration that are not ready, with the reason.
     pub not_ready: BTreeMap<String, String>,
     pub signing_public: String,
-    /// What the configuration in effect was built from (settings, keys, CA).
+    /// Warnings about the way out ([`egress_warnings`]).
+    pub warnings: Vec<String>,
+    /// The keys of the targets in effect.
+    keys: BTreeMap<String, S3Keys>,
+    /// What the configuration in effect was built from (settings, keys, CA). Hashed only: the
+    /// configuration may hold a webhook address with a token and is never printed.
     fingerprint: Option<String>,
     next_config: Option<DateTime<Utc>>,
     config_alert: Option<Alert>,
@@ -299,6 +353,8 @@ impl Runner {
             config: None,
             not_ready: BTreeMap::new(),
             signing_public: public,
+            warnings: vec![],
+            keys: BTreeMap::new(),
             fingerprint: None,
             next_config: None,
             config_alert: None,
@@ -321,6 +377,11 @@ impl Runner {
     /// Events sent (or meant for the webhook) since start.
     pub fn alert_log(&self) -> Vec<Value> {
         self.alerter.log.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The webhook alerts go to now (never to be shown: it may carry a token).
+    pub fn webhook(&self) -> Option<&str> {
+        self.alerter.webhook()
     }
 
     /// Read the configuration again at the next tick.
@@ -388,7 +449,45 @@ impl Runner {
             }
             Err(ConfigError::Refused(e)) => return Err(Stop(e)),
         }
+        if self.drone.is_none() {
+            // no configuration in effect: alerts still go to the webhook of the secret
+            if let Ok((ca, Some(w))) = self.secret_ca_webhook()
+                && self.alerter.webhook() != Some(w.as_str())
+            {
+                self.alerter = Alerter::with_ca(Some(w), ca.as_deref());
+            }
+        }
         Ok(())
+    }
+
+    /// The secrets `ca-bundle` and `webhook`, checked.
+    fn secret_ca_webhook(&self) -> Result<(Option<Vec<u8>>, Option<String>), String> {
+        let ca = crate::config::read_ca(&self.layout.secret("ca-bundle"), false).map_err(|e| format!("the secret ca-bundle: {e:#}"))?;
+        let webhook = match std::fs::read(self.layout.secret("webhook")) {
+            Ok(w) => {
+                let w = String::from_utf8(w).map_err(|_| "the secret webhook is not text".to_string())?;
+                let w = w.trim();
+                if w.is_empty() {
+                    None
+                } else {
+                    crate::config::check_drone_address(w, true).map_err(|e| format!("the secret webhook: {e:#}"))?;
+                    Some(w.to_string())
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("the secret webhook: {}", e.kind())),
+        };
+        Ok((ca, webhook))
+    }
+
+    /// The drone for a configuration and the keys of its targets.
+    fn build(&self, cfg: &Config, keys: &BTreeMap<String, S3Keys>) -> Result<crate::ship::Drone> {
+        let ca = cfg.ca_pem.clone();
+        crate::ship::Drone::new(cfg, self.source.clone(), &|name| {
+            let t = cfg.target(name)?;
+            let k = keys.get(name).with_context(|| format!("no keys for target {name}"))?;
+            (self.stores)(t, k, ca.as_deref())
+        })
     }
 
     fn config_invalid(&self, _now: DateTime<Utc>, m: String) -> Alert {
@@ -402,32 +501,26 @@ impl Runner {
         alert("backup.config_invalid", "warn", DRONE_SCOPE, None, Utc::now(), m)
     }
 
-    /// Apply a configuration with the secrets of now. An error leaves the configuration in effect.
+    /// Apply a configuration with the secrets of now. An error leaves the configuration in effect:
+    /// everything that can be checked without the stores is checked before the running drone lets
+    /// go of its targets, and if building the new one fails all the same, the one in effect is
+    /// built again.
     fn apply(&mut self, loaded: Loaded) -> Result<(), String> {
         let mut cfg = loaded.config;
-        let ca = crate::config::read_ca(&self.layout.secret("ca-bundle"), false).map_err(|e| format!("the secret ca-bundle: {e:#}"))?;
+        let (ca, webhook) = self.secret_ca_webhook()?;
         cfg.ca_pem = ca;
-        match std::fs::read(self.layout.secret("webhook")) {
-            Ok(w) => {
-                let w = String::from_utf8(w).map_err(|_| "the secret webhook is not text".to_string())?;
-                let w = w.trim();
-                if !w.is_empty() {
-                    crate::config::check_drone_address(w, true).map_err(|e| format!("the secret webhook: {e:#}"))?;
-                    cfg.alerts.webhook = Some(w.to_string());
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("the secret webhook: {e}")),
+        if webhook.is_some() {
+            cfg.alerts.webhook = webhook;
         }
         let creds = match std::fs::read(self.layout.secret("s3-credentials")) {
             Ok(d) => parse_credentials(&d)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(format!("the secret s3-credentials: {e}")),
+            Err(e) => return Err(format!("the secret s3-credentials: {}", e.kind())),
         };
         let mut keys = BTreeMap::new();
         let mut not_ready = BTreeMap::new();
         for t in cfg.shipping_targets() {
-            match target_keys(t, &creds, loaded.egress.as_deref()) {
+            match target_keys(t, &creds) {
                 Ok(k) => {
                     keys.insert(t.name.clone(), k);
                 }
@@ -442,6 +535,18 @@ impl Runner {
         let replicas: BTreeSet<String> = cfg.replicas.iter().map(|r| r.name.clone()).collect();
         cfg.targets
             .retain(|t| !gone.contains(&t.name) && (keys.contains_key(&t.name) || replicas.contains(&t.name)));
+        // what building the drone checks, before the running one lets go
+        cfg.validate().map_err(|e| format!("{e:#}"))?;
+        if cfg.trusted_ack_keys.contains(&self.signing_public) {
+            return Err("trusted_ack_keys lists the drone's own signing key; acknowledgements need keys of their own".into());
+        }
+        let warnings = egress_warnings(&cfg, loaded.egress.as_deref());
+        for w in &warnings {
+            tracing::warn!("way out: {w}");
+        }
+        for (t, why) in &not_ready {
+            tracing::warn!(target = %t, "backup.target_not_ready: {why}");
+        }
         let fingerprint = {
             use sha2::Digest;
             let mut h = sha2::Sha256::new();
@@ -451,25 +556,15 @@ impl Runner {
             }
             hex::encode(h.finalize())
         };
-        self.not_ready = not_ready;
-        for (t, why) in &self.not_ready {
-            tracing::warn!(target = %t, "backup.target_not_ready: {why}");
-        }
         if self.fingerprint.as_deref() == Some(fingerprint.as_str()) {
+            self.not_ready = not_ready;
+            self.warnings = warnings;
             return Ok(());
         }
         // the old drone lets go of its targets (locks) before the new one takes them
+        let previous = (self.config.take(), std::mem::take(&mut self.keys), self.fingerprint.take());
         self.drone = None;
-        self.config = None;
-        self.fingerprint = None;
-        let ca = cfg.ca_pem.clone();
-        let stores = &self.stores;
-        let built = crate::ship::Drone::new(&cfg, self.source.clone(), &|name| {
-            let t = cfg.target(name)?;
-            let k = keys.get(name).with_context(|| format!("no keys for target {name}"))?;
-            stores(t, k, ca.as_deref())
-        });
-        match built {
+        match self.build(&cfg, &keys) {
             Ok(d) => {
                 tracing::info!(
                     drone = %cfg.drone_name(),
@@ -477,12 +572,29 @@ impl Runner {
                     "configuration applied"
                 );
                 self.alerter = Alerter::with_ca(cfg.alerts.webhook.clone(), cfg.ca_pem.as_deref());
+                self.source.set_line_max((cfg.buffer_budget / 2).min(DRONE_LINE_MAX));
                 self.drone = Some(d);
                 self.config = Some(cfg);
+                self.keys = keys;
                 self.fingerprint = Some(fingerprint);
+                self.not_ready = not_ready;
+                self.warnings = warnings;
                 Ok(())
             }
-            Err(e) => Err(format!("the configuration could not be applied: {e:#}")),
+            Err(e) => {
+                if let (Some(old), old_keys, Some(old_fp)) = previous {
+                    match self.build(&old, &old_keys) {
+                        Ok(d) => {
+                            self.drone = Some(d);
+                            self.config = Some(old);
+                            self.keys = old_keys;
+                            self.fingerprint = Some(old_fp);
+                        }
+                        Err(e2) => tracing::error!("the configuration in effect could not be taken up again: {e2:#}"),
+                    }
+                }
+                Err(format!("the configuration could not be applied: {e:#}"))
+            }
         }
     }
 
@@ -530,6 +642,7 @@ impl Runner {
             "signing_key": self.signing_public,
             "targets": self.config.as_ref().map(|c| c.shipping_targets().map(|t| t.name.clone()).collect::<Vec<_>>()).unwrap_or_default(),
             "not_ready": self.not_ready,
+            "warnings": self.warnings,
             "alerts": self.alerts.active.values().collect::<Vec<_>>(),
         });
         crate::state::write_atomic(&self.layout.status_file(), &serde_json::to_vec_pretty(&v)?)
@@ -543,7 +656,7 @@ fn alerts_path(layout: &Layout) -> PathBuf {
 /// After a refused token: whether a token is there again. The refused token is let go (the one
 /// before it, if any, is used again); the file is read after 1, 2, 4 and 8 s, then every 15 s,
 /// 120 s together.
-pub async fn wait_for_token<S, F>(source: &HttpSource, sleep: &mut S) -> bool
+pub async fn wait_for_token<S, F>(source: &HttpSource, sleep: &mut S, stopped: &dyn Fn() -> bool) -> bool
 where
     S: FnMut(Duration) -> F,
     F: std::future::Future<Output = ()>,
@@ -556,6 +669,9 @@ where
     tracing::warn!("the kernel refused the token; waiting up to 120 s for a new token file");
     for s in TOKEN_WAIT {
         sleep(Duration::from_secs(s)).await;
+        if stopped() {
+            return false;
+        }
         if source.reload() == Reload::Taken {
             tracing::info!("new token taken from the file");
             return true;
@@ -570,8 +686,9 @@ pub fn exit_code(e: &SourceError) -> i32 {
     if e.token_refused() { EXIT_TOKEN_REFUSED } else { EXIT_AUTH_REFUSED }
 }
 
-/// Steps of the drone until `until` (if given; `None` then) or until it must end: the exit code.
-pub async fn run<C, S, F>(r: &mut Runner, mut clock: C, mut sleep: S, until: Option<DateTime<Utc>>) -> Option<i32>
+/// Steps of the drone until `until` (if given; `None` then), until `stopped` says so (exit 0,
+/// checked between steps, never inside a round), or until it must end: the exit code.
+pub async fn run<C, S, F>(r: &mut Runner, mut clock: C, mut sleep: S, until: Option<DateTime<Utc>>, stopped: &dyn Fn() -> bool) -> Option<i32>
 where
     C: FnMut() -> DateTime<Utc>,
     S: FnMut(Duration) -> F,
@@ -582,14 +699,23 @@ where
         if until.is_some_and(|u| now >= u) {
             return None;
         }
+        if stopped() {
+            tracing::info!("stopped");
+            return Some(0);
+        }
         match r.tick(now).await {
             Ok(p) => sleep(p).await,
             Err(Stop(e)) if e.token_refused() => {
                 tracing::error!("{e}");
-                if !wait_for_token(&r.source, &mut sleep).await {
+                if !wait_for_token(&r.source, &mut sleep, stopped).await {
+                    if stopped() {
+                        return Some(0);
+                    }
                     tracing::error!("no new token within 120 s; ending (exit 4)");
                     return Some(EXIT_TOKEN_REFUSED);
                 }
+                // a token is there again: read the configuration at once
+                r.reload_config();
             }
             Err(Stop(e)) => {
                 tracing::error!("{e}; the account is refused, ending (exit 3)");
@@ -612,5 +738,24 @@ mod tests {
         let e = parse_credentials(br#"{"inhouse":"SK1"}"#).unwrap_err();
         assert!(!e.contains("SK1"), "{e}");
         assert!(parse_credentials(b"  \n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn plain_http_only_to_the_relay() {
+        assert!(plain_http_allowed("http://kern:8480"));
+        assert!(plain_http_allowed("http://127.0.0.1:8099"));
+        assert!(plain_http_allowed("http://[::1]:8099"));
+        assert!(plain_http_allowed("http://localhost:8099"));
+        assert!(!plain_http_allowed("http://erp.example.org"));
+        assert!(!plain_http_allowed("http://10.0.0.1:8480"));
+        assert!(!plain_http_allowed("https://kern:8480"), "https needs no exception");
+    }
+
+    #[test]
+    fn egress_names_are_normalised() {
+        for h in ["s3.example.org", "S3.Example.org", "s3.example.org:443", "s3.example.org.", "https://s3.example.org/"] {
+            assert_eq!(norm_host(h), "s3.example.org", "{h}");
+        }
+        assert_eq!(norm_host("s3.example.org:9000"), "s3.example.org:9000");
     }
 }

@@ -191,6 +191,7 @@ async fn refused_token_waits_120_s_then_exit_4() {
             async {}
         },
         Some(later(7200)),
+        &|| false,
     )
     .await;
     assert_eq!(code, Some(deploy::EXIT_TOKEN_REFUSED));
@@ -226,6 +227,7 @@ async fn refused_token_goes_on_with_a_new_token_file() {
             async {}
         },
         Some(start + Duration::seconds(300)),
+        &|| false,
     )
     .await;
     assert_eq!(code, None, "the drone went on");
@@ -250,6 +252,7 @@ async fn refused_account_ends_at_once_with_exit_3() {
             async {}
         },
         Some(later(3600)),
+        &|| false,
     )
     .await;
     assert_eq!(code, Some(deploy::EXIT_AUTH_REFUSED));
@@ -407,12 +410,12 @@ async fn the_way_out_is_https_names_on_port_443() {
     let mut d = Dep::new(&["inhouse"]).await;
     d.tick(later(0)).await;
     let mut t = 0;
-    for endpoint in [
-        "http://s3.example.org",
-        "https://192.0.2.10",
-        "https://[2001:db8::1]",
-        "https://s3.example.org:9000",
-        "https://minio",
+    for (endpoint, why) in [
+        ("http://s3.example.org", "only https://"),
+        ("https://192.0.2.10", "IP address"),
+        ("https://[2001:db8::1]", "IP address"),
+        ("https://s3.example.org:9000", "port 9000"),
+        ("https://minio", "full host name"),
     ] {
         let mut s = settings(&["inhouse"]);
         s["target"][0]["s3"]["endpoint"] = json!(endpoint);
@@ -420,7 +423,7 @@ async fn the_way_out_is_https_names_on_port_443() {
         t += 61;
         d.tick(later(t)).await;
         let a = d.r().alerts().iter().find(|a| a.id == "backup.config_invalid").map(|a| a.detail.clone());
-        assert!(a.is_some(), "{endpoint} was taken");
+        assert!(a.as_ref().is_some_and(|a| a.contains(why)), "{endpoint}: {a:?}");
         assert_eq!(d.r().config.as_ref().unwrap().targets[0].s3.endpoint, "https://s3.example.org", "unchanged");
     }
     // port 443 given on its own is the same
@@ -431,10 +434,11 @@ async fn the_way_out_is_https_names_on_port_443() {
     d.tick(later(t)).await;
     assert!(!d.drone_alert("backup.config_invalid", "drone"));
     // the webhook too, from the settings or from the secret
-    for (hook, secret) in [
-        ("http://hooks.example.org/x", ""),
-        ("https://hooks.example.org:8443/x", ""),
-        ("", "http://hooks.example.org/t0ken"),
+    for (hook, secret, why) in [
+        ("http://hooks.example.org/x", "", "only https://"),
+        ("https://hooks.example.org:8443/x", "", "port 8443"),
+        ("", "http://hooks.example.org/t0ken", "only https://"),
+        ("", "https://hooks.example.org:99999/t0ken", "not valid"),
     ] {
         let mut s = settings(&["inhouse"]);
         if !hook.is_empty() {
@@ -445,7 +449,9 @@ async fn the_way_out_is_https_names_on_port_443() {
         t += 61;
         d.tick(later(t)).await;
         let a = d.r().alerts().iter().find(|a| a.id == "backup.config_invalid").map(|a| a.detail.clone());
-        assert!(a.as_ref().is_some_and(|a| !a.contains("t0ken")), "{hook} {secret}: {a:?}");
+        assert!(a.as_ref().is_some_and(|a| a.contains(why) && !a.contains("t0ken")), "{hook} {secret}: {a:?}");
+        let status = std::fs::read_to_string(d.layout.status_file()).unwrap();
+        assert!(!status.contains("t0ken"));
         assert_eq!(d.r().config.as_ref().unwrap().alerts.webhook, None);
     }
     // a webhook from the secret replaces the one of the settings
@@ -507,7 +513,7 @@ async fn signing_key_is_created_once_on_the_volume() {
     // a restart keeps it
     d.start();
     assert_eq!(d.r().signing_public, first);
-    // the head states are signed with it
+    // after a round the key on the volume is still the same
     d.tick(later(60)).await;
     let key = i3cm_shipper::crypto::SigningKey::read(&d.layout.signing_key()).unwrap();
     assert_eq!(key.public_hex(), first);
@@ -518,4 +524,141 @@ async fn signing_key_is_created_once_on_the_volume() {
         .collect();
     outside.sort();
     assert_eq!(outside, vec!["data", "secrets", "token"]);
+}
+
+#[tokio::test]
+async fn stop_signal_ends_between_rounds_with_exit_0() {
+    let mut d = Dep::new(&["inhouse"]).await;
+    let a = d.k.add_tenant("acme");
+    d.k.put_object(&a, "x", None);
+    let (clock, slept) = fake_time(later(60));
+    let (c, s) = (clock.clone(), slept.clone());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let st = stop.clone();
+    let code = deploy::run(
+        d.r(),
+        || *c.lock().unwrap(),
+        |p| {
+            *clock.lock().unwrap() += Duration::from_std(p).unwrap();
+            s.lock().unwrap().push(p.as_secs());
+            // the signal comes during the pause after the first round
+            st.store(true, std::sync::atomic::Ordering::SeqCst);
+            async {}
+        },
+        None,
+        &|| stop.load(std::sync::atomic::Ordering::SeqCst),
+    )
+    .await;
+    assert_eq!(code, Some(0));
+    assert_eq!(slept.lock().unwrap().len(), 1, "one round, then the end");
+    assert_eq!(d.shipped("inhouse", &a), 1, "the round was whole");
+    // the targets are let go: a new drone takes them at once
+    d.start();
+    d.tick(later(120)).await;
+    assert_eq!(d.targets(), vec!["inhouse"]);
+}
+
+#[tokio::test]
+async fn a_configuration_the_drone_cannot_build_keeps_the_running_one() {
+    let mut d = Dep::new(&["inhouse"]).await;
+    let a = d.k.add_tenant("acme");
+    d.k.put_object(&a, "x", None);
+    d.tick(later(60)).await;
+    assert_eq!(d.shipped("inhouse", &a), 1);
+    // its own signing key as a key of acknowledgements: refused before anything is let go
+    let mut s = settings(&["inhouse"]);
+    s["trusted_ack_keys"] = json!([d.r().signing_public.clone()]);
+    d.k.set_drone("backup-1", s);
+    d.tick(later(121)).await;
+    let detail = d.r().alerts().iter().find(|a| a.id == "backup.config_invalid").unwrap().detail.clone();
+    assert!(detail.contains("trusted_ack_keys") && detail.contains("stays"), "{detail}");
+    assert_eq!(d.targets(), vec!["inhouse"]);
+    // a new target whose lock another process holds: building fails, the drone in effect is built again
+    d.secret("s3-credentials", creds(&["inhouse", "offsite"]));
+    d.k.set_drone("backup-1", settings(&["inhouse", "offsite"]));
+    let lock = d.layout.state_dir().join(format!("t-{}.lock", i3cm_shipper::keys::target_hash("offsite")));
+    let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock).unwrap();
+    held.try_lock().unwrap();
+    d.k.put_object(&a, "y", None);
+    d.tick(later(182)).await;
+    let detail = d.r().alerts().iter().find(|a| a.id == "backup.config_invalid").unwrap().detail.clone();
+    assert!(detail.contains("locked") && detail.contains("stays"), "{detail}");
+    assert_eq!(d.targets(), vec!["inhouse"]);
+    assert_eq!(d.shipped("inhouse", &a), 2, "the drone in effect goes on");
+    assert_eq!(d.r().config.as_ref().unwrap().targets.len(), 1);
+    // the lock is free again: the new configuration is taken
+    drop(held);
+    d.tick(later(243)).await;
+    assert_eq!(d.targets(), vec!["inhouse", "offsite"]);
+    assert!(!d.drone_alert("backup.config_invalid", "drone"));
+}
+
+#[tokio::test]
+async fn webhook_of_the_secret_serves_before_a_valid_configuration() {
+    let mut d = Dep::new(&["inhouse"]).await;
+    let mut bad = settings(&["inhouse"]);
+    bad["colour"] = json!("blue");
+    d.k.set_drone("backup-1", bad);
+    d.secret("webhook", "https://hooks.example.org/with-token");
+    d.start();
+    d.tick(later(0)).await;
+    assert!(d.r().drone.is_none());
+    assert!(d.drone_alert("backup.config_invalid", "drone"));
+    assert_eq!(d.r().webhook(), Some("https://hooks.example.org/with-token"));
+    assert!(d.r().alert_log().iter().any(|e| e["alert"]["id"] == "backup.config_invalid"));
+}
+
+#[tokio::test]
+async fn line_limit_follows_the_buffer_budget() {
+    let mut d = Dep::new(&["inhouse"]).await;
+    d.tick(later(0)).await;
+    assert_eq!(d.r().source.line_max() as u64, deploy::DRONE_LINE_MAX, "half of 128 MiB, at most 16 MiB");
+    let mut s = settings(&["inhouse"]);
+    s["buffer_budget"] = json!("16MiB");
+    d.k.set_drone("backup-1", s);
+    d.tick(later(61)).await;
+    assert_eq!(d.r().source.line_max(), 8 << 20);
+}
+
+fn set_egress(d: &Dep, hosts: Option<Value>) {
+    let mut g = d.k.drone.lock().unwrap();
+    let e = g.as_mut().unwrap();
+    match hosts {
+        Some(h) => e["config"]["egressHosts"] = h,
+        None => {
+            e["config"].as_object_mut().unwrap().remove("egressHosts");
+        }
+    }
+}
+
+#[tokio::test]
+async fn egress_names_are_checked_as_a_warning() {
+    let mut d = Dep::new(&["inhouse"]).await;
+    let mut t = 0;
+    // named, also with port 443, upper case or a dot at the end: no warning
+    for list in [json!(["s3.example.org"]), json!(["S3.example.org:443"]), json!(["s3.example.org.", "other.example.org"])] {
+        set_egress(&d, Some(list.clone()));
+        d.r().reload_config();
+        t += 1;
+        d.tick(later(t)).await;
+        assert!(d.r().warnings.is_empty(), "{list}: {:?}", d.r().warnings);
+        assert_eq!(d.targets(), vec!["inhouse"]);
+    }
+    // not named, or an empty list: a warning, the target still runs (the approval is not visible)
+    for list in [json!(["other.example.org"]), json!([])] {
+        set_egress(&d, Some(list.clone()));
+        d.r().reload_config();
+        t += 1;
+        d.tick(later(t)).await;
+        let w = d.r().warnings.clone();
+        assert!(w.len() == 1 && w[0].contains("s3.example.org"), "{list}: {w:?}");
+        assert_eq!(d.targets(), vec!["inhouse"]);
+        let status: Value = serde_json::from_slice(&std::fs::read(d.layout.status_file()).unwrap()).unwrap();
+        assert_eq!(status["warnings"].as_array().unwrap().len(), 1);
+    }
+    // no list: nothing to check
+    set_egress(&d, None);
+    d.r().reload_config();
+    d.tick(later(t + 1)).await;
+    assert!(d.r().warnings.is_empty());
 }

@@ -540,6 +540,12 @@ impl Config {
         if let Some(w) = &self.alerts.webhook {
             check_drone_address(w, true).context("alerts.webhook")?;
         }
+        if let Some(r) = self.replicas.iter().find(|r| r.signing_key_file.is_some()) {
+            bail!(
+                "replica {}: signing_key_file belongs to the configuration of a copier (replicate), not of the drone",
+                r.name
+            );
+        }
         Ok(())
     }
 
@@ -632,7 +638,8 @@ pub const DRONE_FIXED: [&str; 4] = ["state_dir", "keys_dir", "signing_key_file",
 /// 443, no user or password; `path`: a path and query are allowed (a webhook), else not (an S3
 /// endpoint).
 pub fn check_drone_address(addr: &str, path: bool) -> Result<()> {
-    let u = reqwest::Url::parse(addr).map_err(|e| anyhow::anyhow!("{addr:?} is not an address: {e}"))?;
+    // the address is never shown whole: a webhook may carry a token in its path or query
+    let u = reqwest::Url::parse(addr).map_err(|e| anyhow::anyhow!("the address is not valid ({e})"))?;
     let host = u.host_str().unwrap_or_default();
     if u.scheme() != "https" {
         bail!("{} uses {}://; only https:// on port 443 is allowed in the drone", shown(&u), u.scheme());
@@ -826,9 +833,16 @@ secret_key_file = "/s"
         ] {
             assert!(check_drone_address(bad, false).is_err(), "{bad}");
         }
-        // an error shows no path or query: a token may stand there
-        let e = format!("{:#}", check_drone_address("http://hooks.example.org/t0ken?k=s3cret", true).unwrap_err());
-        assert!(!e.contains("t0ken") && !e.contains("s3cret"), "{e}");
+        // an error shows no path or query: a token may stand there; also when it is no address
+        for bad in [
+            "http://hooks.example.org/t0ken?k=s3cret",
+            "https://hooks.example.org:99999/t0ken",
+            "hooks.example.org/t0ken",
+            "https://u:s3cret@hooks.example.org/t0ken",
+        ] {
+            let e = format!("{:#}", check_drone_address(bad, true).unwrap_err());
+            assert!(!e.contains("t0ken") && !e.contains("s3cret"), "{e}");
+        }
     }
 
     #[test]

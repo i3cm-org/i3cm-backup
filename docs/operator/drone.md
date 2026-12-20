@@ -11,7 +11,8 @@ sets up and what the drone expects in its container. The configuration itself is
 |---|---|
 | Image | `i3cm-shipper`, built from [`shipper/Dockerfile`](../../shipper/Dockerfile): one static program at `/i3cm/i3cm-drone`, the CA roots, nothing else (no shell) |
 | User, file system | UID 10001, read-only root file system; the program writes only below `/data` and nothing to `/tmp` |
-| Command | fixed by the deployment: `/i3cm/i3cm-drone --server http://kern:8480 --token-file /run/secrets/token`. Without a command the program runs `run`; without `--config` it runs as a drone |
+| Command | fixed by the deployment: `/i3cm/i3cm-drone --server http://kern:8480 --token-file /run/secrets/token`. Without a command the program runs `run`; without `--config` it runs as a drone. Plain `http://` is taken only for the relay `kern` (or the loopback); any other kernel address must be `https://` |
+| End | the program is PID 1: `SIGTERM` (or `SIGINT`) ends it after the step in progress, with exit 0; the targets are let go. Entries collected but not yet written are read again from the kernel at the next start |
 | Manifest of the kind | [`shipper/drone-manifest.json`](../../shipper/drone-manifest.json) |
 
 The manifest asks for:
@@ -33,10 +34,16 @@ The manifest asks for:
    a scope the drone sees no tenant.
 3. **Configuration.** Attach `base:DroneConfig` to the drone account and write the settings
    ([configuration.md](configuration.md#as-a-drone)). Name the host of every target and of the
-   webhook as an egress name of the deployment, and approve the names.
+   webhook as an egress name of the deployment, and approve the names. The drone sees only the
+   names asked for (`egressHosts`, when the kernel gives them), not whether they were approved:
+   a host that is not asked for gives a warning in the log and in `status`, the target still
+   runs; a name that is asked for but not approved shows only when its requests fail
+   (`backup.ship_error`).
 4. **Secrets.** Store `s3-credentials` (keys that may add objects and extend retention, never
    delete), `ca-bundle` (empty if the targets have certificates of a public CA) and `webhook`
-   (empty if none, or if the address in the settings carries no token).
+   (empty if none, or if the address in the settings carries no token). The drone takes a file
+   that is empty or holds only white space (a line end) as empty; whether `i3cm-start secret`
+   takes such a value is up to `i3cm-start`.
 5. **Buckets.** Create each bucket with Object Lock and prove the lock from an administrator's
    host, with the administrator's keys: `init-bucket` and `probe-lock` with a configuration file
    (by hand).
@@ -62,9 +69,22 @@ The token of the drone account lies in `/run/secrets/token`, written by `i3cm-st
 - **Exit 4:** the kernel refused the token (`auth.invalid_token`, `auth.revoked_token`,
   `auth.expired_token`), there was no previous token to go back to, and no new token came within
   120 s (the file is read after 1, 2, 4 and 8 s, then every 15 s). What was written before is
-  kept.
+  kept. `auth.invalid_token` always waits for the 120 s, also outside a change of tokens (where
+  the contract of `i3cm-start` would end at once with exit 3); for the controller both mean the
+  same: no restart until a new token file. The wait also starts when the first token after a
+  start is a half-written one (there is no previous token to go back to); a complete token
+  written within the 120 s is taken.
 - **Exit 3:** the kernel refused the account itself (another `auth.*` id, for example
   `auth.account_inactive`); no new token helps, the drone ends at once.
+
+## Memory
+
+A drone of size `M` has 256 MiB. Collected entries of all targets together stay below
+`buffer_budget` (128 MiB by default; above it the largest chains are written at once). One line
+of an answer of the kernel is at most half of `buffer_budget` and never more than 16 MiB in the
+drone: while it is parsed it lies in memory a few times over (bytes, text, parsed value), so
+128 MiB of entries plus about 4 × 16 MiB for one line stay within the limit. Contents are not
+held as lines; they are fetched by link, at most `downloads` × `part_size` at a time.
 
 ## The volume
 
@@ -81,8 +101,14 @@ the volumes of deployments.
 
 `docker exec` (or `podman exec`) into the container and run `/i3cm/i3cm-drone status`: without
 `--config` it reads `/data` and prints the drone's name, its public signing key, the targets in
-effect, the targets that are not ready with the reason, the drone's own alerts, and per target
-the state as by hand.
+effect, the targets that are not ready with the reason, warnings about the way out, the drone's
+own alerts, and per target the state as by hand.
+
+## Trust of certificates
+
+The targets and the webhook trust the same roots: those of the system in the image
+(`/etc/ssl/certs/ca-certificates.crt`, named by `SSL_CERT_FILE`) and, beside them, the
+certificates of the secret `ca-bundle`. Redirects of the webhook are not followed.
 
 ## Trust
 

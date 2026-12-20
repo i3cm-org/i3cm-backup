@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use i3cm_shipper::config::Config;
+use i3cm_shipper::deploy::ConfigSource;
 use i3cm_shipper::source::{HttpSource, Source};
 use i3cm_shipper::store::{ObjectStore, S3Store};
 use i3cm_shipper::*;
@@ -257,9 +258,46 @@ fn drone_with(cfg: &Config, kernel: &Kernel) -> Result<(ship::Drone, Arc<HttpSou
     Ok((ship::Drone::new(cfg, source, &|name| store_of(cfg, name))?, http))
 }
 
-/// `run`: by hand with `--config`, else as a drone in its deployment. Returns only on an error;
-/// a refused token or account ends the process (exit 4 or 3).
+/// A flag raised by `SIGTERM` or `SIGINT`: the drone is PID 1 of its container and ends at the
+/// next safe point (between two rounds) with exit 0.
+fn stop_signal() -> Result<tokio::sync::watch::Receiver<bool>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        tracing::info!("stop signal: ending after the current step");
+        let _ = tx.send(true);
+    });
+    Ok(rx)
+}
+
+/// A pause that ends early when the stop signal comes.
+fn sleep_or_stop(stop: &tokio::sync::watch::Receiver<bool>) -> impl FnMut(std::time::Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + use<> {
+    let stop = stop.clone();
+    move |d| {
+        let mut stop = stop.clone();
+        Box::pin(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(d) => {}
+                _ = stop.wait_for(|v| *v) => {}
+            }
+        })
+    }
+}
+
+/// `run`: by hand with `--config`, else as a drone in its deployment. A stop signal ends it at the
+/// next safe point (exit 0); a refused token or account ends the process (exit 4 or 3).
 async fn run(a: RunArgs) -> Result<()> {
+    let stop = stop_signal()?;
+    let stopped = {
+        let stop = stop.clone();
+        move || *stop.borrow()
+    };
     let server = a.server.context("--server is needed (in the drone: http://kern:8480)")?;
     let token_file = a.token_file.context("--token-file is needed")?;
     let Some(config) = a.config else {
@@ -267,20 +305,27 @@ async fn run(a: RunArgs) -> Result<()> {
             data_dir: a.data_dir,
             secrets_dir: a.secrets_dir,
         };
-        // the way to the kernel is the relay inside the deployment: plain http is allowed
-        let source = Arc::new(HttpSource::new(&server, &token_file, true)?);
+        // plain http only to the relay inside the deployment (or by hand with --insecure-http)
+        let source = Arc::new(HttpSource::new(&server, &token_file, a.insecure_http || deploy::plain_http_allowed(&server))?);
         let configs = Box::new(deploy::KernelConfig {
             source: source.clone(),
             layout: layout.clone(),
         });
         tracing::info!("running as a drone: configuration from the kernel, data in {}", layout.data_dir.display());
         let mut r = deploy::Runner::new(layout, source, configs, deploy::s3_stores())?;
-        if let Some(code) = deploy::run(&mut r, chrono::Utc::now, tokio::time::sleep, None).await {
+        let code = deploy::run(&mut r, chrono::Utc::now, sleep_or_stop(&stop), None, &stopped).await;
+        // the targets are let go (their locks) before the process ends
+        drop(r);
+        if let Some(code) = code.filter(|c| *c != 0) {
             std::process::exit(code);
         }
         return Ok(());
     };
-    let cfg = Config::load(&config)?;
+    let cfg = match deploy::FileConfig(config).load().await {
+        Ok(l) => l.config,
+        Err(deploy::ConfigError::Invalid(m)) => bail!("{m}"),
+        Err(e) => bail!("{e:?}"),
+    };
     let kernel = Kernel {
         server,
         token_file,
@@ -288,11 +333,14 @@ async fn run(a: RunArgs) -> Result<()> {
     };
     let (mut d, source) = drone_with(&cfg, &kernel)?;
     loop {
-        match ship::run_rounds(&mut d, cfg.poll(), chrono::Utc::now, tokio::time::sleep, None).await {
+        match ship::run_rounds(&mut d, cfg.poll(), chrono::Utc::now, sleep_or_stop(&stop), None, &stopped).await {
             Err(e) => match source::unauthorized_in(&e) {
                 Some(u) if u.token_refused() => {
                     tracing::error!("{e:#}");
-                    if !deploy::wait_for_token(&source, &mut tokio::time::sleep).await {
+                    if !deploy::wait_for_token(&source, &mut sleep_or_stop(&stop), &stopped).await {
+                        if stopped() {
+                            return Ok(());
+                        }
                         tracing::error!("no new token within 120 s; ending (exit 4)");
                         std::process::exit(deploy::EXIT_TOKEN_REFUSED);
                     }

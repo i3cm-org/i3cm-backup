@@ -1649,8 +1649,9 @@ pub const STALLED_PAUSE_MAX: Duration = Duration::from_secs(900);
 pub const CATCH_UP_PAUSE: Duration = Duration::from_secs(1);
 
 /// Rounds of `run`: `clock` gives the time of each round, `sleep` waits between them, until
-/// `until` (if given) has passed. Ends with an error the drone cannot go on from (`401`).
-pub async fn run_rounds<C, S, F>(d: &mut Drone, poll: Duration, mut clock: C, mut sleep: S, until: Option<DateTime<Utc>>) -> Result<()>
+/// `until` (if given) has passed or `stopped` says so (checked between rounds, never inside one).
+/// Ends with an error the drone cannot go on from (`401`).
+pub async fn run_rounds<C, S, F>(d: &mut Drone, poll: Duration, mut clock: C, mut sleep: S, until: Option<DateTime<Utc>>, stopped: &dyn Fn() -> bool) -> Result<()>
 where
     C: FnMut() -> DateTime<Utc>,
     S: FnMut(Duration) -> F,
@@ -1659,7 +1660,7 @@ where
     let mut stalled = 0u32;
     loop {
         let now = clock();
-        if until.is_some_and(|u| now >= u) {
+        if until.is_some_and(|u| now >= u) || stopped() {
             return Ok(());
         }
         let pause = match d.round(now).await {

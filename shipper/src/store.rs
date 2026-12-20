@@ -627,14 +627,7 @@ impl S3Store {
             .credentials_provider(creds)
             .force_path_style(c.path_style);
         if let Some(pem) = ca {
-            use aws_smithy_http_client::tls;
-            let trust = tls::TrustStore::default().with_pem_certificate(pem.to_vec());
-            let ctx = tls::TlsContext::builder().with_trust_store(trust).build().context("TLS context with the own CA")?;
-            let http = aws_smithy_http_client::Builder::new()
-                .tls_provider(tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc))
-                .tls_context(ctx)
-                .build_https();
-            conf = conf.http_client(http);
+            conf = crate::tls::s3_with_ca(conf, pem)?;
         }
         Ok(S3Store {
             client: aws_sdk_s3::Client::from_conf(conf.build()),
@@ -1182,21 +1175,5 @@ mod tests {
         let up = a.multipart_start("c/x", None).await.unwrap();
         let l = a.multipart_list("c/").await.unwrap();
         assert_eq!(l.iter().map(|x| (x.0.clone(), x.1.clone())).collect::<Vec<_>>(), vec![("c/x".to_string(), up)]);
-    }
-
-    #[tokio::test]
-    async fn s3_client_with_an_own_ca() {
-        let c: S3Config = toml::from_str("endpoint = \"https://s3.example.org\"\nbucket = \"b\"").unwrap();
-        assert!(c.path_style && c.access_key_file.is_none());
-        let keys = S3Keys {
-            access_key: "a".into(),
-            secret_key: "s".into(),
-        };
-        assert_eq!(format!("{keys:?}"), "S3Keys(..)");
-        S3Store::with_keys(&c, &keys, Some(include_bytes!("../tests/support/test-ca.pem"))).unwrap();
-        S3Store::with_keys(&c, &keys, None).unwrap();
-        // by hand the keys come from files, and a missing one is named
-        let e = format!("{:#}", S3Store::new(&c, None).err().unwrap());
-        assert!(e.contains("access_key_file"), "{e}");
     }
 }

@@ -20,7 +20,8 @@
 # * the roots of the system CAs at /etc/ssl/certs/ca-certificates.crt; an own CA comes as the
 #   secret ca-bundle and is added to them.
 #
-# The image sets no ENTRYPOINT, so the fixed command of the deployment runs as it is given.
+# The program is PID 1 of its container: SIGTERM and SIGINT end it at the next safe point (between
+# two rounds) with exit 0. The image sets no ENTRYPOINT, so the fixed command of the deployment runs as it is given.
 # By hand: `podman run ... i3cm-shipper /i3cm/i3cm-drone run --config /etc/i3cm-shipper.toml ...`.
 #
 # Each platform is built natively (or under emulation): the build stage runs on the target
@@ -79,5 +80,4 @@ ENV PATH=/i3cm \
     RUST_LOG=info
 USER 10001:10001
 WORKDIR /data
-STOPSIGNAL SIGTERM
 CMD ["/i3cm/i3cm-drone", "--help"]

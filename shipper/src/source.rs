@@ -204,7 +204,7 @@ pub struct HttpSource {
     token_file: PathBuf,
     token: std::sync::Mutex<TokenState>,
     client: reqwest::Client,
-    line_max: usize,
+    line_max: std::sync::atomic::AtomicUsize,
     reread: Duration,
 }
 
@@ -259,15 +259,26 @@ impl HttpSource {
                 // the token goes to the configured address only
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
-            line_max: LINE_MAX,
+            line_max: std::sync::atomic::AtomicUsize::new(LINE_MAX),
             reread: TOKEN_REREAD,
         })
     }
 
     /// The most bytes of one line of `changes` (the drone sets half its buffer budget).
-    pub fn with_line_max(mut self, n: u64) -> HttpSource {
-        self.line_max = usize::try_from(n).unwrap_or(usize::MAX).max(64 << 10);
+    pub fn with_line_max(self, n: u64) -> HttpSource {
+        self.set_line_max(n);
         self
+    }
+
+    /// Change the most bytes of one line while the source is in use (the drone, when its
+    /// configuration changes).
+    pub fn set_line_max(&self, n: u64) {
+        let n = usize::try_from(n).unwrap_or(usize::MAX).max(64 << 10);
+        self.line_max.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn line_max(&self) -> usize {
+        self.line_max.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Read the token file this often (tests: zero, at every request).
@@ -555,7 +566,7 @@ impl Source for HttpSource {
             stream: Box::pin(resp.bytes_stream()),
             buf: vec![],
             done: false,
-            line_max: self.line_max,
+            line_max: self.line_max(),
         }))
     }
 

@@ -249,8 +249,9 @@ When the kernel refuses the token in use (`auth.invalid_token`, `auth.revoked_to
 4**. Another `auth.*` id refuses the account: **exit 3** at once. What was written is kept
 either way. `once` ends at the first refusal with the same codes.
 
-**CA.** `ca_file` (PEM) adds certificates to the system's roots for the targets and the webhook;
-an empty file adds none; anything but certificates is refused.
+**CA.** `ca_file` (PEM) adds certificates to the system's roots (`SSL_CERT_FILE` or the system's
+store) for the targets and the webhook; an empty file adds none; anything but certificates is
+refused. The webhook does not follow redirects.
 
 ### Running as a drone
 
@@ -272,10 +273,16 @@ Started with `--token-file` and without `--config` (the fixed command of a deplo
   required for tenant targets, and when given they must match the target), `ca-bundle` (PEM, may
   be empty), `webhook` (an address that replaces `alerts.webhook`, may be empty). Values are
   never logged; an error about `s3-credentials` names line and column only.
-- **Not ready:** a target without a matching entry in `s3-credentials`, or whose host is not
-  among the deployment's egress names when the kernel names them (`config.egressHosts`), raises
+- **Not ready:** a target without a matching entry in `s3-credentials` raises
   `backup.target_not_ready` and is left out with the replicas filled from it; the other targets
-  run.
+  run. A host of a target or the webhook that is not among the egress names the kernel lists
+  (`config.egressHosts`; `host` or `host:443`), or more than 8 hosts, give a warning (log,
+  `status`); whether a name was approved the drone cannot see.
+- **Kernel address:** plain `http://` only to `kern` (the relay of the deployment) or the
+  loopback; otherwise `https://` as by hand.
+- **End:** `SIGTERM` or `SIGINT` end the drone (and `run` by hand) after the step in progress,
+  with exit 0.
+- **Memory:** one line of `changes` is at most `buffer_budget / 2`, in the drone at most 16 MiB.
 - **Refused configuration:** settings that cannot be read or are not allowed, or secrets that are
   not what they should be, change nothing in running operation and raise
   `backup.config_invalid`; at the start nothing runs until a valid configuration comes. A
@@ -333,7 +340,7 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 | `backup.retention_error` | the retention could not be renewed |
 | `backup.snapshot_complete` | (info) a snapshot set is sealed |
 | `backup.config_invalid` | (drone) the configuration or a secret cannot be read or is not allowed; the one in effect stays. Also while a `/data/config.toml` lies on the volume |
-| `backup.target_not_ready` | (drone) a target has no matching keys in `s3-credentials`, or its host is not an egress name; the other targets run |
+| `backup.target_not_ready` | (drone) a target has no matching keys in `s3-credentials`; the other targets run |
 | `backup.target_dead` | (`watch`, `replicate`) no head state for `dead`; not for sealed sets or sets whose chains are all closed |
 | `backup.set_invalid`, `backup.set_without_heads`, `backup.heads_invalid`, `backup.heads_rollback` | (`replicate`, `watch`) a descriptor or head state does not verify, two sets run at once, a set has no head state |
 | `backup.replica_behind`, `backup.replica_error` | (`replicate`) |

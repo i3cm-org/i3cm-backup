@@ -5,7 +5,7 @@
 # Checks: user 10001, the program at /i3cm/i3cm-drone and nothing else to execute (no shell),
 # it runs on a read-only root file system, and started as a drone (the fixed command of a
 # deployment) without a token it creates its signing key in /data, names the public key and
-# waits instead of ending.
+# waits instead of ending; SIGTERM (podman stop) ends it at once with exit 0.
 name: image
 
 on:
@@ -57,21 +57,29 @@ jobs:
           [ "$(grep -Ec '^-..x' "$RUNNER_TEMP/fs.txt")" -eq 1 ]
           if podman run --rm --entrypoint /bin/sh "$img" -c true; then exit 1; fi
           podman run --rm --read-only --network none "$img" /i3cm/i3cm-drone --version
-      - name: Start as a drone without a token
+      - name: Start as a drone without a token, stop it
         run: |
           set -eu
           img=localhost/i3cm-shipper:test
           # a fresh named volume takes owner and mode of /data from the image (10001, 0700)
           podman volume create shipper-data
-          run() {
-            timeout 15 podman run --rm --read-only --network none --user 10001:10001 \
-              --tmpfs /tmp:rw,size=8m -v shipper-data:/data \
-              "$img" "$@" > "$RUNNER_TEMP/out.txt" 2>&1 || echo "exit $?" >> "$RUNNER_TEMP/out.txt"
-            cat "$RUNNER_TEMP/out.txt"
-          }
           # the fixed command of a deployment; the token file is not there yet
-          run /i3cm/i3cm-drone --server http://kern:8480 --token-file /run/secrets/token
+          podman run -d --name drone --read-only --network none --user 10001:10001 \
+            --tmpfs /tmp:rw,size=8m -v shipper-data:/data \
+            "$img" /i3cm/i3cm-drone --server http://kern:8480 --token-file /run/secrets/token
+          sleep 8
+          # still running: it waits for its token, it does not end
+          [ "$(podman inspect --format '{{ .State.Running }}' drone)" = true ]
+          # SIGTERM ends it at the next safe point with exit 0, well before the grace time
+          start=$(date +%s)
+          podman stop --time 20 drone
+          took=$(( $(date +%s) - start ))
+          podman logs drone > "$RUNNER_TEMP/out.txt" 2>&1
+          cat "$RUNNER_TEMP/out.txt"
+          echo "stopped after ${took}s"
+          [ "$took" -lt 10 ]
+          [ "$(podman inspect --format '{{ .State.ExitCode }}' drone)" = 0 ]
           grep -q 'signing key created' "$RUNNER_TEMP/out.txt"
           grep -q 'running as a drone' "$RUNNER_TEMP/out.txt"
-          # still running when the time was up: it waits for its token, it does not end
-          grep -q '^exit 124$' "$RUNNER_TEMP/out.txt"
+          grep -q 'stop signal' "$RUNNER_TEMP/out.txt"
+          podman rm drone

@@ -71,7 +71,7 @@ writes a signed acknowledgement back, which `run` reports as the replica's progr
 
 Pull keeps a taken-over instance away from the copy out of house. Push suits replicas that cannot
 reach in; prefer pushing from a host of its own. Details:
-[shipper/README.md §2](../../shipper/README.md#2-architecture).
+[shipper/README.md §9](../../shipper/README.md#9-commands) (`replicate`).
 
 ## As a drone
 
@@ -90,4 +90,4 @@ retired; see [sets-and-erasure.md](sets-and-erasure.md).
 - Erasure, new sets, retiring old sets: [sets-and-erasure.md](sets-and-erasure.md)
 - Restore: [restore.md](restore.md)
 - Infrastructure backup beside this one: [infrastructure-backup.md](infrastructure-backup.md)
-- Required store permissions and state files: [shipper/README.md §8](../../shipper/README.md#8-operating-notes)
+- Configuration, commands and limits: [shipper/README.md §6](../../shipper/README.md#6-configuration), [§9](../../shipper/README.md#9-commands), [§10](../../shipper/README.md#10-limits)
