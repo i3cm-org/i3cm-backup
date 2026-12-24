@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.3 — 2026-12-24
+
+Checked against kernel 0.12.8 (the oldest supported) and 0.13.0-alpha.1.
 
 ### Shipper
 
@@ -8,6 +10,13 @@
   a hint says how many stay.
 - The drone obeys `paused` in its `base:DroneConfig` (kernel 0.13): it rests, with the alarm
   `backup.paused` and a task on every target of the operator tenant meanwhile.
+  Changes of its configuration take effect after the pause; a restart keeps it.
+
+### Test bench
+
+- `paused` against the real kernel (0.13).
+- An explicit transaction (kernel 0.13) of 6000 documents: not in the backup while it is open, whole
+  under one `seq` once ended, restored with every content; one rolled back leaves nothing.
 
 ## 0.1.0-alpha.2 — 2026-12-24
 

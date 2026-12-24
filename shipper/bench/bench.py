@@ -1975,7 +1975,13 @@ def main():
           "restore without --as onto an instance that holds the tenant's name only: refused (restore.tenant_exists)", f"exit {rc} {out[-400:]}")
     st, _ = other_acme.api("GET", f"/v1/objects/{x}")
     check(st == 404 and other_acme.id != acme.id, "the other acme holds nothing of the backup", st)
-    p = dst.cli("purge-tenant", "acme", "--confirm", "acme", check_rc=False)
+    # the running server may be busy with the tenant just then: the kernel asks for another try
+    for _ in range(5):
+        p = dst.cli("purge-tenant", "acme", "--confirm", "acme", check_rc=False)
+        if p.returncode == 0 or "order.retry" not in p.stderr:
+            break
+        log("purge-tenant: order.retry, tried again")
+        time.sleep(3)
     need(p.returncode == 0, "purge-tenant acme on the restore target", p.stderr[-400:])
     rc, report, out = restore(dst, d_all, "--tenant", "acme", name="after-purge")
     check(rc == 0, "after the other acme is purged the same restore succeeds", f"exit {rc} {out[-400:]}")
