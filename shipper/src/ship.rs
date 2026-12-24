@@ -285,7 +285,8 @@ fn apply_effects(ch: &mut ChainState, key: &SetKey, tenant: &str, effects: Vec<(
         ch.contents = keep;
         for c in gone {
             let name = key.blob_name(&chain, &c.sha256);
-            if !ch.unlisted.contains_key(&name) {
+            // a waiver names bytes: not while another object waits for the same ones
+            if !ch.unlisted.contains_key(&name) && !ch.contents.iter().any(|o| o.sha256 == c.sha256) {
                 ch.waived.insert(name);
             }
         }
@@ -296,6 +297,7 @@ fn apply_effects(ch: &mut ChainState, key: &SetKey, tenant: &str, effects: Vec<(
                 if ch.unlisted.contains_key(&key.blob_name(&chain, &sha256)) || ch.contents.iter().any(|c| c.object == object && c.sha256 == sha256) {
                     continue;
                 }
+                ch.waived.remove(&key.blob_name(&chain, &sha256));
                 ch.contents.push(PendingContent {
                     object,
                     sha256,
@@ -313,6 +315,8 @@ fn apply_effects(ch: &mut ChainState, key: &SetKey, tenant: &str, effects: Vec<(
                 // a redaction of attributes or texts leaves the content as it was
                 if let Some((sha256, size, link)) = replacement {
                     waive(ch, &object, seq);
+                    // read from the beginning, the row of the content names the replacement already
+                    ch.waived.remove(&key.blob_name(&chain, &sha256));
                     let link = link.unwrap_or_default();
                     ch.contents.push(PendingContent {
                         object,
@@ -1360,12 +1364,15 @@ impl Live {
         let other = |e: anyhow::Error| SourceError::Other(format!("{e:#}"));
         let bkey = layout::blob_key(p, name);
         if let Some(m) = self.store.head_full(&bkey).await.map_err(other)? {
-            return Ok(BlobRef {
+            let b = BlobRef {
                 name: name.into(),
                 size: m.size,
                 sha256: if m.parts.is_empty() { m.sha256 } else { None },
                 parts: m.parts,
-            });
+            };
+            // a manifest naming it without a checksum could not be read again
+            b.obj(p).check().map_err(other)?;
+            return Ok(b);
         }
         if c.link.is_empty() || !crate::source::valid_link(&c.link) {
             return Err(SourceError::NotFound);
@@ -1765,10 +1772,7 @@ impl Shipper {
         target.validate_shipping().with_context(|| format!("target {}", target.name))?;
         std::fs::create_dir_all(&cfg.state_dir)?;
         crate::state::note_target(&cfg.state_dir, &target.name)?;
-        let lock_path = cfg.state_dir.join(format!("t-{}.lock", crate::keys::target_hash(&target.name)));
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
-        lock.try_lock()
-            .map_err(|_| anyhow::anyhow!("another process works on target {} ({} is locked)", target.name, lock_path.display()))?;
+        let lock = crate::state::lock_target(&cfg.state_dir, &target.name)?;
         anyhow::ensure!(
             !cfg.trusted_ack_keys.contains(&signer.public_hex()),
             "the drone's signing key is listed in trusted_ack_keys; acknowledgements need keys of their own"
@@ -2056,6 +2060,7 @@ impl Shipper {
             created_at: now,
             predecessor,
             generation,
+            beside: self.cur.is_some(),
         };
         env.put(&*sub, layout::DESCRIPTOR, Signed::sign(&env.signer, KIND_SET, &d)?, now).await?;
         tracing::info!(target = %env.name, set, "new set");
@@ -2349,6 +2354,14 @@ impl Shipper {
         {
             alerts.push(alert("backup.ship_error", "warn", &env.name, None, now, format!("switch to the new set: {e:#}")));
         }
+        // a head state of the running set after the new one began says that it still runs; it may
+        // be missing after a crash
+        if let (Some(c), Some(n)) = (self.cur.as_mut(), &self.next)
+            && now >= n.st.created_at
+            && c.st.heads_at.is_none_or(|t| t < n.st.created_at)
+        {
+            c.heads_due = true;
+        }
         if self.failed.is_none() {
             for live in self.cur.iter_mut().chain(self.next.iter_mut()) {
                 if source_known && !live.st.sealed {
@@ -2370,12 +2383,31 @@ impl Shipper {
                     live.st.sealed_heads = false;
                     live.heads_due = true;
                     let n = snap.len();
-                    live.event(
-                        "",
-                        "backup.snapshot_complete",
-                        "info",
-                        format!("set {} holds every tenant ({n}) up to the snapshot point; sealed", live.st.set),
-                    );
+                    // a chain that rests, or with rows that could not be read, does not reach it
+                    let short: Vec<&str> = snap
+                        .iter()
+                        .filter(|(t, q)| live.st.chains.get(*t).is_some_and(|c| c.complete_seq() < **q))
+                        .map(|(t, _)| t.as_str())
+                        .collect();
+                    let (id, level, detail) = if short.is_empty() {
+                        (
+                            "backup.snapshot_complete",
+                            "info",
+                            format!("set {} holds every tenant ({n}) up to the snapshot point; sealed", live.st.set),
+                        )
+                    } else {
+                        (
+                            "backup.snapshot_incomplete",
+                            "alarm",
+                            format!(
+                                "set {} is sealed, but {} of {n} tenants do not reach the snapshot point: {}",
+                                live.st.set,
+                                short.len(),
+                                short.iter().take(10).copied().collect::<Vec<_>>().join(", ")
+                            ),
+                        )
+                    };
+                    live.event("", id, level, detail);
                 }
                 if !live.st.sealed {
                     live.renew(&env, now, 1000).await;
@@ -2671,11 +2703,13 @@ impl Shipper {
             return Ok(false);
         }
         let caught_up = cur.st.chains.iter().filter(|(_, c)| !c.resting() && !c.out_of_scope).all(|(t, c)| {
-            next.st
-                .chains
-                .get(t)
-                .is_some_and(|n| n.shipped_seq >= c.shipped_seq && n.contents.is_empty() && n.rewound.is_none())
-                && !next.collected.contains_key(t)
+            next.st.chains.get(t).is_some_and(|n| {
+                n.shipped_seq >= c.shipped_seq
+                        && n.contents.is_empty()
+                        && n.rewound.is_none()
+                        // a row the running set could not read either is no reason to wait
+                        && n.unreadable.keys().all(|s| c.unreadable.contains_key(s))
+            }) && !next.collected.contains_key(t)
         });
         // every chain out of the scope compares nothing: a broken scope is no reason to switch
         let blind = !cur.st.chains.is_empty() && cur.st.chains.values().all(|c| c.out_of_scope);

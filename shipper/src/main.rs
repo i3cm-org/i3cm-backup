@@ -659,16 +659,24 @@ async fn main() -> Result<()> {
         }
         Cmd::RetireSet { config, target, set } => {
             let cfg = Config::load(&config)?;
+            // a drone running on this volume writes the state itself: it is only read then
+            let lock = if cfg.state_dir.is_dir() {
+                state::lock_target(&cfg.state_dir, &target).ok()
+            } else {
+                None
+            };
             let st = state::StateFile::new(&cfg.state_dir, &target).load()?;
             let root = store_of(&cfg, &target)?;
             let r = sets::retire_replaced(root, &set, &trusted(&cfg), &st, chrono::Utc::now()).await?;
             if r.refused == 0 && r.deleted > 0 {
                 let _ = keys::Keys::open(&cfg.keys_dir)?.remove(&target, &set);
-                let mut st = st;
-                for o in st.old_sets.iter_mut().filter(|o| o.set == set) {
-                    o.retired = true;
+                if lock.is_some() {
+                    let mut st = st;
+                    for o in st.old_sets.iter_mut().filter(|o| o.set == set) {
+                        o.retired = true;
+                    }
+                    state::StateFile::new(&cfg.state_dir, &target).save(&st)?;
                 }
-                state::StateFile::new(&cfg.state_dir, &target).save(&st)?;
             }
             println!("{}", serde_json::to_string(&r)?);
             if r.refused > 0 {

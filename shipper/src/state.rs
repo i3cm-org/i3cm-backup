@@ -178,6 +178,15 @@ impl ChainState {
     }
 }
 
+/// The lock of a target's state on this volume: one process at a time writes it.
+pub fn lock_target(state_dir: &std::path::Path, target: &str) -> anyhow::Result<std::fs::File> {
+    let path = state_dir.join(format!("t-{}.lock", crate::keys::target_hash(target)));
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+    lock.try_lock()
+        .map_err(|_| anyhow::anyhow!("another process works on target {target} ({} is locked)", path.display()))?;
+    Ok(lock)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alert {
     pub id: String,

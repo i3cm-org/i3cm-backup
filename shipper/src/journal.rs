@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 /// `prev` of the first entry of a chain, and the start of every other hash chain.
 pub const ZERO: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-const ENTRY_PREFIX: &str = "{\"v\":3,\"seq\":";
+pub(crate) const ENTRY_PREFIX: &str = "{\"v\":3,\"seq\":";
 
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))

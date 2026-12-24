@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Shipper
+
+- A snapshot set that does not hold every tenant up to its point says so
+  (`backup.snapshot_incomplete`) instead of calling itself complete.
+- A new set takes over only when it could read every row the old one could.
+- `replicate` no longer reports two running sets while a drone builds a new set beside the old one
+  (sets begun by this version on).
+- `fetch` no longer calls a content waived that still waits for another object with the same bytes.
+- After a crash at the start of a new set the old one gets its head state at once, so it stays the
+  current set.
+- A content whose checksum the store does not name stays out of the manifest, which could not be
+  read again otherwise.
+- `retire-set` beside a running drone no longer writes the drone's state.
+
 ## 0.1.0-alpha.3 — 2026-12-24
 
 Checked against kernel 0.12.8 (the oldest supported) and 0.13.0-alpha.1.

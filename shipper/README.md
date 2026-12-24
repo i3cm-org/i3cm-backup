@@ -149,7 +149,8 @@ part by part. `replicate` renews running sets on the replica in the same way.
 
 **Snapshot.** With `mode = "snapshot"` the drone fixes each tenant's highest `seq` in its first
 round, reads up to it, and seals the set: the last head state has `sealed: true` and the info
-`backup.snapshot_complete` is raised. Tenants that come later are not in it. After sealing the
+`backup.snapshot_complete` is raised (`backup.snapshot_incomplete` when a tenant does not reach the
+point). Tenants that come later are not in it. After sealing the
 drone neither writes nor asks the kernel anything. After a lost state it takes the snapshot
 point from the set's first head state.
 
@@ -468,6 +469,7 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 | `backup.fork` | the target holds manifests the state does not follow |
 | `backup.retention_error` | the retention could not be renewed |
 | `backup.snapshot_complete` | (info) a snapshot set is sealed |
+| `backup.snapshot_incomplete` | (alarm) a snapshot set is sealed, but the named tenants do not reach the snapshot point: a rewound or purged tenant, or rows that cannot be read |
 | `backup.config_invalid` | (drone) the configuration or a secret cannot be read or is not allowed; the one in effect stays. Also while a `/data/config.toml` lies on the volume |
 | `backup.paused` (level `alarm`) | (drone) `paused` is set in the drone's `base:DroneConfig` (kernel 0.13): the drone rests, nothing is backed up |
 | `backup.target_not_ready` | (drone) a target has no matching keys in `s3-credentials`; the other targets run |
@@ -577,8 +579,9 @@ plain text of the tenants: `fetch` creates its directories with mode 0700 and it
   `part_size`; larger contents are fetched once per target.
 - A lost state is rebuilt by reading the set's segments again, part by part; this takes time
   proportional to the set.
-- A manifest names waived contents by their bytes: while the same bytes still wait for another
-  object, or as a replacement read together with its redaction, `fetch` calls its content waived instead of pending.
+- A manifest names waived contents by their bytes: when an object with the same bytes comes after
+  the manifest that waived them, `fetch` calls its content waived instead of pending until it is
+  on the target.
 - Every start leaves two small probe records under retention on each target.
 - A tenant's admin sees nothing of a tenant target's state in the tenant; records of runs and
   tasks lie in the operator tenant.

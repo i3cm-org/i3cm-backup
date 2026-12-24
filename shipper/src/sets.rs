@@ -26,7 +26,7 @@ pub async fn list(root: &dyn ObjectStore) -> Result<Vec<String>> {
 /// caught up, and the last names the successor. Without such a last head state the old set is
 /// replaced only when its drone cannot go on with it: another signing key began the new set (the
 /// volume was lost), or the old one got no head state since the new one began.
-fn has_replaced(new: &SetDescriptor, old: &SetDescriptor, old_heads: &layout::HeadsBody) -> bool {
+pub(crate) fn has_replaced(new: &SetDescriptor, old: &SetDescriptor, old_heads: &layout::HeadsBody) -> bool {
     old_heads.successor.as_deref() == Some(new.set.as_str()) || new.signing_key != old.signing_key || old_heads.at < new.created_at
 }
 

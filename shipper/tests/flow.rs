@@ -2936,3 +2936,131 @@ async fn a_retention_failure_on_an_early_page_is_not_forgotten() {
         }
     }
 }
+
+/// `replicate` during the overlap: a set its drone builds beside the running one is no second drone.
+#[tokio::test]
+async fn a_set_built_beside_the_running_one_is_no_second_drone() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (o, _) = w.k.put_object(&a, "x", Some(bytes(100, 1)));
+    w.round(later(60)).await;
+    w.k.faults().missing.insert(o);
+    w.cfg.targets[0].policy.set.generation = 1;
+    w.start();
+    let (mut rp, _) = replicator(&w, "inhouse", Arc::new(MemStore::new(true)), 0);
+    for i in 0..3 {
+        w.round(later(120 + i * 60)).await;
+        assert!(w.shipper("inhouse").next.is_some());
+        rp.round(later(130 + i * 60)).await.unwrap();
+        assert!(!rp.state.alerts.values().any(|x| x.id == "backup.set_invalid"), "{:?}", rp.state.alerts);
+    }
+    w.k.faults().missing.clear();
+    for i in 0..3 {
+        w.round(later(500 + i * 60)).await;
+        rp.round(later(510 + i * 60)).await.unwrap();
+        assert!(!rp.state.alerts.values().any(|x| x.id == "backup.set_invalid"), "{:?}", rp.state.alerts);
+    }
+    assert!(w.shipper("inhouse").next.is_none());
+}
+
+/// The old set's head state fails when the new one begins, and the drone restarts: it is written
+/// at once, not after `heads_interval`.
+#[tokio::test]
+async fn the_running_set_gets_its_head_state_after_a_crash_at_the_start_of_the_new_one() {
+    let mut w = World::new(&["inhouse"], true, |c| c.heads_interval = std::time::Duration::from_secs(3600)).await;
+    let a = w.k.add_tenant("acme");
+    let (o, _) = w.k.put_object(&a, "x", Some(bytes(100, 1)));
+    w.round(later(60)).await;
+    let old = w.shipper("inhouse").state.set().unwrap().to_string();
+    w.k.faults().missing.insert(o);
+    w.cfg.targets[0].policy.set.generation = 1;
+    w.start();
+    *w.store("inhouse").fail_puts_matching.lock().unwrap() = Some((format!("{old}/heads/"), 1));
+    w.round(later(120)).await;
+    w.start();
+    w.round(later(125)).await;
+    let s = w.shipper("inhouse");
+    let began = s.next.as_ref().unwrap().st.created_at;
+    assert!(s.cur.as_ref().unwrap().st.heads_at.unwrap() >= began);
+    assert_eq!(fetch::newest_set(w.store("inhouse"), &trusted_of(&w), later(130)).await.unwrap(), Some(old));
+}
+
+/// A tenant whose source was rolled back below the snapshot point: sealed, but not called complete.
+#[tokio::test]
+async fn a_snapshot_with_a_chain_at_rest_is_not_called_complete() {
+    let mut w = World::new(&["inhouse"], true, |c| {
+        c.mode = config::Mode::Snapshot;
+        c.max_rows = 5;
+    })
+    .await;
+    let a = w.k.add_tenant("acme");
+    for i in 0..12 {
+        w.k.put_object(&a, &format!("x{i}"), None);
+    }
+    w.round(later(60)).await;
+    assert!(w.chain("inhouse", &a).shipped_seq > 0);
+    w.k.truncate(&a, 0);
+    for i in 0..5 {
+        w.round(later(120 + i * 60)).await;
+    }
+    assert!(w.shipper("inhouse").cur.as_ref().unwrap().st.sealed);
+    let log = w.shipper("inhouse").alerter.log.lock().unwrap().clone();
+    let has = |id: &str| log.iter().any(|x| x["alert"]["id"] == id);
+    assert!(has("backup.snapshot_incomplete") && !has("backup.snapshot_complete"), "{log:?}");
+}
+
+/// Two objects with the same bytes, one purged before they came: the other one's content waits,
+/// it is not waived.
+#[tokio::test]
+async fn bytes_another_object_waits_for_are_not_waived() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (one, _) = w.k.put_object(&a, "one", Some(bytes(100, 1)));
+    let (two, _) = w.k.put_object(&a, "two", Some(bytes(100, 1)));
+    w.k.faults().missing.insert(one.clone());
+    w.k.faults().missing.insert(two.clone());
+    w.round(later(60)).await;
+    w.k.purge_object(&a, &one);
+    w.round(later(120)).await;
+    let out = tempfile::tempdir().unwrap();
+    let rep = fetch::run(w.store("inhouse"), &request(&w, "inhouse", out.path())).await.unwrap();
+    assert!(!rep.chains[0].complete, "{rep:?}");
+    let states: Vec<String> = contents_lines(out.path()).iter().map(|c| c.state.clone()).collect();
+    assert!(states.iter().any(|s| s == "pending") && !states.iter().any(|s| s == "waived"), "{states:?}");
+    // purged as well: now nothing waits for them
+    w.k.purge_object(&a, &two);
+    w.round(later(180)).await;
+    let ch = w.chain("inhouse", &a);
+    assert!(ch.contents.is_empty() && ch.complete_seq() == ch.shipped_seq);
+}
+
+/// A row neither set can read does not hold up the new one.
+#[tokio::test]
+async fn a_row_no_set_can_read_does_not_block_the_new_set() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.txn(
+        &a,
+        vec![mock::MockRow {
+            table: "content".into(),
+            op: "opened".into(),
+            row: serde_json::json!({"objectId": "0b8f", "size": 10, "validFrom": 1}),
+            download: true,
+        }],
+    );
+    w.k.put_object(&a, "y", None);
+    w.round(later(60)).await;
+    let old = w.shipper("inhouse").state.set().unwrap().to_string();
+    w.cfg.targets[0].policy.set.generation = 1;
+    w.start();
+    for i in 0..4 {
+        w.round(later(120 + i * 60)).await;
+    }
+    assert_ne!(w.shipper("inhouse").state.set().unwrap(), old);
+}
+
+#[test]
+fn a_line_like_the_head_of_an_entry_is_refused() {
+    assert!(source::parse_line(r#"{"v":3,"seq":4,"table":"content","op":"opened"}"#).is_err());
+    assert!(source::parse_line(r#"{"seq":4,"table":"content","op":"opened"}"#).is_ok());
+}

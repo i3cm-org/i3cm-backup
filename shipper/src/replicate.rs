@@ -490,6 +490,7 @@ impl Replicator {
         let mut alerts: Vec<Alert> = vec![];
         // the current set: the newest with a valid head state that no other names as predecessor
         let mut with_heads: Vec<HeadsBody> = vec![];
+        let mut descriptors: BTreeMap<String, crate::layout::SetDescriptor> = BTreeMap::new();
         let mut replaced: std::collections::BTreeSet<String> = Default::default();
         let mut replaced_at: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
         let mut newest_without_heads: Option<crate::layout::SetDescriptor> = None;
@@ -507,6 +508,7 @@ impl Replicator {
                 replaced.insert(p.clone());
                 replaced_at.insert(p.clone(), d.created_at);
             }
+            descriptors.insert(set.clone(), d.clone());
             match self.set_round(&set, now, &mut rep, &mut alerts).await {
                 Ok(Some(h)) => {
                     with_heads.push(h);
@@ -520,6 +522,23 @@ impl Replicator {
                 }
             }
         }
+        // a set its drone still builds beside the running one: neither a second running set, nor
+        // the current one, nor the end of its predecessor
+        let building: Vec<String> = with_heads
+            .iter()
+            .filter_map(|h| {
+                let d = descriptors.get(&h.set).filter(|d| d.beside)?;
+                let p = d.predecessor.as_ref()?;
+                let old = with_heads.iter().find(|x| &x.set == p)?;
+                (!crate::sets::has_replaced(d, descriptors.get(p)?, old)).then(|| h.set.clone())
+            })
+            .collect();
+        for b in &building {
+            if let Some(p) = descriptors.get(b).and_then(|d| d.predecessor.as_ref()) {
+                replaced.remove(p);
+            }
+        }
+        with_heads.retain(|h| !building.contains(&h.set));
         // two running sets of one target (two deployments under one name): the target is invalid
         let running: Vec<&str> = with_heads
             .iter()

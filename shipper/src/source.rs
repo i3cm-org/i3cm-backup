@@ -161,6 +161,10 @@ pub enum Line {
 
 pub fn parse_line(l: &str) -> Result<Line, SourceError> {
     let bad = |m: &str| SourceError::Other(format!("malformed line of changes ({m})"));
+    if l.starts_with(crate::journal::ENTRY_PREFIX) {
+        // in a segment it would be taken for the head of an entry
+        return Err(bad("begins like the head of an entry"));
+    }
     let v: Value = serde_json::from_str(l).map_err(|_| bad("not JSON"))?;
     if v["end"].as_bool() == Some(true) {
         return Ok(Line::End {

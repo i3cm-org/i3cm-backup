@@ -252,6 +252,10 @@ pub struct SetDescriptor {
     /// `policy.set.generation` of the target when the set was started.
     #[serde(default)]
     pub generation: u64,
+    /// The drone built it beside its predecessor, which it goes on writing until this one caught
+    /// up: two such sets with head states are no sign of a second drone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub beside: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
