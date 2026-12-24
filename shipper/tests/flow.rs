@@ -3131,4 +3131,16 @@ async fn two_sets_built_beside_the_same_one_are_two_drones() {
     let (mut rp, _) = replicator(&w, "inhouse", Arc::new(MemStore::new(true)), 0);
     rp.round(later(140)).await.unwrap();
     assert!(rp.state.alerts.values().any(|x| x.id == "backup.set_invalid"), "{:?}", rp.state.alerts);
+    // without a head state the other one is only a descriptor left behind, no drone
+    let own = w.shipper("inhouse").state.set().unwrap().to_string();
+    let next = w.shipper("inhouse").next.as_ref().unwrap().st.set.clone();
+    let store = w.store("inhouse");
+    let other = sets_on(&w, "inhouse").await.into_iter().find(|s| *s != own && *s != next).unwrap();
+    store.expire_all();
+    for k in store.keys().iter().filter(|k| k.starts_with(&format!("sets/{other}/heads/"))) {
+        store.delete(k).await.unwrap();
+    }
+    let (mut rp, _) = replicator(&w, "inhouse", Arc::new(MemStore::new(true)), 0);
+    rp.round(later(150)).await.unwrap();
+    assert!(!rp.state.alerts.values().any(|x| x.id == "backup.set_invalid"), "{:?}", rp.state.alerts);
 }

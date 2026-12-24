@@ -524,7 +524,11 @@ impl Replicator {
         }
         // of two sets built beside the same one, or beside one that named another its successor, one
         // belongs to a second drone (a copied volume): both count then
-        let beside = |p: &str| descriptors.values().filter(|d| d.beside && d.predecessor.as_deref() == Some(p)).count();
+        // (a descriptor alone, left by a set that never got a head state, is no drone)
+        let beside = |p: &str| {
+            let of = |h: &&HeadsBody| descriptors.get(&h.set).is_some_and(|d| d.beside && d.predecessor.as_deref() == Some(p));
+            with_heads.iter().filter(of).count()
+        };
         // a set its drone still builds beside the running one: neither a second running set, nor
         // the current one, nor the end of its predecessor
         let building: Vec<String> = with_heads

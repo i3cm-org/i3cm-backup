@@ -153,7 +153,8 @@ enum Cmd {
         kernel: Kernel,
         #[arg(long)]
         target: String,
-        /// Begin even if the current set is not complete, and switch at once.
+        /// Begin even if the current set is not complete, and switch at once. If a set is being
+        /// built already, let that one take over now, however little it holds yet.
         #[arg(long)]
         force: bool,
     },

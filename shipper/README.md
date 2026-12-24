@@ -129,11 +129,15 @@ keeps its state when its store is changed by hand.
 **A new set** begins on `new-set --target T [--force]`, when `policy.set.generation` is raised,
 when the set reaches `policy.set.max_age`, and, with `policy.set.on_rewind = "new-set"`, when a
 chain was rewound. It is built beside the running one from `seq` 1 of every tenant (overlap).
-Once it holds every chain of the old set as far and complete, the old set gets a last head
+Once it holds every chain of the old set as far and complete, and lacks no row the old one could
+read, the old set gets a last head
 state naming its `successor`, and its data key is removed from the volume (after a crash in
 between, at the next start). `new-set` is refused while the current set lacks something the
 source had; `--force` begins anyway and switches as soon as the new set has its first head
-state, so the old set's last head state shows how far it got.
+state, so the old set's last head state shows how far it got. While a set is being built,
+`new-set` is refused; `--force` then lets that set take over with its next head state, however
+little it holds yet: from there on it is the one `fetch` and `replicate` take for the current
+one. It is the way out when the new set alone lacks a row and so never takes over by itself.
 
 **Retention.** A record of a running set with less than half of `policy.lock.days` left is
 locked again for `lock.days` from now. The drone goes through the set in a slow pass (at most

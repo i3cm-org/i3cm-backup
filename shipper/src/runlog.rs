@@ -581,6 +581,23 @@ mod tests {
     const MIN5: Duration = Duration::from_secs(300);
 
     #[test]
+    fn a_record_names_a_sealed_set_by_what_it_holds() {
+        let kind = |alerts: Vec<Alert>| {
+            let mut v = view(vec![tv(5, 5, 5)], alerts);
+            v.sealed = true;
+            let log = TargetLog {
+                last_at: Some(at(0)),
+                set: v.set.clone(),
+                ..Default::default()
+            };
+            let r = record(Some(&log), &v, "backup", at(9), false);
+            r["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(kind(vec![]), ["snapshot_complete"]);
+        assert_eq!(kind(vec![al("backup.snapshot_incomplete", "alarm")]), ["snapshot_incomplete"]);
+    }
+
+    #[test]
     fn own_records_beget_no_record() {
         let run = |id: &str| {
             vec![
