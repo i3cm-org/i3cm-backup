@@ -440,6 +440,41 @@ async fn a_paused_drone_rests_and_says_so() {
     assert_eq!(d.shipped("inhouse", &acme), d.k.seq(&acme), "it goes on where it stopped");
 }
 
+/// A tenant deletes its target right before the pause: its last head state comes after the pause.
+/// A restart keeps the pause.
+#[tokio::test]
+async fn a_target_deleted_before_a_pause_is_finished_after_it() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    let (tid, _) = d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({"plaintext": true})));
+    let own = format!("{acme}/own");
+    d.secret("s3-credentials", entries(&[(&own, "own")]));
+    for s in [0, 10, 20] {
+        d.at(s).await;
+    }
+    d.k.stream_delete(&acme, &tid);
+    d.at(30).await;
+    d.k.pause_drone(true);
+    let heads = d.store_keys(&own, "/heads/");
+    for s in [100, 200] {
+        d.at(s).await;
+        d.r().settle().await;
+    }
+    assert_eq!(d.store_keys(&own, "/heads/"), heads, "nothing written in the pause");
+    d.k.pause_drone(false);
+    d.at(300).await;
+    d.r().settle().await;
+    assert!(d.targets().is_empty() && d.store_keys(&own, "/heads/") > heads);
+    d.k.pause_drone(true);
+    d.at(400).await;
+    let since = d.r().paused.expect("paused");
+    d.start();
+    assert_eq!(d.r().paused, Some(since), "known before the kernel answers");
+    d.at(500).await;
+    assert_eq!(d.r().paused, Some(since));
+}
+
 /// A drone with 250 old records of runs; their ids.
 async fn with_old_runs() -> (Dep, Vec<String>) {
     let mut d = Dep::new(&["inhouse"], settings(json!({"run_retention": "2d"}))).await;

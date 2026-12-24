@@ -262,9 +262,9 @@ pub enum ConfigError {
 pub trait ConfigSource: Send + Sync {
     async fn load(&self) -> Result<Loaded, ConfigError>;
     /// Whether the drone is paused, as last read (`paused` in `base:DroneConfig`); known also
-    /// when the rest of the configuration is refused.
-    fn paused(&self) -> bool {
-        false
+    /// when the rest of the configuration is refused. `None`: not read yet.
+    fn paused(&self) -> Option<bool> {
+        None
     }
 }
 
@@ -288,7 +288,7 @@ impl ConfigSource for FileConfig {
 pub struct KernelConfig {
     source: Arc<HttpSource>,
     layout: Layout,
-    paused: std::sync::atomic::AtomicBool,
+    paused: std::sync::Mutex<Option<bool>>,
 }
 
 impl KernelConfig {
@@ -329,7 +329,7 @@ impl ConfigSource for KernelConfig {
             Err(e) => return Err(ConfigError::Unavailable(e.to_string())),
         };
         // a kernel before 0.13 has no such switch
-        self.paused.store(me["config"]["paused"] == true, std::sync::atomic::Ordering::Relaxed);
+        *self.paused.lock().unwrap_or_else(|e| e.into_inner()) = Some(me["config"]["paused"] == true);
         let mut loaded = from_entry(&me, &self.layout)?;
         let objects = Objects::new(self.source.clone());
         if let Some((mut state, targets)) = crate::discovery::read(&objects, loaded.config.buffer_budget).await? {
@@ -339,8 +339,8 @@ impl ConfigSource for KernelConfig {
         Ok(loaded)
     }
 
-    fn paused(&self) -> bool {
-        self.paused.load(std::sync::atomic::Ordering::Relaxed)
+    fn paused(&self) -> Option<bool> {
+        *self.paused.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -469,7 +469,9 @@ impl Runner {
         } else {
             tracing::info!(public_key = %public, "signing key");
         }
-        let alerts = std::fs::read(alerts_path(&layout)).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+        let alerts: DroneAlerts = std::fs::read(alerts_path(&layout)).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+        // paused before the restart: until the kernel says otherwise
+        let paused = alerts.active.values().find(|a| a.id == "backup.paused").map(|a| a.since);
         let runlog = RunLog::load(&layout.state_dir());
         let objects = Objects::new(source.clone());
         let discovery = crate::tenant_targets::Discovery::load(&layout.state_dir()).unwrap_or_default();
@@ -500,7 +502,7 @@ impl Runner {
             failing: BTreeMap::new(),
             task_log: vec![],
             retention_alert: None,
-            paused: None,
+            paused,
             module_gone: 0,
             module_unavailable: None,
             discovery,
@@ -590,11 +592,11 @@ impl Runner {
         self.next_config = Some(now + chrono::Duration::from_std(CONFIG_EVERY).unwrap_or_default());
         let loaded = self.configs.load().await;
         match (self.configs.paused(), self.paused) {
-            (true, None) => {
+            (Some(true), None) => {
                 tracing::warn!("the drone is paused (base:DroneConfig): nothing is backed up until `paused` is taken back");
                 self.paused = Some(now);
             }
-            (false, Some(since)) => {
+            (Some(false), Some(since)) => {
                 tracing::info!("the drone is no longer paused (since {since}): the backup goes on");
                 self.paused = None;
             }
@@ -638,6 +640,12 @@ impl Runner {
                     self.module = Some(m);
                 } else if self.module.take().is_some() {
                     tracing::warn!("the module backup is gone from the operator tenant; targets come from base:settings again");
+                }
+                if self.paused.is_some() && self.config.is_some() {
+                    // a change takes effect after the pause: applying it may write to a target (a
+                    // deleted one gets its last head state)
+                    self.config_alert = None;
+                    return Ok(());
                 }
                 match self.apply(loaded, now).await {
                     Ok(()) => self.config_alert = None,

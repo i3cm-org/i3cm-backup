@@ -277,7 +277,8 @@ Started with `--token-file` and without `--config` (the fixed command of a deplo
   `keys_dir`, `signing_key_file` and `ca_file` are fixed (`/data/state`, `/data/keys`,
   `/data/signing.key`, `/run/secrets/secret.ca-bundle`) and refused when given;
   `s3.access_key_file` and `s3.secret_key_file` are refused. `drone` defaults to the name of the
-  drone account.
+  drone account. `config.paused` (kernel 0.13) makes the drone rest: no round runs and no change of
+  the configuration takes effect until it is taken back; `status` names since when (`paused`).
 - **Only TLS with names:** every `s3.endpoint` is `https://<host>` on port 443 without a path,
   the webhook `https://<host>/…` on port 443; `http://`, another port, an IP address or a user in
   the address is refused. `path_style` stays `true`.

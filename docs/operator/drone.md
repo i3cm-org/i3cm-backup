@@ -75,7 +75,10 @@ task on every target of the operator tenant. An independent `watch` raises `back
 after its time, as for a drone that is gone.
 
 With `paused: false` the drone goes on where it stopped; nothing is lost as long as the kernel keeps
-it. Do not leave a drone paused for long: the locks of the records run out after `lock.days`.
+it. Changed settings, targets and secrets take effect then as well, and new or deleted targets of
+tenants are found then. A tenant with targets of its own gets no task: tell its administrator. Do not
+leave a drone paused for long: the locks of the records are not renewed and run out, the first of
+them after about a quarter of `lock.days`.
 
 ## The token
 
