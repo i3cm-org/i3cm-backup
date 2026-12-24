@@ -1127,6 +1127,8 @@ impl Runner {
             return;
         };
         let (room, mut hints) = (module.room.clone(), module.hints.clone());
+        // first: a record takes only so many hints
+        hints.splice(0..0, crate::runlog::kept_hint(&self.runlog.kept));
         hints.extend(self.waiting_targets.values().take(WAITING_HINTS_MAX).cloned());
         if self.waiting_targets.len() > WAITING_HINTS_MAX {
             hints.push(format!(
@@ -1206,7 +1208,7 @@ impl Runner {
             self.runlog.retention_at = Some(now);
             changed = true;
             let wrote = self.runlog.targets.values().any(|l| l.last_at.is_some());
-            match crate::runlog::retention(&self.objects, &drone, retention, now, &names).await {
+            match crate::runlog::retention(&self.objects, &drone, retention, now, &names, &mut self.runlog.kept).await {
                 Ok(p) => {
                     if p.deleted > 0 {
                         tracing::info!(deleted = p.deleted, "records of runs older than run_retention deleted");
@@ -1222,8 +1224,8 @@ impl Runner {
                         _ => None,
                     };
                 }
-                // the kernel not reachable for a moment: no alert, another try in five minutes
-                Err(e @ crate::objects::ApiError::Source(_)) => {
+                // the kernel not reachable or busy for a moment: no alert, another try in five minutes
+                Err(e) if matches!(e, crate::objects::ApiError::Source(_)) || crate::runlog::busy(&e) => {
                     tracing::warn!("retention of the records of runs: {e}; tried again in 5 minutes");
                     let back = chrono::Duration::from_std(every).unwrap_or_default() - chrono::Duration::minutes(5);
                     self.runlog.retention_at = Some(now - back.max(chrono::Duration::zero()));

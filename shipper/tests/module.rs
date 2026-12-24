@@ -10,7 +10,7 @@ use i3cm_shipper::source::HttpSource;
 use i3cm_shipper::store::{MemStore, ObjectStore, S3Keys};
 use i3cm_shipper::tasks::Done;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 const TOKEN: &str = "drone-token-1";
@@ -403,6 +403,109 @@ async fn retention_reads_past_one_page_and_only_the_drones_own() {
     let mine = runs.iter().filter(|r| r["drone"] == "backup-1").count();
     let theirs = runs.iter().filter(|r| r["drone"] == "other").count();
     assert_eq!((mine, theirs), (1, 600), "every old record of the drone goes (a full one after the cut-off exists)");
+}
+
+/// A drone with 250 old records of runs; their ids.
+async fn with_old_runs() -> (Dep, Vec<String>) {
+    let mut d = Dep::new(&["inhouse"], settings(json!({"run_retention": "2d"}))).await;
+    d.k.install_module(&d.ops);
+    d.target("inhouse", json!({"plaintext": true}), None);
+    d.at(0).await;
+    for i in 0..250 {
+        d.k.insert_object(json!({"backup:Run": {"drone": "backup-1", "target": "inhouse", "at": format!("2000-01-01T00:{:02}:{:02}.000000Z", i / 60, i % 60), "full": false}}));
+    }
+    let old =
+        d.k.objects_of("backup:Run")
+            .into_iter()
+            .filter(|r| r.1["at"].as_str().unwrap().starts_with("2000"))
+            .map(|r| r.0)
+            .collect();
+    d.k.module().attempts.clear();
+    (d, old)
+}
+
+impl Dep {
+    fn left(&self, old: &[String]) -> BTreeSet<String> {
+        self.k.objects_of("backup:Run").into_iter().map(|r| r.0).filter(|id| old.contains(id)).collect()
+    }
+    /// Orders sent that delete something, since the last call.
+    fn delete_orders(&self) -> usize {
+        std::mem::take(&mut self.k.module().attempts).iter().filter(|o| o["ops"][0]["op"] == "delete").count()
+    }
+}
+
+#[tokio::test]
+async fn a_record_something_refers_to_does_not_stop_the_retention() {
+    for named in [true, false] {
+        let (mut d, old) = with_old_runs().await;
+        let held = BTreeSet::from([old[3].clone(), old[4].clone(), old[200].clone()]);
+        {
+            let mut m = d.k.module();
+            m.referenced = held.clone();
+            m.referenced_named = named;
+        }
+        d.at(3600 + 10).await;
+        assert_eq!(d.left(&old), held, "all others are gone");
+        let n = d.delete_orders();
+        assert!(if named { n == 6 } else { n < 50 }, "{n} orders");
+        assert!(d.r().retention_alert.is_none());
+        let hint = i3cm_shipper::runlog::kept_hint(&d.r().runlog.kept).expect("a hint");
+        assert!(hint.starts_with("3 records of runs stay") && hint.contains("object.referenced"), "{hint}");
+        // not tried again within the day
+        d.at(2 * 3600 + 20).await;
+        assert_eq!((d.delete_orders(), d.r().runlog.kept.len()), (0, 3));
+        // nothing refers to them any more: they go, and the hint with them
+        d.k.module().referenced.clear();
+        d.at(26 * 3600).await;
+        d.at(28 * 3600).await;
+        assert!(d.left(&old).is_empty() && d.r().runlog.kept.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_missing_right_to_delete_records_is_an_alert() {
+    let (mut d, old) = with_old_runs().await;
+    let denied = |ty: &str, ids| Some((404, "rights.denied".into(), json!({"art": "delete", "type": ty}), ids));
+    d.k.module().no_delete = denied("backup:Run", None);
+    d.at(3600 + 10).await;
+    assert_eq!((d.left(&old).len(), d.delete_orders()), (250, 1), "one try");
+    assert!(d.r().retention_alert.as_ref().is_some_and(|a| a.contains("rights.denied")), "{:?}", d.r().retention_alert);
+    assert!(d.r().runlog.kept.is_empty());
+    // the oldest records carry a part of another module the drone may not delete: they stay
+    let held: BTreeSet<String> = old[..4].iter().cloned().collect();
+    d.k.module().no_delete = denied("other:Part", Some(held.clone()));
+    d.at(2 * 3600 + 20).await;
+    assert_eq!(d.left(&old), held);
+    // tried again after a day, alone: still a hint, no alert
+    d.delete_orders();
+    d.at(27 * 3600).await;
+    assert!(d.delete_orders() > 0);
+    assert!(d.r().retention_alert.is_none() && held.iter().all(|id| d.r().runlog.kept.contains_key(id)));
+}
+
+#[tokio::test]
+async fn a_busy_kernel_puts_the_retention_off() {
+    let (mut d, old) = with_old_runs().await;
+    d.k.module().no_delete = Some((409, "tenant.busy".into(), json!({}), None));
+    d.at(3600 + 10).await;
+    assert_eq!((d.left(&old).len(), d.delete_orders()), (250, 1), "one try");
+    assert!(d.r().retention_alert.is_none() && d.r().runlog.kept.is_empty());
+    d.k.module().no_delete = None;
+    d.at(3600 + 10 + 301).await;
+    assert!(d.left(&old).is_empty(), "again after five minutes");
+}
+
+#[tokio::test]
+async fn many_records_that_stay_cost_a_bounded_number_of_orders() {
+    let (mut d, old) = with_old_runs().await;
+    let held: BTreeSet<String> = old.iter().step_by(2).cloned().collect();
+    d.k.module().referenced = held.clone();
+    for i in 0..30 {
+        d.at(3600 + 10 + i * 10).await;
+        assert!(d.delete_orders() <= 50 + 250);
+    }
+    assert_eq!(d.left(&old), held);
+    assert_eq!(d.r().runlog.kept.len(), held.len());
 }
 
 #[tokio::test]

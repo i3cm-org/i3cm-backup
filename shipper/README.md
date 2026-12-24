@@ -357,7 +357,10 @@ its targets from objects instead of the settings, every 60 s with the rest of it
   only wrote or deleted records of runs count as no progress, so records beget no records (a
   deletion names no type: the drone remembers the ids it deleted). The drone deletes its own
   records older than `run_retention` (at least 2 d), never the newest full record of a target nor
-  any after it; records of a target no longer configured go after twice the retention. It lists
+  any after it; records of a target no longer configured go after twice the retention. A record
+  the kernel refuses to delete, because something refers to it for example, stays; the others go,
+  and a hint in the next records names how many stay and the first of them. Such a record is tried
+  again after a day. It lists
   them narrowed to itself, and runs again at once while more wait. When it cannot read its own
   records (the profile lacks `read` on `backup:Run`), `backup.config_invalid` says so.
   `/data/state/runlog.json` remembers what was last recorded. Details of alerts in a record are
@@ -469,7 +472,7 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 | `backup.config_invalid` per target | (drone with the module `backup`) a `backup:Target` object fails a check; the other targets run |
 | `backup.config_invalid`, key `module-unreadable` | (drone with the module `backup`) no `backup:Target` object is readable; the instance targets of the settings keep running |
 | `backup.config_invalid`, key `nothing-runs` (level `alarm`) | (drone with the module `backup`) no target runs: the drone backs up nothing |
-| `backup.config_invalid`, key `run-retention` | (drone with the module `backup`) the drone cannot read its records of runs, or the kernel refused their retention; a kernel not reachable for a moment raises none (another try in 5 minutes) |
+| `backup.config_invalid`, key `run-retention` | (drone with the module `backup`) the drone cannot read its records of runs, or the kernel refused their retention as a whole (the right to delete them is missing, say); single records it refuses are a hint, and a kernel not reachable or busy for a moment raises none (another try in 5 minutes) |
 | `backup.config_invalid` (module unreadable) | (drone with the module `backup`) the module's objects could not be read for 10 minutes (a holder the drone may not read, say); the configuration in effect stays |
 | `backup.target_dead` | (`watch`, `replicate`) no head state for `dead`; not for sealed sets or sets whose chains are all closed |
 | `backup.set_invalid`, `backup.set_without_heads`, `backup.heads_invalid`, `backup.heads_rollback` | (`replicate`, `watch`) a descriptor or head state does not verify, two sets run at once, a set has no head state |

@@ -90,6 +90,12 @@ pub struct ModuleMock {
     pub no_rooms_route: bool,
     /// Ids a batch read leaves out (in `missing`), as for an object not readable for a moment.
     pub hidden: BTreeSet<String>,
+    /// Objects something refers to: deleting one is refused (`409 object.referenced`).
+    pub referenced: BTreeSet<String>,
+    /// The refusals of `referenced` name the object in their params.
+    pub referenced_named: bool,
+    /// Refuse to delete these (`None`: any object) with status, error id and params.
+    pub no_delete: Option<(u16, String, Value, Option<BTreeSet<String>>)>,
     /// Every order applied, as sent.
     pub orders: Vec<Value>,
     /// Every order sent, applied or refused.
@@ -427,6 +433,15 @@ impl MockKernel {
                 }
                 "delete" => {
                     let id = id_of(&op["id"]);
+                    if m.referenced.contains(&id) {
+                        let params = if m.referenced_named { json!({"id": id}) } else { json!({}) };
+                        return Err(refused(409, "object.referenced", params));
+                    }
+                    if let Some((status, error, params, ids)) = &m.no_delete
+                        && ids.as_ref().is_none_or(|i| i.contains(&id))
+                    {
+                        return Err(refused(*status, error, params.clone()));
+                    }
                     objects.remove(&id).ok_or_else(|| refused(404, "object.not_found", json!({"id": id})))?;
                     // as kernel 0.12.8 writes a delete: the change and the object's state only
                     rows.push(MockKernel::row("object_change", "opened", json!({"objectId": id, "txn": txn, "kind": 2})));

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Shipper
+
+- An old record of a run the kernel refuses to delete no longer stops the deletion of the others;
+  a hint says how many stay.
+
 ## 0.1.0-alpha.2 — 2026-12-24
 
 ### Shipper

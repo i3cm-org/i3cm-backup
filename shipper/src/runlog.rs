@@ -140,6 +140,9 @@ pub struct RunLog {
     pub targets: BTreeMap<String, TargetLog>,
     /// When the retention last ran.
     pub retention_at: Option<DateTime<Utc>>,
+    /// Old records the kernel refuses to delete.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kept: Kept,
 }
 
 impl RunLog {
@@ -388,16 +391,103 @@ pub struct Pass {
     pub more: bool,
 }
 
+/// Old records the kernel refuses to delete, because something refers to them for example: when
+/// each was last tried, and the reason. They are tried again after a day.
+pub type Kept = BTreeMap<String, (DateTime<Utc>, String)>;
+
+/// What an administrator should know: records that stay beyond their retention.
+pub fn kept_hint(kept: &Kept) -> Option<String> {
+    let (id, (_, why)) = kept.first_key_value()?;
+    Some(cut(&format!(
+        "{} records of runs stay beyond run_retention, the kernel refuses to delete them; the first: {id} ({why})",
+        kept.len()
+    )))
+}
+
+/// Refused orders per pass, at most; the next pass goes on.
+const REFUSED_MAX: usize = 50;
+
+/// The kernel is busy for a moment: the same order may pass later.
+pub fn busy(e: &ApiError) -> bool {
+    matches!(e.id(), "tenant.busy" | "order.retry")
+}
+
+/// The drone may not delete records of runs at all. The kernel names the type the right is missing
+/// for: another one is a part someone else put on a single record.
+fn no_right(e: &ApiError) -> bool {
+    let ApiError::Refused { id, body, .. } = e else { return false };
+    id == "rights.denied" && body["params"]["type"].as_str().is_none_or(|t| t == objects::RUN)
+}
+
+/// Whether a refusal may concern single objects of an order. The status alone does not tell: a
+/// missing right is a 404 as well.
+fn concerns_objects(e: &ApiError) -> bool {
+    matches!(e.status(), Some(404 | 409 | 422)) && !busy(e) && !no_right(e)
+}
+
+/// Delete `gone`. An order is all or nothing: a refused one goes again without the object the
+/// kernel names, or is halved until the refused records stand alone.
+async fn delete(objects: &Objects, gone: &[String], now: DateTime<Utc>, kept: &mut Kept) -> Result<Pass, ApiError> {
+    kept.retain(|id, _| gone.contains(id));
+    let due: Vec<String> = gone
+        .iter()
+        .filter(|id| kept.get(*id).is_none_or(|(at, _)| now - *at >= chrono::Duration::days(1)))
+        .cloned()
+        .collect();
+    let mut p = Pass::default();
+    let (mut refused, mut settled) = (0, 0);
+    let mut todo: Vec<Vec<String>> = due.chunks(DELETE_BATCH).rev().map(<[String]>::to_vec).collect();
+    while let Some(mut chunk) = todo.pop() {
+        for id in &chunk {
+            note_run(id);
+        }
+        let e = match objects.order(chunk.iter().map(|id| json!({"op": "delete", "id": id})).collect()).await {
+            Ok(_) => {
+                p.deleted += chunk.len();
+                continue;
+            }
+            Err(e) if concerns_objects(&e) => e,
+            Err(e) => return Err(e),
+        };
+        refused += 1;
+        let named = match &e {
+            ApiError::Refused { body, .. } => body["params"]["id"].as_str().and_then(|n| chunk.iter().position(|id| id == n)),
+            ApiError::Source(_) => None,
+        };
+        if let Some(i) = named.or((chunk.len() == 1).then_some(0)) {
+            let id = chunk.remove(i);
+            settled += 1;
+            if e.id() == "object.not_found" {
+                kept.remove(&id);
+            } else {
+                kept.insert(id, (now, e.id().to_string()));
+            }
+            if !chunk.is_empty() {
+                todo.push(chunk);
+            }
+        } else {
+            let b = chunk.split_off(chunk.len() / 2);
+            todo.extend([b, chunk]);
+        }
+        if refused >= REFUSED_MAX {
+            break;
+        }
+    }
+    p.more = !todo.is_empty() && (p.deleted > 0 || settled > 0);
+    Ok(p)
+}
+
 /// Delete the drone's own records older than `retention`, never the newest full one of a target
 /// nor those after it; records of targets no longer in `current` go after twice the retention.
 /// The list is narrowed to the drone on the kernel (`where` with a period on `at`).
-pub async fn retention(objects: &Objects, drone: &str, retention: Duration, now: DateTime<Utc>, current: &BTreeSet<String>) -> Result<Pass, ApiError> {
+pub async fn retention(objects: &Objects, drone: &str, retention: Duration, now: DateTime<Utc>, current: &BTreeSet<String>, kept: &mut Kept) -> Result<Pass, ApiError> {
     let span = chrono::Duration::from_std(retention).unwrap_or_default();
     let cut = now - span;
     let mine = format!("drone = {}", objects::literal(drone));
     let q = format!("where={}&attr=at&to={}", objects::enc(&mine), objects::enc(&objects::time(cut)));
     let (ids, more) = objects.list(objects::RUN, &q, RETENTION_MAX).await?;
     if ids.is_empty() {
+        kept.clear();
         return Ok(Pass::default());
     }
     let found = runs_of(objects, &ids, drone).await?;
@@ -412,15 +502,9 @@ pub async fn retention(objects: &Objects, drone: &str, retention: Duration, now:
         }
     }
     let gone = to_delete(&found, &newer_full, current, cut - span);
-    let mut n = 0;
-    for chunk in gone.chunks(DELETE_BATCH) {
-        for id in chunk {
-            note_run(id);
-        }
-        objects.order(chunk.iter().map(|id| json!({"op": "delete", "id": id})).collect()).await?;
-        n += chunk.len();
-    }
-    Ok(Pass { deleted: n, more: more && n > 0 })
+    let mut p = delete(objects, &gone, now, kept).await?;
+    p.more |= more && p.deleted > 0;
+    Ok(p)
 }
 
 /// Whether the drone can read its own records: one of them, any age.
