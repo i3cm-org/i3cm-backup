@@ -560,9 +560,9 @@ plain text of the tenants: `fetch` creates its directories with mode 0700 and it
   and `shipper/contents.ndjson`.
 - **`verify-export`** reads every file line by line and checks what the restore checks on the
   directory alone; it cannot check the tables, columns and modules of the instance restored into.
-- **The restore's exit codes** (kernel): 0 restored; 3 every tenant that failed was refused
-  because the instance holds its id or name already (`restore.tenant_exists`; kernels before
-  0.12.10 exit 1 here); 1 a tenant failed otherwise (also mixed with `restore.tenant_exists`); 8
+- **The restore's exit codes** (kernel): 0 restored; 1 a tenant failed, also when the
+  instance holds its id or name already (`restore.tenant_exists` in the report; a later kernel may
+  exit 3 when every failure is of that kind, as of 0.12.10 and 0.13.0-alpha.1 none does); 8
   restored, but contents were missing in the directory and are lost (`content.lost`); 9 the
   `--report` file could not be written. The others are restored in any case; the report names
   each tenant with its result.

@@ -123,8 +123,8 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
    refused with exit 2 and write nothing. Two tenants of one name in a set's list are covered by
    the flow tests only.
 8. **Never over an existing tenant:** `--as acme=<an existing name>` beside `--tenant beta`
-   refuses acme (`restore.tenant_exists`) and restores beta, the report names both, exit 3
-   (kernels before 0.12.10: 1); the
+   refuses acme (`restore.tenant_exists`) and restores beta, the report names both, exit 1
+   (or 3, planned for a later kernel); the
    existing tenant is unchanged. The same without `--as` where the id exists, and where only the
    name exists; after `purge-tenant` of the other tenant the same call succeeds.
 9. **Phase contents by origin:** `restore --phase rows --as acme=acme-b` while `acme` exists;

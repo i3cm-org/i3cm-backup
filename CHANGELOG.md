@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- The exit codes of `i3cm-server restore`: a tenant that exists already is exit 1 with every kernel
+  so far, not 3 from kernel 0.12.10 on.
+
 ## 0.1.0-alpha.4 — 2026-12-24
 
 Checked against kernel 0.12.8 (the oldest supported) and 0.13.0-alpha.1.

@@ -51,9 +51,9 @@ transaction number of that tenant:
 i3cm-server restore --tenant NAME [--as NEW] --from DIR [--until SEQ]
 ```
 
-- Exit codes: 0 restored; 3 the only failures are tenants the instance holds already by id or
-  name (`restore.tenant_exists`; kernels before 0.12.10 exit 1 here); 1 a tenant failed
-  otherwise; 8 restored, but contents were missing and are lost (they answer `content.lost`); 9
+- Exit codes: 0 restored; 1 a tenant failed, also when the instance holds it already by id or
+  name (`restore.tenant_exists` in the report; a later kernel may exit 3 when that is the only
+  kind of failure); 8 restored, but contents were missing and are lost (they answer `content.lost`); 9
   the `--report` file could not be written. Run
   `i3cm-shipper verify-export --complete DIR` before it: exit 8 then means contents waived in the
   backup.

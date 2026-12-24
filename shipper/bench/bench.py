@@ -1957,10 +1957,10 @@ def main():
     rc, report, out = restore(dst, d_all, "--tenant", "acme", "--tenant", "beta", "--as", "acme=acme-fast", "--as", "beta=beta-other",
                               name="clash-as")
     ra, rb = tenant_report(report, "acme"), tenant_report(report, "beta")
-    # 3 when every failure is restore.tenant_exists; kernels before 0.12.10 exit 1
+    # exit 1; 3 when every failure is restore.tenant_exists is planned for a later kernel
     check(rc in (1, 3) and "restore.tenant_exists" in json.dumps(ra.get("error")) and not rb.get("error")
           and len(report.get("tenants", [])) == 2,
-          "--as acme=<an existing name> beside --tenant beta: acme refused (restore.tenant_exists), beta restored, the report names both, exit 3 (1 before 0.12.10)",
+          "--as acme=<an existing name> beside --tenant beta: acme refused (restore.tenant_exists), beta restored, the report names both, exit 1 (or 3 on a later kernel)",
           f"exit {rc} acme {json.dumps(ra)[:300]} beta {json.dumps(rb.get('error'))[:200]}")
     check(tenant_exists(dst, "beta-other"), "beta-other is there")
     d = diff(snap_fast, fast.snapshot([x, q]))
@@ -2127,7 +2127,7 @@ def main():
     check(c == 404 and b"content.lost" in bd and ck == 200, "W answers 404 content.lost, the other content is there",
           f"{c} {bd[:120]!r} {ck}")
     rows = {t["id"]: t for t in cdr.tenants(dst)}
-    # kernels before 0.12.10 leave contentsPending out while it is false: missing counts as false
+    # the kernel leaves contentsPending out while it is false: missing counts as false
     check(wr.id in rows and rows[wr.id].get("contentsPending") in (False, None), "no marker stays (contentsPending false)", rows.get(wr.id))
     def unavailable():
         return [a_ for a_ in (cdr.status().get("alerts") or {}).values() if "content_unavailable" in json.dumps(a_) and gone in json.dumps(a_)]
