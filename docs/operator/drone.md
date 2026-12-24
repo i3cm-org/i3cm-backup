@@ -78,7 +78,7 @@ With `paused: false` the drone goes on where it stopped; nothing is lost as long
 it. Changed settings, targets and secrets take effect then as well, and new or deleted targets of
 tenants are found then. A tenant with targets of its own gets no task: tell its administrator. Do not
 leave a drone paused for long: the locks of the records are not renewed and run out, the first of
-them after about a quarter of `lock.days`.
+them after about a quarter of `lock.days` at the earliest.
 
 ## The token
 

@@ -40,6 +40,7 @@ leaves that out.
 | `BENCH_LARGE` | `1` | `0` leaves out the case with one large content |
 | `BENCH_LARGE_MIB` | `256` | size of that content |
 | `BENCH_RSS_MAX_MIB` | `256` | the most resident memory the shipper (drone and `fetch`) may reach in that case |
+| `BENCH_TX_FILES` | `6000` | documents of the case with an explicit transaction; `0` leaves it out |
 | `BENCH_DRONE` | `1` | `0` leaves out the case with the drone image |
 | `BENCH_MODULE` | `1` | `0` leaves out the case with the module `backup` (needs node 22.18 or later for `module/check.sh`) |
 | `BENCH_DRONE_IMAGE` | (built) | the drone image to run; otherwise `shipper/Dockerfile` is built as `i3cm-shipper-bench/drone:local` (cached by Docker, kept like the kernel image) |
@@ -179,9 +180,17 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
     Without an entry in `s3-credentials` it waits for the operator (a hint, no alert); with the
     entry (endpoint and bucket) the drone ships `acme` to the fixed prefix `<acme id>/tt/`, from
     where it is fetched and restored as `acme-tt` and compared. A bucket changed by the tenant's
-    admin gives `backup.target_not_ready`; changed back, the target runs again. Deleted, it gets a
+    admin gives `backup.target_not_ready`; changed back, the target runs again. With `paused` in the
+    drone's `base:DroneConfig` (left out on kernels before 0.13) the alarm `backup.paused` and a
+    task on `mods` appear and nothing is written to the target; taken back, both end and it is
+    written again. Deleted, it gets a
     last head state and nothing is written after it.
-15. **A large content** (`BENCH_LARGE`): one content of 256 MiB (an upload session in parts) is
+15. **An explicit transaction** (`BENCH_TX_FILES`; left out on kernels before 0.13): a transaction
+    writes 6000 documents with contents and changes an existing object twice. While it is open, the
+    change stream holds nothing of it, and a restore of that state equals the source and leaves no
+    lock behind. Ended, all of it comes under the one `seq` of its end, is shipped and fetched
+    within `BENCH_RSS_MAX_MIB` and restored with every content. One rolled back leaves nothing.
+16. **A large content** (`BENCH_LARGE`): one content of 256 MiB (an upload session in parts) is
     shipped, fetched and restored with its hash; the peak resident memory of the drone and of
     `fetch` stays within `BENCH_RSS_MAX_MIB`.
 

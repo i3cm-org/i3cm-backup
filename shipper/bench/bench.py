@@ -14,6 +14,7 @@ run, MinIO and the kernel's operator secret come from env files (mode 0600) in t
 directory. Run it on a Docker host you do not share with untrusted users.
 """
 
+import concurrent.futures
 import datetime
 import hashlib
 import json
@@ -65,6 +66,8 @@ UPLOAD_PART = 64 << 20
 # optional cases: a content of 256 MiB with the shipper's memory measured; the drone image
 LARGE = os.environ.get("BENCH_LARGE", "1") == "1"
 LARGE_MIB = int(os.environ.get("BENCH_LARGE_MIB", "256"))
+# documents of the case with an explicit transaction (0 leaves it out)
+TX_FILES = int(os.environ.get("BENCH_TX_FILES", "6000"))
 RSS_MAX_MIB = int(os.environ.get("BENCH_RSS_MAX_MIB", "256"))
 DRONE_IMAGE = os.environ.get("BENCH_DRONE_IMAGE", "")
 DRONE = os.environ.get("BENCH_DRONE", "1") == "1"
@@ -1235,12 +1238,12 @@ def module_case(holder_pub):
     check(c1 - c0 == 0 if foreign == 0 else c1 - c0 <= foreign,
           "records of runs and their deletion beget no records (three passes of the retention)",
           f"{c1 - c0} records not full after {foreign} other transactions")
-    tenant_target_case(k, acme, tok, keys, ca, endpoint, holder_pub, vol, status, runs, wait)
+    tenant_target_case(k, acme, did, tok, keys, ca, endpoint, holder_pub, vol, status, runs, wait)
     docker("stop", "-t", "30", name, check_rc=False, timeout=90)
     k.stop()
 
 
-def tenant_target_case(k, acme, tok, keys, ca, endpoint, holder_pub, vol, status, runs, wait):
+def tenant_target_case(k, acme, did, tok, keys, ca, endpoint, holder_pub, vol, status, runs, wait):
     """A tenant target from the tenant's change stream: the tenant's admin creates target and
     holder in acme; it waits for the operator; with the operator's entry the drone ships acme to
     the fixed prefix; fetch and restore from it; a bucket that does not match the entry; the
@@ -1314,6 +1317,8 @@ def tenant_target_case(k, acme, tok, keys, ca, endpoint, holder_pub, vol, status
         p_ = sh([SHIPPER, "sets", "--config", host.config, "--target", tt], check_rc=False, quiet=True)
         return {s_["set"]: (s_.get("heads_at"), s_.get("objects")) for s_ in js(p_.stdout.encode())} if p_.returncode == 0 else {}
 
+    pause_case(k, admin, did, tok, tt, status, sets_info, wait)
+
     # the target deleted: a last head state, then nothing more
     before = time.time()
     r = admin.api("POST", "/v1/orders", {"ops": [{"op": "delete", "id": t_tt}]})
@@ -1330,6 +1335,165 @@ def tenant_target_case(k, acme, tok, keys, ca, endpoint, holder_pub, vol, status
         time.sleep(25)
         i2 = sets_info()
         check(i1 == i2 and i1, "nothing is written after the last head state", f"{json.dumps(i1)[:300]} {json.dumps(i2)[:300]}")
+
+
+def pause_case(k, admin, did, tok, tt, status, sets_info, wait):
+    """`paused` in the drone's base:DroneConfig (kernel 0.13): nothing goes to any target, with an
+    alarm and a task, until it is taken back."""
+    st, _, b = http("GET", k.base + "/v1/drones/me", tok)
+    if "paused" not in (js(b).get("config") or {}):
+        log("this kernel has no switch `paused`: the case is left out")
+        return
+    ops = Tenant(k, "ops", k.token("ops"))
+
+    def switch(on):
+        ops.order([{"op": "update", "id": did, "types": {"base:DroneConfig": {"paused": on}}}], f"paused: {on}")
+
+    def state():
+        s_ = status()
+        task = (((s_.get("module") or {}).get("targets") or {}).get("mods") or {}).get("task") or ""
+        return bool(s_.get("paused")), "backup.paused" in json.dumps(s_.get("alerts")), "paused" in task
+
+    switch(True)
+    if not wait(lambda: state() == (True, True, True), "paused: the alarm is open and mods carries a task", 200):
+        return
+    check(True, "paused: the alarm is open and mods carries a task")
+    i1 = sets_info()
+    admin.create("written in the pause")
+    time.sleep(75)
+    i2 = sets_info()
+    check(i1 and i1 == i2 and state()[0], "paused: nothing is written to the target, not even a head state",
+          f"{json.dumps(i1)[:300]} {json.dumps(i2)[:300]}")
+    switch(False)
+    if wait(lambda: state() == (False, False, False) and sets_info() != i2, "taken back: alarm and task end, the target is written again", 200):
+        check(True, "taken back: alarm and task end, the target is written again")
+
+
+# ---------------------------------------------------------------- an explicit transaction
+
+
+def transaction_case(src, dst, reader, holder_pub, minio):
+    """Explicit transactions (kernel 0.13): one of BENCH_TX_FILES documents with contents is not in
+    the backup while it is open, comes whole under one seq once it ends, and is restored; one
+    rolled back leaves nothing."""
+    t = src.init_tenant("txn")
+    st, r = t.api("GET", "/v1/transactions")
+    if st != 200:
+        log(f"this kernel has no explicit transactions ({st}): the case is left out")
+        return
+    before = t.create("Before", (b"before " + os.urandom(100), "b.bin", "application/octet-stream"), "text before")
+    beside = t.create("Beside")
+    did, tok = reader("bench-txn", {"tenants": [t.id]})
+    d = Drone("bench-txn", tok, "txn", "bench-txn", True, holder_pub, keygen("signing-keygen", "sign-txn.key"), minio)
+    sh([SHIPPER, "init-bucket", "--config", d.config, "--target", d.target])
+    d.start(src)
+    d.caught_up(src, {t.id})
+
+    def seq():
+        return next(x["seq"] for x in d.tenants(src) if x["id"] == t.id)
+
+    def begin():
+        st_, x = t.api("POST", "/v1/transactions", {"ttl": 3600})
+        need(st_ in (200, 201) and x.get("id"), "begin a transaction", x)
+        return x["id"]
+
+    def order(tx, ops, what):
+        st_, x = t.api("POST", "/v1/orders", {"ops": ops, "transaction": tx})
+        need(st_ in (200, 201), what, x)
+        return x
+
+    def doc(ref, title, ticket):
+        return [{"op": "create", "ref": ref, "types": {DOC: {"title": title}}},
+                {"op": "content", "id": ref, "ticket": ticket, "mediaType": "application/octet-stream", "filename": f"{ref}.bin"}]
+
+    # one rolled back
+    tx = begin()
+    lost = order(tx, doc("a", "Rolled back", t.upload(b"rolled back " + os.urandom(50), "a.bin", "application/octet-stream")),
+                 "an order in the transaction")["created"]["a"]
+    st, x = t.api("POST", f"/v1/transactions/{tx}/rollback")
+    need(st == 200, "roll the transaction back", x)
+
+    # a large one: documents with contents, and an existing object written twice
+    t0 = time.time()
+    tx = begin()
+    order(tx, [{"op": "update", "id": before, "types": {DOC: {"title": "Changed once"}}}], "a change of an existing object")
+    made, hashes = [], {}
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for i in range(0, TX_FILES, 100):
+            datas = [b"file %d " % n + os.urandom(2000) for n in range(i, min(i + 100, TX_FILES))]
+            tickets = list(pool.map(lambda x_: t.upload(x_, "f.bin", "application/octet-stream"), datas))
+            ops = [o for n, tk in enumerate(tickets) for o in doc(f"f{n}", f"File {i + n}", tk)]
+            created = order(tx, ops, "an order of many documents")["created"]
+            for n, x_ in enumerate(datas):
+                made.append(created[f"f{n}"])
+                hashes[created[f"f{n}"]] = sha(x_)
+    order(tx, [{"op": "update", "id": before, "types": {DOC: {"title": "Changed twice"}}}], "a second change of it")
+    log(f"transaction: {len(made)} documents written in {time.time() - t0:.0f}s")
+
+    # open: the backup goes on without it
+    t.update(beside, title="Beside, changed")
+    d.caught_up(src, {t.id})
+    s_open = seq()
+    snap_open = t.snapshot([before, beside])
+    raw = b"\n".join(route_lines(src, tok, t.id))
+    seen = [o for o in [lost, *made] if o.encode() in raw]
+    check(not seen and b"Changed once" not in raw and b"Changed twice" not in raw,
+          "nothing of an open or a rolled back transaction is in the change stream", seen[:3])
+    out, rc, rep, err = d.fetch("txn_open")
+    rcv, ov = verify_export(out)
+    check(rc == 0 and rcv == 0, "fetch and verify-export while the transaction is open", f"{rc} {rcv} {err[-300:]} {ov[-300:]}")
+    rc, report, o = restore(dst, out, "--as", "txn=txn-open", name="txn_open")
+    check(rc == 0, "restore of the state while the transaction was open", o[-400:])
+    to = Tenant(dst, "txn-open", dst.token("txn-open"))
+    same("the state while it was open equals the source then", snap_open, to, [before, beside])
+    st, x = to.api("PATCH", f"/v1/objects/{before}", {"types": {DOC: {"title": "Free again"}}})
+    check(st == 200, "the object the transaction held can be written on the restored instance", x)
+
+    # ended: all of it under one seq
+    t0 = time.time()
+    st, x = t.api("POST", f"/v1/transactions/{tx}/end", {})
+    need(st in (200, 201), "end the transaction", x)
+    st, x = t.api("GET", f"/v1/transactions/{tx}")
+    s_end = x.get("seq")
+    need(x.get("state") == "committed" and s_end, "the transaction is committed with a seq", x)
+    log(f"transaction: ended in {time.time() - t0:.0f}s under seq {s_end}")
+    t0 = time.time()
+    d.caught_up(src, {t.id}, timeout=1800)
+    rss = peak_rss_mib(d.proc.pid)
+    log(f"transaction: shipped in {time.time() - t0:.0f}s, peak RSS {rss:.0f} MiB")
+    check(rss <= RSS_MAX_MIB, f"shipping a transaction of {len(made)} documents stays within {RSS_MAX_MIB} MiB", f"{rss:.0f} MiB")
+    d.stop()
+    by = {}
+    for l in route_lines(src, tok, t.id):
+        v = json.loads(l)
+        oid = (v.get("row") or {}).get("objectId") or ((v.get("row") or {}).get("id") if v.get("table") == "object" else None)
+        by.setdefault(oid, set()).add(v.get("seq"))
+    # texts and derived data of the kernel's own may follow later, never before the end
+    early = [o for o in made if min(by.get(o) or {0}) != s_end]
+    check(s_end > s_open and not early, "every document of the transaction comes first under the seq of its end",
+          f"end {s_end}, open {s_open}, {[(o, sorted(by.get(o) or [])) for o in early[:3]]}")
+    check(lost not in by, "nothing of the transaction rolled back follows later")
+    out = os.path.join(WORK, "exports", "txn")
+    rc, so, se, frss = run_measured([SHIPPER, "fetch", "--config", d.config, "--target", d.target, "--identities", HOLDER_KEY, "--out", out])
+    rcv, ov = verify_export(out)
+    check(rc == 0 and rcv == 0 and frss <= RSS_MAX_MIB, f"fetch of the transaction, verified, within {RSS_MAX_MIB} MiB",
+          f"{rc} {rcv} {frss:.0f} MiB {se[-300:]} {ov[-300:]}")
+    log(f"transaction: fetch peak RSS {frss:.0f} MiB, lines {len(export_lines(out, t.id))}")
+    t0 = time.time()
+    sample = [before, beside, *made[:20], *made[-20:]]
+    snap = t.snapshot(sample)
+    rc, report, o = restore(dst, out, "--as", "txn=txn-r", name="txn")
+    check(rc == 0, "restore of the transaction", o[-400:])
+    log(f"transaction: restored in {time.time() - t0:.0f}s")
+    tr = Tenant(dst, "txn-r", dst.token("txn-r"))
+    same("the restored transaction equals the source (versions, contents)", snap, tr, sample)
+
+    def right(oid):
+        c, _, body = tr.raw(f"/v1/objects/{oid}/content")
+        return c == 200 and sha(body) == hashes[oid]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        wrong = [o_ for o_, ok in zip(made, pool.map(right, made)) if not ok]
+    check(not wrong, f"all {len(made)} contents of the transaction are there with their hashes", f"{len(wrong)} wrong: {wrong[:3]}")
 
 
 # ---------------------------------------------------------------- a large content
@@ -1977,6 +2141,8 @@ def main():
         optional("the drone image", drone_image_case, src, ops, beta, reader)
     if MODULE:
         optional("the module backup", module_case, holder_pub)
+    if TX_FILES:
+        optional("an explicit transaction", transaction_case, src, dst, reader, holder_pub, minio)
     if LARGE:
         optional("a large content", large_case, src, dst, reader, holder_pub, minio)
 

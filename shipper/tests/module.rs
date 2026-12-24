@@ -453,6 +453,13 @@ async fn a_target_deleted_before_a_pause_is_finished_after_it() {
     for s in [0, 10, 20] {
         d.at(s).await;
     }
+    let nothing_runs = |d: &Dep| d.r.as_ref().unwrap().alerts().iter().any(|a| a.chain.as_deref() == Some("nothing-runs"));
+    assert!(!nothing_runs(&d));
+    d.k.pause_drone(true);
+    d.at(25).await;
+    assert!(d.r().paused.is_some() && !nothing_runs(&d), "the target is fine, it rests");
+    d.k.pause_drone(false);
+    d.at(28).await;
     d.k.stream_delete(&acme, &tid);
     d.at(30).await;
     d.k.pause_drone(true);

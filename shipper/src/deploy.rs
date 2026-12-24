@@ -643,7 +643,11 @@ impl Runner {
                 }
                 if self.paused.is_some() && self.config.is_some() {
                     // a change takes effect after the pause: applying it may write to a target (a
-                    // deleted one gets its last head state)
+                    // deleted one gets its last head state). That no target runs is said by
+                    // backup.paused; whether one could is found out by apply only.
+                    if let Some(m) = self.module.as_mut() {
+                        m.alerts.remove("nothing-runs");
+                    }
                     self.config_alert = None;
                     return Ok(());
                 }
