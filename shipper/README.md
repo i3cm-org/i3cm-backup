@@ -468,6 +468,7 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 | `backup.retention_error` | the retention could not be renewed |
 | `backup.snapshot_complete` | (info) a snapshot set is sealed |
 | `backup.config_invalid` | (drone) the configuration or a secret cannot be read or is not allowed; the one in effect stays. Also while a `/data/config.toml` lies on the volume |
+| `backup.paused` (level `alarm`) | (drone) `paused` is set in the drone's `base:DroneConfig` (kernel 0.13): the drone rests, nothing is backed up |
 | `backup.target_not_ready` | (drone) a target has no matching keys in `s3-credentials`; the other targets run |
 | `backup.config_invalid` per target | (drone with the module `backup`) a `backup:Target` object fails a check; the other targets run |
 | `backup.config_invalid`, key `module-unreadable` | (drone with the module `backup`) no `backup:Target` object is readable; the instance targets of the settings keep running |

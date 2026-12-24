@@ -6,6 +6,8 @@
 
 - An old record of a run the kernel refuses to delete no longer stops the deletion of the others;
   a hint says how many stay.
+- The drone obeys `paused` in its `base:DroneConfig` (kernel 0.13): it rests, with the alarm
+  `backup.paused` and a task on every target of the operator tenant meanwhile.
 
 ## 0.1.0-alpha.2 — 2026-12-24
 

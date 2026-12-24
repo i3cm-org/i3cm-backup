@@ -243,6 +243,13 @@ impl MockKernel {
         }));
     }
 
+    /// Set the switch `paused` of the drone's configuration.
+    pub fn pause_drone(&self, paused: bool) {
+        if let Some(d) = self.drone.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            d["config"]["paused"] = json!(paused);
+        }
+    }
+
     pub fn module(&self) -> std::sync::MutexGuard<'_, ModuleMock> {
         self.module.lock().unwrap_or_else(|e| e.into_inner())
     }

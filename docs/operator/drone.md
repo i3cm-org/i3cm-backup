@@ -64,6 +64,19 @@ is not tried again at every reading: only when the settings or the secrets chang
 after 5 minutes, then 10, 20, 40 and at most every 60 minutes. The alert stays meanwhile and
 names the time of the next try.
 
+## Pausing the backup
+
+`paused: true` in the drone's `base:DroneConfig` (kernel 0.13 and later) makes the drone rest within
+a minute, once the round under way has ended: it reads no changes, writes nothing to any target
+(no segments, contents or head states) and renews no retention. That holds for every target of the
+drone, those of tenants as well. So that nobody forgets it, the alarm `backup.paused` stays open
+meanwhile, in `status` and the webhook, and with the module `backup` in the records of runs and as a
+task on every target of the operator tenant. An independent `watch` raises `backup.target_dead`
+after its time, as for a drone that is gone.
+
+With `paused: false` the drone goes on where it stopped; nothing is lost as long as the kernel keeps
+it. Do not leave a drone paused for long: the locks of the records run out after `lock.days`.
+
 ## The token
 
 The token of the drone account lies in `/run/secrets/token`, written by `i3cm-start`.

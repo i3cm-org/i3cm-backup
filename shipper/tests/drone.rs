@@ -85,10 +85,7 @@ impl Dep {
     fn start(&mut self) {
         self.r = None;
         let source = Arc::new(HttpSource::new(&self.base, &self.token_file(), true).unwrap().with_reread(std::time::Duration::ZERO));
-        let configs = Box::new(KernelConfig {
-            source: source.clone(),
-            layout: self.layout.clone(),
-        });
+        let configs = Box::new(KernelConfig::new(source.clone(), self.layout.clone()));
         let (stores, built) = (self.stores.clone(), self.built.clone());
         let factory: deploy::Stores = Box::new(move |t: &Target, keys: &S3Keys, ca: Option<&[u8]>| {
             built.lock().unwrap().push((t.name.clone(), keys.clone(), ca.map(<[u8]>::to_vec)));

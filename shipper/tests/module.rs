@@ -82,10 +82,7 @@ impl Dep {
                 .unwrap()
                 .with_reread(std::time::Duration::ZERO),
         );
-        let configs = Box::new(KernelConfig {
-            source: source.clone(),
-            layout: self.layout.clone(),
-        });
+        let configs = Box::new(KernelConfig::new(source.clone(), self.layout.clone()));
         let stores = self.stores.clone();
         let factory: deploy::Stores = Box::new(move |t: &Target, _keys: &S3Keys, _ca: Option<&[u8]>| {
             let s = stores.lock().unwrap().entry(t.name.clone()).or_insert_with(|| Arc::new(MemStore::new(true))).clone();
@@ -403,6 +400,44 @@ async fn retention_reads_past_one_page_and_only_the_drones_own() {
     let mine = runs.iter().filter(|r| r["drone"] == "backup-1").count();
     let theirs = runs.iter().filter(|r| r["drone"] == "other").count();
     assert_eq!((mine, theirs), (1, 600), "every old record of the drone goes (a full one after the cut-off exists)");
+}
+
+#[tokio::test]
+async fn a_paused_drone_rests_and_says_so() {
+    let mut d = Dep::new(&["inhouse"], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.k.add_tenant("acme");
+    d.k.put_object(&acme, "x", None);
+    let t = d.target("inhouse", json!({"plaintext": true}), None);
+    for s in [0, 60] {
+        d.at(s).await;
+    }
+    let store = |d: &Dep| d.stores.lock().unwrap()["inhouse"].keys();
+    assert!(d.task(&t).is_none() && !store(&d).is_empty());
+    d.k.pause_drone(true);
+    d.k.put_object(&acme, "y", None);
+    let (before, reads) = (store(&d), d.k.counters().changes);
+    for s in [120, 7200, 90_000] {
+        d.at(s).await;
+    }
+    assert_eq!((store(&d), d.k.counters().changes), (before, reads), "nothing read, nothing written");
+    assert!(d.r().has_alert("backup.paused"));
+    let task = d.task(&t).expect("a task");
+    assert!(task["subject"].as_str().unwrap().contains("paused") && task["status"] == "open", "{task}");
+    let last = d.runs().into_iter().max_by_key(|r| r["at"].as_str().unwrap().to_string()).unwrap();
+    assert!(last["alerts"].to_string().contains("backup.paused"), "{last}");
+    // settings that are refused do not wake it
+    let good = d.k.drone.lock().unwrap().clone();
+    d.k.drone.lock().unwrap().as_mut().unwrap()["config"]["settings"] = json!({"nonsense": 1});
+    d.at(90_060).await;
+    assert!(d.r().paused.is_some());
+    *d.k.drone.lock().unwrap() = good;
+    d.k.pause_drone(false);
+    for s in [90_120, 90_180] {
+        d.at(s).await;
+    }
+    assert!(!d.r().has_alert("backup.paused") && d.task(&t).is_none());
+    assert_eq!(d.shipped("inhouse", &acme), d.k.seq(&acme), "it goes on where it stopped");
 }
 
 /// A drone with 250 old records of runs; their ids.

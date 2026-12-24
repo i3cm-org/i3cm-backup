@@ -261,6 +261,11 @@ pub enum ConfigError {
 #[async_trait]
 pub trait ConfigSource: Send + Sync {
     async fn load(&self) -> Result<Loaded, ConfigError>;
+    /// Whether the drone is paused, as last read (`paused` in `base:DroneConfig`); known also
+    /// when the rest of the configuration is refused.
+    fn paused(&self) -> bool {
+        false
+    }
 }
 
 /// The configuration file (by hand).
@@ -281,8 +286,19 @@ impl ConfigSource for FileConfig {
 
 /// The settings of the drone's `base:DroneConfig` (`GET /v1/drones/me`).
 pub struct KernelConfig {
-    pub source: Arc<HttpSource>,
-    pub layout: Layout,
+    source: Arc<HttpSource>,
+    layout: Layout,
+    paused: std::sync::atomic::AtomicBool,
+}
+
+impl KernelConfig {
+    pub fn new(source: Arc<HttpSource>, layout: Layout) -> KernelConfig {
+        KernelConfig {
+            source,
+            layout,
+            paused: Default::default(),
+        }
+    }
 }
 
 /// The configuration of a drone from its entry of `GET /v1/drones/me`.
@@ -312,6 +328,8 @@ impl ConfigSource for KernelConfig {
             Err(SourceError::Denied(m)) => return Err(ConfigError::Invalid(format!("the kernel refused the drone's own entry ({m})"))),
             Err(e) => return Err(ConfigError::Unavailable(e.to_string())),
         };
+        // a kernel before 0.13 has no such switch
+        self.paused.store(me["config"]["paused"] == true, std::sync::atomic::Ordering::Relaxed);
         let mut loaded = from_entry(&me, &self.layout)?;
         let objects = Objects::new(self.source.clone());
         if let Some((mut state, targets)) = crate::discovery::read(&objects, loaded.config.buffer_budget).await? {
@@ -319,6 +337,10 @@ impl ConfigSource for KernelConfig {
             loaded.module = Some(state);
         }
         Ok(loaded)
+    }
+
+    fn paused(&self) -> bool {
+        self.paused.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -395,6 +417,8 @@ pub struct Runner {
     pub task_log: Vec<crate::tasks::Done>,
     /// Why the records of runs cannot be kept to their retention, while that is so.
     pub retention_alert: Option<String>,
+    /// Since when the drone is paused, as it saw it: no round runs.
+    pub paused: Option<DateTime<Utc>>,
     /// Readings in a row without the module while it was there (two switch back to the settings).
     module_gone: u32,
     /// Since when the module's objects could not be read, while that lasts.
@@ -476,6 +500,7 @@ impl Runner {
             failing: BTreeMap::new(),
             task_log: vec![],
             retention_alert: None,
+            paused: None,
             module_gone: 0,
             module_unavailable: None,
             discovery,
@@ -524,6 +549,8 @@ impl Runner {
         let until_config = self.next_config.map(|t| (t - now).to_std().unwrap_or_default()).unwrap_or(CONFIG_EVERY);
         let mut reports = vec![];
         let pause = match (self.drone.as_mut(), self.config.as_ref()) {
+            // what was read and not yet written stays in memory, and the kernel still has it
+            _ if self.paused.is_some() => until_config,
             (Some(d), Some(cfg)) => match d.round(now).await {
                 Ok(reps) => {
                     for r in reps.iter().filter(|r| !r.errors.is_empty()) {
@@ -547,7 +574,9 @@ impl Runner {
             _ if self.waiting => WAIT_SHORT,
             _ => until_config,
         };
-        self.discover(now).await;
+        if self.paused.is_none() {
+            self.discover(now).await;
+        }
         self.sync_alerts(now).await;
         self.module_work(now, &reports).await;
         if let Err(e) = self.write_status(now) {
@@ -559,7 +588,19 @@ impl Runner {
     /// Read the configuration and the secrets; apply them when they changed.
     async fn refresh(&mut self, now: DateTime<Utc>) -> Result<(), Stop> {
         self.next_config = Some(now + chrono::Duration::from_std(CONFIG_EVERY).unwrap_or_default());
-        match self.configs.load().await {
+        let loaded = self.configs.load().await;
+        match (self.configs.paused(), self.paused) {
+            (true, None) => {
+                tracing::warn!("the drone is paused (base:DroneConfig): nothing is backed up until `paused` is taken back");
+                self.paused = Some(now);
+            }
+            (false, Some(since)) => {
+                tracing::info!("the drone is no longer paused (since {since}): the backup goes on");
+                self.paused = None;
+            }
+            _ => {}
+        }
+        match loaded {
             Ok(mut loaded) => {
                 self.waiting = false;
                 self.module_unavailable = None;
@@ -879,6 +920,9 @@ impl Runner {
             ));
         }
         found.extend(self.config_alert.clone());
+        if self.paused.is_some() {
+            found.push(alert("backup.paused", "alarm", DRONE_SCOPE, None, now, PAUSED));
+        }
         for (t, why) in &self.not_ready {
             found.push(alert("backup.target_not_ready", "warn", t, None, now, why.clone()));
         }
@@ -919,6 +963,7 @@ impl Runner {
             "not_ready": self.not_ready,
             "waiting": self.waiting_targets,
             "discovery": self.discovery.tenants.iter().map(|(t, f)| (t.clone(), serde_json::json!({"seq": f.seq, "ready": f.ready, "targets": f.targets.len()}))).collect::<serde_json::Map<_, _>>(),
+            "paused": self.paused,
             "warnings": self.warnings,
             "alerts": self.alerts.active.values().collect::<Vec<_>>(),
             "module": self.module.as_ref().map(|m| serde_json::json!({
@@ -1177,7 +1222,10 @@ impl Runner {
         let mut want = BTreeMap::new();
         if let Some(m) = self.module.as_ref() {
             for name in m.targets.keys() {
-                let msg = if let Some(why) = m.invalid.get(name) {
+                let msg = if self.paused.is_some() {
+                    // before any other cause: while the drone is paused, none of them is looked at
+                    Some(format!("Backup target {name} gets no backup: {PAUSED}"))
+                } else if let Some(why) = m.invalid.get(name) {
                     Some(format!("Backup target {name} is invalid: {why}"))
                 } else if let Some(why) = self.not_ready.get(name) {
                     Some(format!("Backup target {name} is not ready: {why}"))
@@ -1241,6 +1289,9 @@ impl Runner {
         }
     }
 }
+
+/// Alert and task while the drone is paused.
+const PAUSED: &str = "the backup drone is paused (paused in its base:DroneConfig); nothing is backed up until that is taken back";
 
 fn alerts_path(layout: &Layout) -> PathBuf {
     layout.state_dir().join("drone-alerts.json")

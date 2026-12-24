@@ -332,10 +332,7 @@ async fn run(a: RunArgs) -> Result<()> {
         };
         // plain http only to the relay inside the deployment (or by hand with --insecure-http)
         let source = Arc::new(HttpSource::new(&server, &token_file, a.insecure_http || deploy::plain_http_allowed(&server))?);
-        let configs = Box::new(deploy::KernelConfig {
-            source: source.clone(),
-            layout: layout.clone(),
-        });
+        let configs = Box::new(deploy::KernelConfig::new(source.clone(), layout.clone()));
         tracing::info!("running as a drone: configuration from the kernel, data in {}", layout.data_dir.display());
         let mut r = deploy::Runner::new(layout, source, configs, deploy::s3_stores())?;
         let code = deploy::within_grace(deploy::run(&mut r, chrono::Utc::now, sleep_or_stop(&stop), None, &stopped), stop.clone(), grace)
