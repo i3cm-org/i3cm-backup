@@ -104,8 +104,8 @@ otherwise it is aborted and nothing is visible.
 
 A **set** is everything one drone writes to one target under one data key, below
 `sets/<set>/`. A set's descriptor (`set.json`) is signed and names the instance, the drone, the
-signing key, the target, the scope, whether it is encrypted, its holders, its generation and its
-predecessor.
+signing key, the target, the scope, whether it is encrypted, its holders, its generation, its
+predecessor, and whether it was begun beside that one while it still ran (`beside`).
 
 **Holders.** In an encrypted set the data key is wrapped with age for every recipient in
 `holders`; any one of them opens the set. `holder-add` wraps it for one more. For a tenant
@@ -354,7 +354,7 @@ its targets from objects instead of the settings, every 60 s with the rest of it
   `run_interval`, and at once when the alerts of the target changed, unless the last such record
   is younger than `run_interval`. A record names the tenants that changed (`name`, `shippedSeq`,
   `completeSeq`, `shippedAt`, `headSeq`, `headAt`, `redacted`, `purged`), its alerts, events and
-  hints; events are `new_set`, `snapshot_complete` and `holder_added`. At least every 24 h a
+  hints; events are `new_set`, `snapshot_complete` or `snapshot_incomplete`, and `holder_added`. At least every 24 h a
   record is `full: true` with every tenant of the scope. Transactions of the operator tenant that
   only wrote or deleted records of runs count as no progress, so records beget no records (a
   deletion names no type: the drone remembers the ids it deleted). The drone deletes its own

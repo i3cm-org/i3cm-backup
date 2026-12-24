@@ -6,7 +6,9 @@
 
 - A snapshot set that does not hold every tenant up to its point says so
   (`backup.snapshot_incomplete`) instead of calling itself complete.
-- A new set takes over only when it could read every row the old one could.
+- A new set takes over only when it could read every row the old one could; `new-set --force` lets
+  one being built take over as it is.
+- A line of the kernel that begins like the head of an entry in a segment is refused.
 - `replicate` no longer reports two running sets while a drone builds a new set beside the old one
   (sets begun by this version on).
 - `fetch` no longer calls a content waived that still waits for another object with the same bytes.
@@ -14,6 +16,8 @@
   current set.
 - A content whose checksum the store does not name stays out of the manifest, which could not be
   read again otherwise.
+- After a lost state, a predecessor that cannot be read just then no longer counts as gone.
+- A standing `backup.retention_error` no longer lengthens the pauses between rounds.
 - `retire-set` beside a running drone no longer writes the drone's state.
 
 ## 0.1.0-alpha.3 — 2026-12-24

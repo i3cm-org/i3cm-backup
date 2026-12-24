@@ -178,6 +178,18 @@ impl ChainState {
     }
 }
 
+impl SetState {
+    /// Tenants of a snapshot whose chain ends below the snapshot point: at rest (purged or
+    /// rewound), or with rows that could not be read.
+    pub fn short_of_snapshot(&self) -> Vec<&str> {
+        let points = self.snapshot.iter().flatten();
+        points
+            .filter(|(t, q)| self.chains.get(*t).is_some_and(|c| c.complete_seq() < **q))
+            .map(|(t, _)| t.as_str())
+            .collect()
+    }
+}
+
 /// The lock of a target's state on this volume: one process at a time writes it.
 pub fn lock_target(state_dir: &std::path::Path, target: &str) -> anyhow::Result<std::fs::File> {
     let path = state_dir.join(format!("t-{}.lock", crate::keys::target_hash(target)));

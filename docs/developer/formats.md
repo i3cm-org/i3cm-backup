@@ -7,7 +7,7 @@ This page gives the model behind it.
 
 ```
 <prefix>sets/<set>/
-  set.json                         signed descriptor: instance, target, scope, encrypted, holders, check, predecessor
+  set.json                         signed descriptor: instance, target, scope, encrypted, holders, check, predecessor, beside
   holders/<id>-<rand>.age          the data key wrapped for one holder (age, X25519)
   c/<pseudonym>/s/...              segments: entries first..last, JSON, zstd, sealed
   c/<pseudonym>/m/...              manifests (plain): segment and contents, chained by hash
@@ -23,7 +23,7 @@ This page gives the model behind it.
   as `successor`, when another signing key began it, or when the predecessor got no head state
   since it began. Until then it is still being built, and the predecessor is the current one.
   `beside: true` in the descriptor says that its drone builds it beside the running predecessor;
-  without it two sets with head states are a sign of two drones on one target.
+  two running sets without it are a sign of two drones on one target.
 - **Sealing:** every record under a key derived from the set's data key, XChaCha20-Poly1305 with a
   fresh 24-byte nonce; the set id and the record's context are authenticated, so a record cannot
   be passed off under another name or in another set. In a plain set records are framed, not

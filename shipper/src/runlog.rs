@@ -286,7 +286,9 @@ pub fn record(log: Option<&TargetLog>, v: &TargetView, drone: &str, now: DateTim
         events.push(json!({"kind": "holder_added", "at": objects::time(now), "detail": format!("{short}…")}));
     }
     if v.sealed && !log.sealed {
-        events.push(json!({"kind": "snapshot_complete", "at": objects::time(now), "detail": v.set}));
+        let short = v.alerts.iter().any(|a| a.id == "backup.snapshot_incomplete");
+        let kind = if short { "snapshot_incomplete" } else { "snapshot_complete" };
+        events.push(json!({"kind": kind, "at": objects::time(now), "detail": v.set}));
     }
     let alerts: Vec<Value> = v
         .alerts

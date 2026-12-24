@@ -522,6 +522,9 @@ impl Replicator {
                 }
             }
         }
+        // of two sets built beside the same one, or beside one that named another its successor, one
+        // belongs to a second drone (a copied volume): both count then
+        let beside = |p: &str| descriptors.values().filter(|d| d.beside && d.predecessor.as_deref() == Some(p)).count();
         // a set its drone still builds beside the running one: neither a second running set, nor
         // the current one, nor the end of its predecessor
         let building: Vec<String> = with_heads
@@ -530,7 +533,7 @@ impl Replicator {
                 let d = descriptors.get(&h.set).filter(|d| d.beside)?;
                 let p = d.predecessor.as_ref()?;
                 let old = with_heads.iter().find(|x| &x.set == p)?;
-                (!crate::sets::has_replaced(d, descriptors.get(p)?, old)).then(|| h.set.clone())
+                (old.successor.is_none() && beside(p) == 1 && !crate::sets::has_replaced(d, descriptors.get(p)?, old)).then(|| h.set.clone())
             })
             .collect();
         for b in &building {

@@ -106,7 +106,7 @@ export class Run {
    * `name`: the tenant's name.
    */
   tenants?: Struct<{ tenant: string; name?: string; shippedSeq: Int; completeSeq: Int; shippedAt?: DateTime; redacted?: Int; purged?: Int; headSeq?: Int; headAt?: DateTime }>[];
-  /** Events of the set during the run: `kind` is `new_set`, `holder_added` or `snapshot_complete`. */
+  /** Events of the set during the run: `kind` is `new_set`, `holder_added`, `snapshot_complete` or `snapshot_incomplete`. */
   events?: Struct<{ kind: string; at: DateTime; detail?: string }>[];
   /** The alerts open at the end of the run: id (`backup.target_not_ready`, …), level (`notice`,
    *  `warning`, `alarm`), since when, and what it concerns (for `backup.target_not_ready` what is

@@ -3004,6 +3004,7 @@ async fn a_snapshot_with_a_chain_at_rest_is_not_called_complete() {
         w.round(later(120 + i * 60)).await;
     }
     assert!(w.shipper("inhouse").cur.as_ref().unwrap().st.sealed);
+    assert!(w.has_alert("inhouse", "backup.snapshot_incomplete"), "it stands, rounds after the seal");
     let log = w.shipper("inhouse").alerter.log.lock().unwrap().clone();
     let has = |id: &str| log.iter().any(|x| x["alert"]["id"] == id);
     assert!(has("backup.snapshot_incomplete") && !has("backup.snapshot_complete"), "{log:?}");
@@ -3063,4 +3064,71 @@ async fn a_row_no_set_can_read_does_not_block_the_new_set() {
 fn a_line_like_the_head_of_an_entry_is_refused() {
     assert!(source::parse_line(r#"{"v":3,"seq":4,"table":"content","op":"opened"}"#).is_err());
     assert!(source::parse_line(r#"{"seq":4,"table":"content","op":"opened"}"#).is_ok());
+}
+
+#[test]
+fn a_standing_retention_error_does_not_lengthen_the_pause() {
+    let poll = std::time::Duration::from_secs(5);
+    let rep = |e: &str| ship::RoundReport {
+        read: true,
+        errors: vec![e.into()],
+        ..Default::default()
+    };
+    let mut stalled = 0;
+    for _ in 0..4 {
+        assert_eq!(ship::next_pause(&[rep("backup.retention_error: x")], poll, &mut stalled), poll);
+    }
+    for _ in 0..4 {
+        ship::next_pause(&[rep("backup.ship_error: x")], poll, &mut stalled);
+    }
+    assert!(ship::next_pause(&[rep("backup.ship_error: x")], poll, &mut stalled) > poll);
+}
+
+/// Only the new set lacks a row: it does not take over by itself, `new-set --force` lets it.
+#[tokio::test]
+async fn a_new_set_that_lacks_a_row_takes_over_only_when_forced() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    w.round(later(60)).await;
+    let old = w.shipper("inhouse").state.set().unwrap().to_string();
+    w.d().plan_new_set("inhouse", false, later(70)).await.unwrap();
+    let next = w.shipper("inhouse").next.as_mut().unwrap();
+    let mut ch = state::ChainState::new(next.key.pseudonym(&keys::chain_of(&a)));
+    ch.unreadable.insert(1, "a row".into());
+    next.st.chains.insert(a.clone(), ch);
+    for i in 0..4 {
+        w.round(later(120 + i * 60)).await;
+    }
+    let ch = w.shipper("inhouse").next.as_ref().unwrap().st.chains[&a].clone();
+    assert_eq!(ch.shipped_seq, w.k.seq(&a), "it caught up otherwise");
+    assert_eq!(w.shipper("inhouse").state.set().unwrap(), old);
+    assert!(w.d().plan_new_set("inhouse", false, later(400)).await.is_err());
+    w.d().plan_new_set("inhouse", true, later(400)).await.unwrap();
+    w.round(later(420)).await;
+    assert_ne!(w.shipper("inhouse").state.set().unwrap(), old);
+}
+
+/// A copied volume: two drones with one key and state each build a new set beside the same old one.
+#[tokio::test]
+async fn two_sets_built_beside_the_same_one_are_two_drones() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (o, _) = w.k.put_object(&a, "x", Some(bytes(100, 1)));
+    w.round(later(60)).await;
+    w.k.faults().missing.insert(o);
+    let state = w.dir.path().join("state").join(format!("t-{}.json", keys::target_hash("inhouse")));
+    let before = std::fs::read(&state).unwrap();
+    w.cfg.targets[0].policy.set.generation = 1;
+    w.start();
+    w.round(later(120)).await;
+    // the other drone, from the state both had
+    w.drone = None;
+    std::fs::write(&state, before).unwrap();
+    w.start();
+    w.round(later(130)).await;
+    assert_eq!(sets_on(&w, "inhouse").await.len(), 3);
+    let (mut rp, _) = replicator(&w, "inhouse", Arc::new(MemStore::new(true)), 0);
+    rp.round(later(140)).await.unwrap();
+    assert!(rp.state.alerts.values().any(|x| x.id == "backup.set_invalid"), "{:?}", rp.state.alerts);
 }

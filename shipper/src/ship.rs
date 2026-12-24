@@ -938,6 +938,8 @@ impl Live {
     /// first, then its record is completed and its manifest written.
     async fn write_big(&mut self, env: &Env, tenant: &str, b: &mut Streaming, now: DateTime<Utc>) -> Result<()> {
         self.flush(env, tenant, now).await?;
+        let shipped = self.chain(tenant).shipped_seq;
+        anyhow::ensure!(shipped + 1 == b.seq, "the chain ends at seq {shipped}, not before the large entry {}; read again", b.seq);
         let obj = b.commit(env).await?;
         let at = crate::journal::parse_time(&b.at).unwrap_or(now);
         let effects = std::mem::take(&mut b.effects).into_iter().map(|e| (b.seq, at, e)).collect();
@@ -1717,7 +1719,9 @@ pub fn next_pause(reps: &[RoundReport], poll: Duration, stalled: &mut u32) -> Du
         *stalled = 0;
         return CATCH_UP_PAUSE.min(poll);
     }
-    if reps.iter().any(|r| r.read && r.segments == 0 && !r.errors.is_empty()) {
+    // a retention that could not be renewed stands for up to a day and refuses no segment
+    let refused = |r: &RoundReport| r.errors.iter().any(|e| !e.starts_with("backup.retention_error"));
+    if reps.iter().any(|r| r.read && r.segments == 0 && refused(r)) {
         *stalled = stalled.saturating_add(1);
         let p = poll.saturating_mul(1u32 << (*stalled - 1).min(10));
         return p.min(STALLED_PAUSE_MAX.max(poll));
@@ -1980,6 +1984,12 @@ impl Shipper {
     async fn still_running(&self, d: &layout::SetDescriptor, now: DateTime<Utc>) -> Result<Option<(layout::SetDescriptor, SetKey)>> {
         let Some(p) = &d.predecessor else { return Ok(None) };
         let own = self.env.signer.public_hex();
+        // a failed read is no answer: taking the predecessor for gone would leave it without head
+        // states, and the unfinished new set would count as the current one
+        self.root
+            .get(&(layout::set_prefix(p) + layout::DESCRIPTOR))
+            .await
+            .with_context(|| format!("descriptor of set {p}"))?;
         let Ok(Some(od)) = crate::sets::descriptor_self(&*self.root, p).await else {
             return Ok(None);
         };
@@ -2383,31 +2393,14 @@ impl Shipper {
                     live.st.sealed_heads = false;
                     live.heads_due = true;
                     let n = snap.len();
-                    // a chain that rests, or with rows that could not be read, does not reach it
-                    let short: Vec<&str> = snap
-                        .iter()
-                        .filter(|(t, q)| live.st.chains.get(*t).is_some_and(|c| c.complete_seq() < **q))
-                        .map(|(t, _)| t.as_str())
-                        .collect();
-                    let (id, level, detail) = if short.is_empty() {
-                        (
+                    if live.st.short_of_snapshot().is_empty() {
+                        live.event(
+                            "",
                             "backup.snapshot_complete",
                             "info",
                             format!("set {} holds every tenant ({n}) up to the snapshot point; sealed", live.st.set),
-                        )
-                    } else {
-                        (
-                            "backup.snapshot_incomplete",
-                            "alarm",
-                            format!(
-                                "set {} is sealed, but {} of {n} tenants do not reach the snapshot point: {}",
-                                live.st.set,
-                                short.len(),
-                                short.iter().take(10).copied().collect::<Vec<_>>().join(", ")
-                            ),
-                        )
-                    };
-                    live.event("", id, level, detail);
+                        );
+                    }
                 }
                 if !live.st.sealed {
                     live.renew(&env, now, 1000).await;
@@ -2446,6 +2439,19 @@ impl Shipper {
                     rep.errors.push(format!("{id}: {detail}"));
                 }
                 alerts.push(alert(id, lvl, &env.name, chain.as_deref(), now, detail));
+            }
+            // stands as long as the set does: it will never hold them
+            let short = live.st.short_of_snapshot();
+            if live.st.sealed && !short.is_empty() {
+                let detail = format!(
+                    "set {} is sealed, but {} of {} tenants do not reach the snapshot point: {}",
+                    live.st.set,
+                    short.len(),
+                    live.st.snapshot.as_ref().map_or(0, BTreeMap::len),
+                    short.iter().take(10).copied().collect::<Vec<_>>().join(", ")
+                );
+                rep.errors.push(format!("backup.snapshot_incomplete: {detail}"));
+                alerts.push(alert("backup.snapshot_incomplete", "alarm", &env.name, None, now, detail));
             }
             for (t, ids) in live.unavailable(env.alerts.alarm, now) {
                 let chain = chain_of(&t);
@@ -2571,9 +2577,14 @@ impl Shipper {
 
     /// Start a new set beside the current one; it is built from seq 0 and takes over once it
     /// has reached the current one. `force`: also when the current set is not complete, and
-    /// switch as soon as the new set has a head state.
+    /// switch as soon as the new set has a head state (also a set being built already, which
+    /// could not take over by itself).
     pub async fn plan_new_set(&mut self, force: bool, now: DateTime<Utc>) -> Result<()> {
-        anyhow::ensure!(self.next.is_none(), "a new set is being built already");
+        if let Some(n) = self.next.as_mut() {
+            anyhow::ensure!(force, "a new set is being built already; use --force to let it take over as it is");
+            n.st.force_switch = true;
+            return self.save();
+        }
         anyhow::ensure!(!self.env.snapshot, "a snapshot drone writes one set only");
         anyhow::ensure!(self.cur.is_some(), "no set open");
         if self.incomplete() && !force {
