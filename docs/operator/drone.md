@@ -20,7 +20,7 @@ The manifest asks for:
 | Field | Value | Why |
 |---|---|---|
 | `size` | `M` | rows are collected in memory up to `buffer_budget` (128 MiB by default) |
-| `data`, `dataMb` | `required`, 512 | state, data keys and the index of content links; no contents |
+| `data`, `dataMb` | `required`, 512 | state and data keys; no contents |
 | `secrets` | `s3-credentials`, `ca-bundle`, `webhook` | see [configuration.md](configuration.md#secrets) |
 | `egressDynamic` | port 443, at most 8 names | the hosts of the targets and of the webhook |
 | `profiles` | `base:backupReader`, `backup:drone` | reading the backup routes; the drone's own objects of the module `backup` |
@@ -99,7 +99,7 @@ held as lines; they are fetched by link, at most `downloads` × `part_size` at a
 
 | Path in `/data` | Content | If lost |
 |---|---|---|
-| `state/` | positions per target and tenant, index of content links, alerts, `drone.json` (for `status`) | rebuilt from the target |
+| `state/` | positions per target and tenant, pending contents, alerts, `drone.json` (for `status`) | rebuilt from the target |
 | `keys/<h>/<set>.key` | data key of the running set per target | back with `set-key` and a holder's key, or a new set |
 | `signing.key` | the drone's signing key | a new key is created; its public part must go to `trusted_heads_keys` again |
 

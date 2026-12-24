@@ -4,7 +4,7 @@ The shipper takes its configuration from one of two places, in the same shape:
 
 | Running | Configuration | Credentials of the targets | Own CA, webhook |
 |---|---|---|---|
-| **As a drone** (started by `i3cm-start`, with `--token-file` and without `--config`) | the settings of the drone's `base:DroneConfig` (a JSON object), read every 60 s; with the module `backup` installed, the targets come from its objects ([below](#targets-from-the-module-backup)) | the secret `s3-credentials` | the secrets `ca-bundle` and `webhook` |
+| **As a drone** (started by `i3cm-start`, with `--token-file` and without `--config`) | the settings of the drone's `base:DroneConfig` (a JSON object), read every 60 s; with the module `backup` installed, the targets come from its objects ([below](#targets-from-the-module-backup)) and the tenants' change streams ([below](#tenant-targets)) | the secret `s3-credentials` | the secrets `ca-bundle` and `webhook` |
 | **By hand** (`run --config F`) | a TOML file, read at start | `s3.access_key_file`, `s3.secret_key_file` | `ca_file`, `alerts.webhook` |
 
 Every key with its default is in
@@ -75,7 +75,8 @@ When the module `backup` is installed in the operator tenant (its room `backup` 
 drone takes its instance targets from the `backup:Target` objects in that room, and their
 holders from the `backup:Holder` objects linked at the end `holders`, read with the rest of the
 configuration every minute. The operator manages them on the module's page or over the API; the
-settings keep everything else (`instance`, `profile`, `alerts`, replicas, tenant targets).
+settings keep everything else (`instance`, `profile`, `alerts`, replicas). Tenant targets come
+from the tenants' own objects ([Tenant targets](#tenant-targets)).
 
 | Object | Configuration |
 |---|---|
@@ -87,15 +88,16 @@ settings keep everything else (`instance`, `profile`, `alerts`, replicas, tenant
 | holders at the end `holders` | `holders` (their `recipient`) |
 
 - **Precedence.** With the module, the objects rule: instance targets in the settings are
-  ignored, with a hint in the log, in `status` and in the records of runs. Replicas and tenant
-  targets of the settings stay; a replica whose `via` target is gone is left out. While the
+  ignored, with a hint in the log, in `status` and in the records of runs. Tenant targets of the
+  settings are ignored too, with a hint: tenant targets come from the tenants' change streams.
+  Replicas of the settings stay; a replica whose `via` target is gone is left out. While the
   module is installed but no target object is readable (none created yet, or the drone lacks the
   profile), the targets of the settings keep running and `backup.config_invalid` says why. When
   no target runs at all, `backup.config_invalid` says that too. One reading without the module
   changes nothing; after the second the settings rule again.
 - **Checks.** The drone checks what the kernel cannot: the name (`a-z`, `0-9`, `-`, at most 40
-  characters), `https://<host>` on port 443, `scope` `instance` only (a tenant's own targets do
-  not come from objects yet; give them in the settings), `tenants` only with `instance`, the
+  characters), `https://<host>` on port 443, `scope` `instance` only (a tenant's own targets lie in
+  that tenant, [below](#tenant-targets)), `tenants` only with `instance`, the
   policy within its limits (`flush.max_bytes` 1 MiB to 64 MiB and at most `buffer_budget`,
   `flush.max_age` 10 s to 1 h, `lock.days` 7 to 400, `set.max_age` at least 1 d), at least one
   holder when encrypted, and at most five targets (the oldest by creation). An object that fails
@@ -113,13 +115,81 @@ settings keep everything else (`instance`, `profile`, `alerts`, replicas, tenant
   records after `run_retention` (default `30d`, `2d` to `3650d`), never the newest full record of
   a target nor any after it; records of a target no longer configured go after twice the time.
 - **Tasks.** When a person must act (a target object is invalid, a target is not ready, or a
-  target cannot be written to for `alerts.warn`), the drone attaches a task (`tasks:Task`,
-  `origin: backup`, role `backup:owner`) to the target and detaches it when the cause is gone,
-  ending the task's links first. Where the kernel or `tasks` refuses the role (kernels before
-  0.12.9), it attaches the task without the role, so it is found in the room `backup`, not by the
-  role; a person may then close it, and it stays closed until the cause changes. A task someone
-  else attached to a target is left alone. How long a target has not taken writes is counted from
-  the drone's start.
+  target cannot be written to for `alerts.warn`), the drone attaches a task (`tasks:Task`, role
+  `backup:owner`, no `origin`) to the target and detaches it when the cause is gone, ending the
+  task's links first. It never closes a task; a task with the role cannot be closed by anyone and
+  ends with the detach. Where the kernel or `tasks` refuses the role (kernels before 0.12.9), it
+  attaches the task without the role, so it is found in the room `backup`, not by the role; a
+  person may then close it, and it stays closed until the cause changes. The drone knows its own
+  tasks by the role, and without it by the targets it attached them to (kept in
+  `/data/state/tasks.json`, so a restart keeps them). A task someone else attached to a target is
+  left alone. Where `tasks` reserves the part on a target to the module's bearer
+  (`tasks.part_reserved`; a drone counts as the bearer from kernel 0.12.9), the drone attaches
+  nothing, logs it once and tries again after an hour (the role too); the alert itself stays in the records of
+  runs. Tasks are attached to targets of the operator tenant only. How long a target has not
+  taken writes is counted from the drone's start.
+
+### Tenant targets
+
+With the module `backup` installed in the operator tenant and in a tenant, the tenant's admin
+(profile `backup:admin`) creates a `backup:Target` with `scope = "tenant"` and its holders
+(`backup:Holder`) in the tenant's own room `backup`. The drone finds them in the tenant's change
+stream, which it reads with its right `backup` anyway; it needs no right in the tenant.
+
+- **Name and prefix.** The target is named `<tenant id>/<name>` (`name`: `a-z`, `0-9`, `-`, at
+  most 40 characters); its keys lie below the fixed prefix `<tenant id>/<name>/` of the bucket. The
+  tenant cannot choose a prefix; two targets of one tenant in one bucket stay apart.
+- **The operator decides.** The target runs only once the operator has put an entry under its full
+  name into the secret `s3-credentials`, with `endpoint` and `bucket` equal to the target's, and
+  the host is among the egress names of the deployment (where the kernel lists them, the drone
+  checks it). The operator thereby approves exactly one store, not whatever the tenant enters
+  later. The tenant must be in the drone's scope.
+- **Waiting for the operator.** Without an entry the target is a hint ("waits for the operator")
+  in `status` (`waiting`) and in the next record of a run, not an alert: a tenant's admin cannot
+  raise alerts in the operator tenant by creating and deleting targets.
+- **Not ready.** With an entry, whatever is missing or does not match raises
+  `backup.target_not_ready` and the record names it: endpoint or bucket differ, the host is not
+  among the egress names, or the object breaks a rule below.
+- **Rules for the tenant's objects** (both sides of each limit):
+
+  | Key | Limit |
+  |---|---|
+  | `scope` | `tenant`, for the own tenant only (`tenants` empty or the own id) |
+  | `prefix` | not set |
+  | `policy.flush.max_bytes` | 1 MiB to 64 MiB, at most `buffer_budget` |
+  | `policy.flush.max_age` | 10 s to 1 h |
+  | `policy.lock.days` | 7 to 400 |
+  | `policy.set.max_age` | at least 1 d, or not set |
+  | a new set by the policy | at most one a day per target (`set.generation` and `set.max_age` share it) |
+  | `policy.lock.require` | not `false` (Object Lock is required); `lock.mode` is the tenant's choice, `compliance` binds the operator's store for `lock.days` |
+  | targets per tenant | five; the sixth created and those after it are refused (one takes a free place once it is saved again) |
+
+  What a tenant writes is bounded in the drone: per tenant five targets, the names of 100 more,
+  250 holders and 250 links; reasons and hints are one line of at most 200 characters; at most
+  five targets of a tenant are named, the rest in one entry; a record of a run names at most ten
+  waiting targets. Discovery reads at most 50 answers of `changes` per round over all tenants, in
+  turn, and changes of the targets found are applied at most once a minute.
+
+- **At the end of the stream.** The drone acts on a tenant's targets only once it has read the
+  tenant's stream up to the highest `seq` of the round in which it began; an old version of a
+  target seen on the way counts for nothing. A tenant that no target of the drone reads is read
+  for discovery only: nothing is written, no content fetched. `/data/state/discovery.json` keeps
+  how far each tenant was read and what was found.
+- **Changes** take effect in the order of the stream: a new holder is added to the running set;
+  a removed holder and a changed `plaintext` take effect from the next set; a changed address or
+  bucket makes the target not ready until the operator's entry follows, and the target then
+  begins a new set in the new store (the old set stays where it is); a deleted target gets what
+  was read written and a last head state (at most 30 s, in the background), then nothing more
+  (its sets stay). A target that leaves because the operator removed or changed the entry gets
+  nothing more written, not even a last head state.
+- **After a lost volume state** the tenant targets come back from their own sets, and discovery
+  from the sets of an instance target of the drone; without one, the drone reads every tenant of
+  its scope once from the beginning (load on the kernel, nothing on the targets).
+- **The tenant's admin sees nothing of the backup in this version.** Records of runs and the page
+  lie in the operator tenant, and tasks are attached there only; the operator tells the tenant
+  whether its target runs and what is missing.
+- **Settings.** With the module, tenant targets in the settings are ignored with a hint. Without
+  the module the settings keep their tenant targets as before (`scope = "tenant"`, `tenant`).
 
 ### Secrets
 
@@ -177,7 +247,7 @@ targets, its own signing key, and the drone's public signing key in `trusted_hea
 
 | Decision | Key | Notes |
 |---|---|---|
-| Who can open a set | `holders` | age recipients; at least one for an encrypted target. Changes apply from the next new set; `holder-add` adds one to the current set. |
+| Who can open a set | `holders` | age recipients; at least one for an encrypted target. `holder-add` adds one to the current set; for a tenant target the drone does it when a holder is linked. A holder removed is left out from the next new set. |
 | Encrypted or plain | `encrypt` (default `true`) | Plain sets have no holders and no secrets; the switch is part of the signed descriptor and takes effect with the next new set. |
 | How long objects are locked | `policy.lock` | `compliance` or `governance`, in days. The drone renews the retention of the running set. |
 | How often to send | `profile`, `policy.flush` | `fast` (in house, about a minute) or `remote` (out of house, about 15 minutes); every key of the profile can be given on its own. |

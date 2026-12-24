@@ -17,6 +17,7 @@ directory. Run it on a Docker host you do not share with untrusted users.
 import datetime
 import hashlib
 import json
+import re
 import os
 import secrets
 import shutil
@@ -442,6 +443,8 @@ class Drone:
         self.name = name
         self.ca_file, self.webhook, self.binaries = ca_file, webhook, binaries
         self.endpoint = None  # another S3 endpoint than MinIO's plain one
+        self.prefix = "i3cm/bench/"
+        self.extra = ""  # more keys of the target (a tenant target's scope and tenant)
         self.trusted = []  # more keys trusted for head states (another drone's)
         self.dir = os.path.join(WORK, name)
         os.makedirs(self.dir, mode=0o700)
@@ -486,10 +489,11 @@ name = "{self.target}"
 encrypt = {str(self.encrypt).lower()}
 {holders}
 location = "bench"
+{self.extra}
 [target.s3]
 endpoint = "{self.endpoint or self.minio}"
 bucket = "{self.bucket}"
-prefix = "i3cm/bench/"
+prefix = "{self.prefix}"
 access_key_file = "{WORK}/secrets/minio-user"
 secret_key_file = "{WORK}/secrets/minio-password"
 [target.policy.flush]
@@ -1231,8 +1235,101 @@ def module_case(holder_pub):
     check(c1 - c0 == 0 if foreign == 0 else c1 - c0 <= foreign,
           "records of runs and their deletion beget no records (three passes of the retention)",
           f"{c1 - c0} records not full after {foreign} other transactions")
+    tenant_target_case(k, acme, tok, keys, ca, endpoint, holder_pub, vol, status, runs, wait)
     docker("stop", "-t", "30", name, check_rc=False, timeout=90)
     k.stop()
+
+
+def tenant_target_case(k, acme, tok, keys, ca, endpoint, holder_pub, vol, status, runs, wait):
+    """A tenant target from the tenant's change stream: the tenant's admin creates target and
+    holder in acme; it waits for the operator; with the operator's entry the drone ships acme to
+    the fixed prefix; fetch and restore from it; a bucket that does not match the entry; the
+    target deleted stops after a last head state."""
+    admin = Tenant(k, "acme", k.token("acme"))
+    st, r = admin.api("POST", "/v1/modules/backup/activate")
+    need(st in (200, 201), "activate the module backup in acme", r)
+    st, rooms = admin.api("GET", "/v1/rooms")
+    need(st == 200 and "backup" in rooms, "the room backup exists in acme", rooms)
+    st, me = admin.api("GET", "/v1/me")
+    aid = (me.get("account") or {}).get("id") or me.get("id") or (me.get("_account") or {}).get("id")
+    st, a = admin.api("POST", "/v1/assignments", {"profile": "backup:admin", "carrier": aid})
+    need(st in (200, 201), "assign backup:admin to acme's admin", {"me": me, "r": a})
+    tt = f"{acme.id}/tt"
+    # the bucket, made by the operator; a configuration of the same target for fetch
+    host = Drone("bench-tt-host", tok, tt, "bench-tt", True, holder_pub, keygen("signing-keygen", "sign-tt.key"), None, ca_file=ca)
+    host.endpoint = f"https://localhost:{port_of(f'{PFX}-minio-tls', 443)}"
+    host.prefix = f"{acme.id}/tt/"
+    host.extra = f'scope = "tenant"\ntenant = "{acme.id}"'
+    host.write_config()
+    p = sh([SHIPPER, "init-bucket", "--config", host.config, "--target", tt], check_rc=False)
+    need(p.returncode == 0, "bucket of the tenant target", p.stderr[-400:])
+    policy = json.dumps({"flush": {"max_age": "10s"}, "lock": {"days": 7}})
+    r = admin.order([
+        {"op": "create", "ref": "h", "room": rooms["backup"], "types": {"backup:Holder": {"name": "acme holder", "recipient": holder_pub}}},
+        {"op": "create", "ref": "t", "room": rooms["backup"], "types": {"backup:Target": {
+            "name": "tt", "scope": "tenant", "endpoint": endpoint, "bucket": "bench-tt", "policy": policy}}},
+        {"op": "link", "reference": "backup:Target.holders", "from": "t", "to": "h"},
+    ], "the tenant's admin creates a tenant target and a holder in acme")
+    t_tt = r["created"]["t"]
+    docs = [admin.create(f"tenant target {i}") for i in range(3)]
+    # no entry of the operator yet: a hint, no alert
+    w = wait(lambda: (lambda s_: s_ if tt in (s_.get("waiting") or {}) else None)(status()), "the tenant target waits for the operator", 200)
+    if w:
+        check(tt not in (w.get("not_ready") or {}) and not any(a_.get("target") == tt for a_ in w.get("alerts") or []),
+              "the tenant target waits for the operator: a hint, no alert", json.dumps(w)[:800])
+    # the operator's entry, with endpoint and bucket
+    creds = {"mods": keys, "modlate": keys, "fromsettings": keys, tt: dict(keys, endpoint=endpoint, bucket="bench-tt")}
+    put_secret("secret.s3-credentials", json.dumps(creds), 10001, vol=vol)
+    st_, _, b_ = http("GET", f"{k.base}/v1/backup/tenants", tok)
+    head = next((t_["seq"] for t_ in js(b_)["tenants"] if t_["id"] == acme.id), 0)
+    shipped = wait(lambda: [r_ for r_ in runs() if r_.get("target") == tt and any(
+        t_.get("tenant") == acme.id and t_.get("shippedSeq", 0) >= head and t_.get("completeSeq", 0) >= head for t_ in r_.get("tenants") or [])],
+        "with the operator's entry the drone ships acme to the tenant target", 240)
+    if shipped:
+        check(all(t_.get("tenant") == acme.id for r_ in runs() if r_.get("target") == tt for t_ in r_.get("tenants") or []),
+              "the records of the tenant target name acme only", json.dumps(shipped[-1])[:600])
+    # fetch and restore from the fixed prefix <tenant id>/<name>/
+    sk = status().get("signing_key")
+    host.trusted = [sk] if sk else []
+    host.write_config()
+    out, rc, rep, err = host.fetch("tt", "--tenant", "acme")
+    check(rc == 0, "fetch of acme from the tenant target under its fixed prefix", err[-800:])
+    if rc == 0:
+        snap = admin.snapshot(docs)
+        rc2, _, o = restore(k, out, "--as", "acme=acme-tt", name="tt")
+        check(rc2 == 0, "restore of acme from the tenant target", o[-800:])
+        if rc2 == 0:
+            same("acme restored from the tenant target equals the source", snap, Tenant(k, "acme-tt", k.token("acme-tt")), docs)
+    # a bucket the operator's entry does not name
+    admin.order([{"op": "update", "id": t_tt, "types": {"backup:Target": {"bucket": "bench-x"}}}], "the tenant's admin changes the bucket")
+    nr = wait(lambda: (lambda s_: s_ if "bucket" in ((s_.get("not_ready") or {}).get(tt) or "") else None)(status()),
+              "a bucket that does not match the operator's entry: not ready", 200)
+    if nr:
+        check(any(a_.get("id") == "backup.target_not_ready" and a_.get("target") == tt for a_ in nr.get("alerts") or []),
+              "a bucket that does not match the operator's entry: backup.target_not_ready", json.dumps(nr)[:800])
+    admin.order([{"op": "update", "id": t_tt, "types": {"backup:Target": {"bucket": "bench-tt"}}}], "the tenant's admin changes the bucket back")
+    wait(lambda: tt in (status().get("targets") or []), "the bucket back: the tenant target runs again", 200)
+
+    def sets_info():
+        p_ = sh([SHIPPER, "sets", "--config", host.config, "--target", tt], check_rc=False, quiet=True)
+        return {s_["set"]: (s_.get("heads_at"), s_.get("objects")) for s_ in js(p_.stdout.encode())} if p_.returncode == 0 else {}
+
+    # the target deleted: a last head state, then nothing more
+    before = time.time()
+    r = admin.api("POST", "/v1/orders", {"ops": [{"op": "delete", "id": t_tt}]})
+    check(r[0] in (200, 201), "the tenant's admin deletes the target", json.dumps(r[1])[:400])
+    stopped = wait(lambda: (lambda s_: s_ if s_ and tt not in (s_.get("targets") or []) and tt not in (s_.get("waiting") or {}) else None)(status()),
+                   "the deleted tenant target is no longer written to", 200)
+    if stopped:
+        time.sleep(5)
+        i1 = sets_info()
+        last = max((h_ for h_, _ in i1.values() if h_), default=None)
+        check(last is not None and datetime.datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", last).replace("Z", "+00:00")).timestamp() >= before - 2,
+              "a last head state after the deletion", json.dumps(i1)[:400])
+        admin.create("after the deletion")
+        time.sleep(25)
+        i2 = sets_info()
+        check(i1 == i2 and i1, "nothing is written after the last head state", f"{json.dumps(i1)[:300]} {json.dumps(i2)[:300]}")
 
 
 # ---------------------------------------------------------------- a large content

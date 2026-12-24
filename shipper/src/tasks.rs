@@ -15,11 +15,20 @@
 //!   object) are ended in the same order, before the detach. An end the kernel names in a refusal
 //!   (`reference.type_lost`, an end of a later version of `tasks`) is ended too, and the detach
 //!   tried again.
-//! * **Only its own tasks:** the drone writes `origin: "backup"` and touches only parts with that
-//!   origin. A task someone else attached to a target stays as it is (logged once when the drone
-//!   would have needed the part).
+//! * **Only its own tasks:** the drone sets no `origin`. Its own tasks are those with the role
+//!   `backup:owner`; without a role, those it attached itself, by the id of the target object,
+//!   kept in `state/tasks.json` so that a restart keeps them (a task of an earlier version with
+//!   `origin: "backup"` counts as its own too). A task someone else attached to a target stays as
+//!   it is (logged once when the drone would have needed the part).
 //! * **Closed by a person:** a task whose subject is unchanged stays closed (without a role,
-//!   `tasks` lets a person close it); a new cause (another subject) opens it again.
+//!   `tasks` lets a person close it); a new cause (another subject) opens it again. A task with a
+//!   role cannot be closed: it ends only when the drone detaches it. The drone never closes a
+//!   task.
+//! * **Reserved part:** a version of `tasks` may refuse a part `tasks:Task` on an object of another
+//!   module's type to anyone but that module's bearer (`tasks.part_reserved`; a drone counts as
+//!   the bearer of its module from kernel 0.12.9). Then the drone changes no task in that run and
+//!   tries again after [`RESERVED_PAUSE`] (logged once); the cause stays visible as an alert and
+//!   in the records of runs.
 
 use crate::discovery::{ModuleState, TaskPart};
 use crate::objects::{self, ApiError, Objects};
@@ -41,8 +50,10 @@ pub const TASK_ENDS: [&str; 10] = [
     "concerns",
     "escalateTo",
 ];
-/// The origin of the drone's tasks.
-pub const ORIGIN: &str = "backup";
+/// The origin tasks of an earlier version of the drone carry.
+pub const LEGACY_ORIGIN: &str = "backup";
+/// After `tasks.part_reserved`, no task is changed for this long.
+pub const RESERVED_PAUSE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// The longest subject.
 const SUBJECT_MAX: usize = 300;
 
@@ -62,6 +73,21 @@ pub struct Tasks {
     pub role: Option<bool>,
     /// Targets whose foreign task was logged.
     foreign: std::collections::BTreeSet<String>,
+    /// The target objects the drone attached a task to (kept on the volume).
+    pub own: std::collections::BTreeSet<String>,
+    /// Where `own` is kept (`state/tasks.json`); none in a test without a volume.
+    file: Option<std::path::PathBuf>,
+    /// `tasks.part_reserved` came: no task is changed before this time.
+    pub reserved_until: Option<chrono::DateTime<chrono::Utc>>,
+    reserved_logged: bool,
+    /// Own ids whose objects the last reading did not list (dropped after a second such reading).
+    missing: std::collections::BTreeSet<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct OwnFile {
+    #[serde(default)]
+    attached: std::collections::BTreeSet<String>,
 }
 
 /// Whether a refusal is about the role, by its error id: the attribute `role` is unknown (`tasks`
@@ -84,17 +110,69 @@ fn subject(s: &str) -> String {
 }
 
 impl Tasks {
+    /// The drone's tasks with the ids it attached kept in `state/tasks.json` below `state_dir`.
+    pub fn load(state_dir: &std::path::Path) -> Tasks {
+        let file = state_dir.join("tasks.json");
+        let own = std::fs::read(&file)
+            .ok()
+            .and_then(|d| serde_json::from_slice::<OwnFile>(&d).ok())
+            .map(|f| f.attached)
+            .unwrap_or_default();
+        Tasks {
+            own,
+            file: Some(file),
+            ..Default::default()
+        }
+    }
+
+    fn save(&self) {
+        let Some(f) = &self.file else { return };
+        let body = OwnFile { attached: self.own.clone() };
+        match serde_json::to_vec_pretty(&body) {
+            Ok(d) => {
+                if let Err(e) = crate::state::write_atomic(f, &d) {
+                    tracing::warn!("the drone's tasks: {e:#}");
+                }
+            }
+            Err(e) => tracing::warn!("the drone's tasks: {e}"),
+        }
+    }
+
+    /// Whether the task on a target object is the drone's own.
+    pub fn is_own(&self, object: &str, t: &TaskPart) -> bool {
+        t.role.as_deref() == Some(ROLE) || t.origin.as_deref() == Some(LEGACY_ORIGIN) || self.own.contains(object)
+    }
+
     /// Bring the tasks on the target objects in line with `want` (target name → message): attach,
     /// update the message, or detach. What was done, one entry per change.
-    pub async fn sync(&mut self, objects: &Objects, module: &mut ModuleState, want: &BTreeMap<String, String>) -> Vec<Done> {
+    pub async fn sync(&mut self, objects: &Objects, module: &mut ModuleState, want: &BTreeMap<String, String>, now: chrono::DateTime<chrono::Utc>) -> Vec<Done> {
         let mut out = vec![];
-        self.foreign
-            .retain(|n| module.targets.get(n).is_some_and(|o| o.task.as_ref().is_some_and(|t| t.origin.as_deref() != Some(ORIGIN))));
+        if self.reserved_until.is_some_and(|t| now < t) {
+            return out;
+        }
+        if self.reserved_until.take().is_some() {
+            // after the pause the role is tried again (a kernel may have been updated meanwhile)
+            self.role = None;
+        }
+        let before = self.own.clone();
+        // an object that is gone takes its id along: only after two readings in a row that list
+        // target objects without it (an empty or unreadable reading keeps every id)
+        if !module.unreadable && !module.targets.is_empty() {
+            let absent: std::collections::BTreeSet<String> = self.own.iter().filter(|id| !module.targets.values().any(|o| &o.id == *id)).cloned().collect();
+            let missing = std::mem::take(&mut self.missing);
+            self.own.retain(|id| !(absent.contains(id) && missing.contains(id)));
+            self.missing = absent;
+        }
+        let foreign: std::collections::BTreeSet<String> = module
+            .targets
+            .iter()
+            .filter(|(_, o)| o.task.as_ref().is_some_and(|t| !self.is_own(&o.id, t)))
+            .map(|(n, _)| n.clone())
+            .collect();
+        self.foreign.retain(|n| foreign.contains(n));
         for (name, obj) in module.targets.iter_mut() {
             let want = want.get(name).map(|s| subject(s));
-            if let Some(t) = &obj.task
-                && t.origin.as_deref() != Some(ORIGIN)
-            {
+            if foreign.contains(name) {
                 // someone else's task: the part type cannot be attached twice, so the drone's
                 // message waits until that task is detached
                 if want.is_some() && self.foreign.insert(name.clone()) {
@@ -105,12 +183,23 @@ impl Tasks {
             let r = match (&want, &obj.task) {
                 (Some(s), None) => match self.attach(objects, &obj.id, s).await {
                     // attached by an earlier try whose answer was lost: the next reading sees it
-                    Err(e) if e.id() == "type.attached" => Ok(Done::Updated { target: name.clone() }),
-                    r => r.map(|role| Done::Attached { target: name.clone(), role }),
+                    Err(e) if e.id() == "type.attached" => {
+                        // with the role the next reading tells whose it is; without, it is taken
+                        // as the drone's (an earlier answer lost)
+                        if self.role != Some(true) {
+                            self.own.insert(obj.id.clone());
+                        }
+                        Ok(Done::Updated { target: name.clone() })
+                    }
+                    r => r.map(|role| {
+                        self.own.insert(obj.id.clone());
+                        Done::Attached { target: name.clone(), role }
+                    }),
                 },
                 (Some(s), Some(t)) if &t.subject != s => {
                     let mut v = json!({"subject": s});
-                    if matches!(t.status.as_str(), "done" | "cancelled") {
+                    // a task with a role is never closed; without one a person may have closed it
+                    if t.role.is_none() && matches!(t.status.as_str(), "done" | "cancelled") {
                         v["status"] = json!("open");
                     }
                     objects
@@ -127,6 +216,9 @@ impl Tasks {
                 },
                 _ => continue,
             };
+            if matches!(r, Ok(Done::Detached { .. })) {
+                self.own.remove(&obj.id);
+            }
             match r {
                 Ok(d) => {
                     match &d {
@@ -135,13 +227,33 @@ impl Tasks {
                         Done::Detached { .. } => tracing::info!(target = %name, "task detached from the target: the cause is gone"),
                         Done::Failed { .. } => {}
                     }
-                    let status = obj.task.as_ref().map(|t| t.status.clone()).filter(|_| matches!(d, Done::Updated { .. }));
+                    let old = obj.task.clone().filter(|_| matches!(d, Done::Updated { .. }));
+                    let role = match &d {
+                        Done::Attached { role, .. } => role.then(|| ROLE.to_string()),
+                        _ => old.as_ref().and_then(|t| t.role.clone()),
+                    };
                     obj.task = want.map(|s| TaskPart {
                         subject: s,
-                        status: status.filter(|x| !matches!(x.as_str(), "done" | "cancelled")).unwrap_or_else(|| "open".into()),
-                        origin: Some(ORIGIN.into()),
+                        status: old
+                            .map(|t| t.status)
+                            .filter(|x| !matches!(x.as_str(), "done" | "cancelled"))
+                            .unwrap_or_else(|| "open".into()),
+                        origin: None,
+                        role,
                     });
                     out.push(d);
+                }
+                Err(e) if e.id() == "tasks.part_reserved" => {
+                    if !self.reserved_logged {
+                        self.reserved_logged = true;
+                        tracing::warn!(target = %name, "the module tasks refuses the drone a task on backup:Target ({e}); before kernel 0.12.9 the drone is not the bearer of its module. No task is attached; the alerts stay visible in the records of runs. Tried again every hour");
+                    }
+                    self.reserved_until = Some(now + chrono::Duration::from_std(RESERVED_PAUSE).unwrap_or_default());
+                    out.push(Done::Failed {
+                        target: name.clone(),
+                        error: e.to_string(),
+                    });
+                    break;
                 }
                 Err(e) => {
                     tracing::warn!(target = %name, "task on the target: {e}");
@@ -152,13 +264,16 @@ impl Tasks {
                 }
             }
         }
+        if self.own != before {
+            self.save();
+        }
         out
     }
 
     /// Attach the task; whether with the role.
     async fn attach(&mut self, objects: &Objects, id: &str, subject: &str) -> Result<bool, ApiError> {
         let op = |role: bool| {
-            let mut v = json!({"subject": subject, "status": "open", "origin": ORIGIN});
+            let mut v = json!({"subject": subject, "status": "open"});
             if role {
                 v["role"] = json!(ROLE);
             }

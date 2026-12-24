@@ -15,7 +15,7 @@ page explains how that serves erasure and how long data remain.
    holders can open it.
 4. **Retire.** After the old set's retention has passed, `retire-set` (administrator's
    credentials) deletes it. It refuses everything that is still locked, and a set that no newer
-   set names as its predecessor.
+   set has replaced: while a new set is still being built, the old one is the current set.
 
 ```sh
 i3cm-shipper new-set    --config config.toml --target inhouse

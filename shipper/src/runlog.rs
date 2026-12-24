@@ -233,6 +233,9 @@ fn added_holders<'a>(log: &'a TargetLog, v: &'a TargetView) -> impl Iterator<Ite
     v.holders.iter().filter(move |h| log.last_at.is_some() && !log.holders.contains(*h))
 }
 
+/// Hints in one record, at most.
+pub const HINTS_MAX: usize = 20;
+
 /// One line, at most [`DETAIL_MAX`] characters.
 pub fn cut(s: &str) -> String {
     let s = s.replace(['\n', '\r'], " ");
@@ -295,7 +298,7 @@ pub fn record(log: Option<&TargetLog>, v: &TargetView, drone: &str, now: DateTim
         .collect();
     let mut r = json!({
         "drone": drone, "target": v.name, "at": objects::time(now), "full": full,
-        "tenants": tenants, "events": events, "alerts": alerts, "hints": v.hints,
+        "tenants": tenants, "events": events, "alerts": alerts, "hints": v.hints.iter().take(HINTS_MAX).map(|h| cut(h)).collect::<Vec<_>>(),
     });
     if let Some(s) = &v.set {
         r["set"] = json!(s);

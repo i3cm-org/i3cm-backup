@@ -80,6 +80,10 @@ pub struct ModuleMock {
     /// A kernel before 0.12.9 with `tasks` 0.7: the role is the module carrier's
     /// (`422 tasks.role_reserved`).
     pub role_reserved: bool,
+    /// A `tasks` that reserves a part `tasks:Task` on an object of another module's type to that
+    /// module's bearer, as on a kernel before 0.12.9 (`422 tasks.part_reserved`; after the role's
+    /// refusal when both apply).
+    pub part_reserved: bool,
     /// Requests of the object API answer 503.
     pub down: bool,
     /// `GET /v1/rooms` answers 404 (a kernel without the route).
@@ -161,6 +165,8 @@ pub struct Counters {
     pub asked: Vec<(String, Option<i64>)>,
     /// Requests of `GET /v1/drones/me`, and the tokens they came with.
     pub me: Vec<String>,
+    /// Every request of `changes`: tenant and `after`.
+    pub changes_after: Vec<(String, i64)>,
 }
 
 impl Counters {
@@ -191,9 +197,6 @@ pub struct MockKernel {
     pub counters: Mutex<Counters>,
     /// Size of the ranges the shipper asks for (to number them in the counters and faults).
     pub part_size: Mutex<u64>,
-    /// Redactions with a replacement content carry the path of its bytes (`download`), as newer
-    /// kernels write them; without, a reader takes the last link of the object.
-    pub redaction_links: Mutex<bool>,
     /// The drone's own entry for `GET /v1/drones/me` (`name`, `config` with `settings`); `None`:
     /// `404 drone.not_a_drone`.
     pub drone: Mutex<Option<Value>>,
@@ -217,7 +220,6 @@ impl MockKernel {
             faults: Mutex::new(Faults::default()),
             counters: Mutex::new(Counters::default()),
             part_size: Mutex::new(16 << 20),
-            redaction_links: Mutex::new(false),
             drone: Mutex::new(None),
             module: Mutex::new(ModuleMock::default()),
         })
@@ -359,6 +361,9 @@ impl MockKernel {
                     let id = id_of(&op["id"]);
                     let o = objects.get_mut(&id).ok_or_else(|| refused(404, "object.not_found", json!({"id": id})))?;
                     for (ty, a) in op["types"].as_object().cloned().unwrap_or_default() {
+                        if ty == "tasks:Task" && m.part_reserved && o.parts.contains_key("backup:Target") {
+                            return Err(refused(422, "tasks.part_reserved", json!({"id": id, "type": "backup:Target"})));
+                        }
                         let p = o.parts.get_mut(&ty).ok_or_else(|| refused(400, "attribute.unknown", json!({"type": ty})))?;
                         if ty == "tasks:Task" && a.get("role").is_some() {
                             return Err(refused(422, "tasks.role_reserved", json!({"id": id})));
@@ -383,6 +388,9 @@ impl MockKernel {
                         }
                     }
                     let o = objects.get_mut(&id).ok_or_else(|| refused(404, "object.not_found", json!({"id": id})))?;
+                    if ty == "tasks:Task" && m.part_reserved && o.parts.contains_key("backup:Target") {
+                        return Err(refused(422, "tasks.part_reserved", json!({"id": id, "type": "backup:Target"})));
+                    }
                     if o.parts.contains_key(&ty) {
                         return Err(refused(409, "type.attached", json!({"id": id, "type": ty})));
                     }
@@ -438,6 +446,103 @@ impl MockKernel {
             self.txn(&t, rows);
         }
         Ok(json!({"txn": txn, "dry_run": false, "created": created}))
+    }
+
+    /// The table of a type as the kernel names it (`backup:Target` → `t_backup_target`).
+    pub fn type_table(ty: &str) -> String {
+        format!("t_{}", ty.replace([':', '.'], "_").to_ascii_lowercase())
+    }
+
+    /// A row of a type table as the kernel writes it: the version's columns and one column per
+    /// attribute (every attribute of the type, null when not set).
+    fn version_row(id: &str, v: i64, attrs: &Value) -> Value {
+        let mut row = json!({"objectId": id, "validFrom": v, "validTo": null, "deletedAt": null});
+        for (k, x) in attrs.as_object().cloned().unwrap_or_default() {
+            row[k] = x;
+        }
+        row
+    }
+
+    /// An object of a module type created in a tenant's own stream (not through the object API of
+    /// the operator tenant), with the rows kernel 0.12.8 writes for a create: its id and `seq`.
+    pub fn stream_create(&self, tenant: &str, ty: &str, attrs: Value) -> (String, i64) {
+        let id = uuid();
+        let v = self.next_txn_id(tenant);
+        let rows = vec![
+            Self::row("object", "object", json!({"id": id, "createdAt": time(Utc::now()), "createdBy": null, "createdTxn": v})),
+            Self::row(
+                "object_state",
+                "opened",
+                json!({"objectId": id, "roomId": null, "deletedAt": null, "frozen": false, "validFrom": v, "validTo": null}),
+            ),
+            Self::row(
+                "object_type",
+                "opened",
+                json!({"objectId": id, "typeName": ty, "implied": false, "deletedAt": null, "validFrom": v, "validTo": null}),
+            ),
+            Self::row(&Self::type_table(ty), "opened", Self::version_row(&id, v, &attrs)),
+            Self::row(
+                "object_room",
+                "opened",
+                json!({"objectId": id, "roomId": uuid(), "origin": "", "validFrom": v, "validTo": null}),
+            ),
+        ];
+        let seq = self.txn(tenant, rows);
+        (id, seq)
+    }
+
+    /// A new version of an object in a tenant's stream with all its attributes `attrs`: `seq`.
+    pub fn stream_update(&self, tenant: &str, id: &str, ty: &str, attrs: Value) -> i64 {
+        let v = self.next_txn_id(tenant);
+        let rows = vec![
+            Self::row("object_change", "opened", json!({"objectId": id, "txn": v, "kind": 0})),
+            Self::row(&Self::type_table(ty), "closed", json!({"objectId": id, "validFrom": v - 1})),
+            Self::row(&Self::type_table(ty), "opened", Self::version_row(id, v, &attrs)),
+        ];
+        self.txn(tenant, rows)
+    }
+
+    /// Link `holder` at the end `holders` of target `target` in a tenant's stream: the link's id
+    /// and `seq`.
+    pub fn stream_link(&self, tenant: &str, target: &str, holder: &str) -> (String, i64) {
+        let id = uuid();
+        let v = self.next_txn_id(tenant);
+        let rows = vec![
+            Self::row("object_change", "opened", json!({"objectId": target, "txn": v, "kind": 0})),
+            Self::row(
+                "r_backup_target_holders",
+                "opened",
+                json!({"id": id, "aId": target, "bId": holder, "rank": null, "validFrom": v, "validTo": null, "seq": v}),
+            ),
+        ];
+        let seq = self.txn(tenant, rows);
+        (id, seq)
+    }
+
+    /// End a link in a tenant's stream: `seq`.
+    pub fn stream_unlink(&self, tenant: &str, target: &str, link: &str) -> i64 {
+        let v = self.next_txn_id(tenant);
+        let rows = vec![
+            Self::row("object_change", "opened", json!({"objectId": target, "txn": v, "kind": 0})),
+            Self::row("r_backup_target_holders", "closed", json!({"id": link, "validFrom": v - 1})),
+        ];
+        self.txn(tenant, rows)
+    }
+
+    /// Delete an object in a tenant's stream as kernel 0.12.8 writes it: the change and the
+    /// object's state only, without the type. `seq`.
+    pub fn stream_delete(&self, tenant: &str, id: &str) -> i64 {
+        let v = self.next_txn_id(tenant);
+        let rows = vec![
+            Self::row("object_change", "opened", json!({"objectId": id, "txn": v, "kind": 2})),
+            Self::row("object_state", "closed", json!({"objectId": id, "validFrom": v - 1})),
+            Self::row(
+                "object_state",
+                "opened",
+                json!({"objectId": id, "roomId": null, "deletedAt": time(Utc::now()), "frozen": false, "validFrom": v, "validTo": null}),
+            ),
+        ];
+        self.txn(tenant, rows)
     }
 
     pub fn faults(&self) -> std::sync::MutexGuard<'_, Faults> {
@@ -633,7 +738,7 @@ impl MockKernel {
             "redacted",
             json!({"id": id, "at": time(Utc::now()), "kind": "redact", "target": obj, "who": "admin", "summary": {"values": values}, "txn": txn}),
         );
-        row.download = replacement.is_some() && *self.redaction_links.lock().unwrap_or_else(|e| e.into_inner());
+        row.download = replacement.is_some();
         self.txn(tenant, vec![row])
     }
 
@@ -766,6 +871,7 @@ impl MockKernel {
     }
 
     fn tenants_json(&self) -> Value {
+        let operator = self.module().operator.clone();
         let g = self.lock();
         let mut out = vec![];
         for t in g.tenants.iter().filter(|t| t.in_scope) {
@@ -774,7 +880,7 @@ impl MockKernel {
                 None => {
                     let mut v = json!({
                         "id": t.id, "name": t.name, "rootRoom": t.root_room, "createdAt": t.created_at, "development": false,
-                        "developmentSince": null, "operator": false, "timeZone": null, "seq": t.txns.len(),
+                        "developmentSince": null, "operator": operator.as_deref() == Some(t.id.as_str()), "timeZone": null, "seq": t.txns.len(),
                         "lastSeqAt": t.txns.last().map(|x| x.at.clone()), "lifeId": t.life_id,
                     });
                     if t.contents_pending {
@@ -926,7 +1032,11 @@ struct ChangesQ {
 }
 
 async fn h_changes(State(k): State<Arc<MockKernel>>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<ChangesQ>) -> Response {
-    k.counters.lock().unwrap_or_else(|e| e.into_inner()).changes += 1;
+    {
+        let mut c = k.counters.lock().unwrap_or_else(|e| e.into_inner());
+        c.changes += 1;
+        c.changes_after.push((id.clone(), q.after.unwrap_or(0)));
+    }
     hang(&k).await;
     if let Some(r) = k.check(&h, true) {
         return r;

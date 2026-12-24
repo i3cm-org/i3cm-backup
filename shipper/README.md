@@ -108,7 +108,15 @@ signing key, the target, the scope, whether it is encrypted, its holders, its ge
 predecessor.
 
 **Holders.** In an encrypted set the data key is wrapped with age for every recipient in
-`holders`; any one of them opens the set. `holder-add` wraps it for one more.
+`holders`; any one of them opens the set. `holder-add` wraps it for one more. For a tenant
+target from a change stream the drone does so itself when a holder is linked; an instance
+target gets a new holder in its running set only by `holder-add`. A holder removed, or a change
+of `encrypt`, takes effect with the next set; two holders with the same key count once.
+
+**A new store.** When a tenant target from a change stream names another `s3.endpoint` or
+`s3.bucket` (the tenant changed it and the operator's entry followed), the drone begins a new set
+in the new store from the start of each chain; the old store keeps its sets. An instance target
+keeps its state when its store is changed by hand.
 
 **Ownership** (a lost state, or several drones on one target). The newest descriptor decides:
 
@@ -159,10 +167,10 @@ a round (contents up to `downloads` × `part_size`).
 - `429 backup.too_many` waits as told and asks again; `503 content.not_restored` tries again
   after `Retry-After`.
 - A content that is gone or differs from its row is **missing**. It is waived once a later
-  entry of the chain for the same object carries a `purge_log` row `redacted` or `purged` (a
-  `purged` row waives its `target` and every id in `summary.ids`); a
-  redaction with replacement content makes the replacement pending (fetched through the row's
-  link, or the last link seen for the object). Waived contents are listed in the next manifest.
+  entry of the chain for the same object carries a `purge_log` row `purged` (it waives its
+  `target` and every id in `summary.ids`) or `redacted` with a replacement content, which is
+  then pending itself (fetched through the row's link). A redaction of attributes or texts only
+  waives nothing: the kernel keeps the content. Waived contents are listed in the next manifest.
 - A content missing longer than `alerts.alarm`, or answered with `404 content.lost`, raises
   `backup.content_unavailable` (one alert per chain, naming the object ids, never a hash).
 - While a content is pending, the chain's `complete` stays below its `last`.
@@ -321,8 +329,8 @@ its targets from objects instead of the settings, every 60 s with the rest of it
   file form: `encrypt = !plaintext`, `s3.path_style = !virtualHost`, `policy` is the JSON text of
   `[target.policy]`; the profile fills what it leaves out. The drone needs the profile
   `backup:drone` to read them (besides the right to read the change streams).
-- **Precedence:** with the module, the objects rule. Instance targets in the settings are ignored,
-  with a hint in the log and in `status`; tenant targets and replicas of the settings stay. A
+- **Precedence:** with the module, the objects rule. Instance targets and tenant targets in the
+  settings are ignored, with a hint in the log and in `status`; replicas of the settings stay. A
   replica whose `via` target is gone is left out. Without the module (no room `backup`, the type
   unknown, or a kernel without `GET /v1/rooms`) the settings rule as before; one reading without
   the module changes nothing, the second switches. When no target object is readable the
@@ -355,16 +363,63 @@ its targets from objects instead of the settings, every 60 s with the rest of it
   `/data/state/runlog.json` remembers what was last recorded. Details of alerts in a record are
   one line of at most 300 characters.
 - **Tasks:** when a person must act, the drone attaches the part type `tasks:Task` to the
-  `backup:Target` (`subject` says what, `status: open`, `origin: backup`, `role: backup:owner`):
+  `backup:Target` (`subject` says what, `status: open`, `role: backup:owner`, no `origin`):
   the object is invalid (a new set without a holder included), the target is not ready, or the
   target cannot be written to for `alerts.warn`. When the cause is gone the drone detaches it,
   after ending the links at the task's ends (assignees, parent and the others). Where the kernel
   or `tasks` refuses the role (`attribute.unknown` for `role`, `tasks.role_reserved`,
   `tasks.role_invalid`), the drone attaches without it while it runs and logs that once. An
-  attach after a detach starts afresh. A task the drone did not attach (another `origin`) is neither changed nor detached; the drone's message waits until it is gone. Without a role a person may close the drone's task; it stays closed until the cause changes.
-- **Tenant targets** from the change streams of the tenants (a `backup:Target` with
-  `scope = "tenant"` in a tenant's own room `backup`) are not read yet; such targets come from
-  the settings as before.
+  attach after a detach starts afresh. The drone never closes a task; one with a role cannot be
+  closed and ends with the detach. Its own tasks are those with the role `backup:owner`, and
+  without a role those on targets it attached them to itself (kept in `/data/state/tasks.json`,
+  so a restart keeps them; a task with the former `origin: backup` counts too). A task someone
+  else attached is neither changed nor detached; the drone's message waits until it is gone.
+  Without a role a person may close the drone's task; it stays closed until the cause changes.
+  When `tasks` reserves the part on a target to the module's bearer (`tasks.part_reserved`, also
+  after `tasks.role_reserved` and the try without the role; drones count as the bearer from
+  kernel 0.12.9), the drone attaches nothing more, logs it once and tries again after an hour;
+  the cause stays in the record of the run. Tasks are attached in the operator tenant only.
+- **Tenant targets** come from the change streams of the tenants: a `backup:Target` with
+  `scope = "tenant"` and its `backup:Holder`s in a tenant's own room `backup`, created by the
+  tenant's admin. The drone reads the rows of `t_backup_target`, `t_backup_holder` and
+  `r_backup_target_holders` (and the deletions in `object_state`, which name no type) in passing
+  for tenants a target reads anyway, and reads the others for this alone (nothing written, no
+  contents fetched). `/data/state/discovery.json` keeps, per tenant, the `seq` read up to and what
+  was found. A tenant's targets count only once its stream is read up to the highest `seq` of the
+  round the reading began in.
+  - The target is named `<tenant id>/<name>` (`name`: `[a-z0-9-]`, at most 40 characters); its
+    store prefix is fixed to `<tenant id>/<name>/`. `scope` must be `tenant` with `tenants` empty
+    or the own id; a prefix is refused.
+  - The tenant's objects are foreign input. The target runs only when the operator's entry under
+    its full name in `s3-credentials` names the same `endpoint` and `bucket`, and, where the kernel
+    lists egress names, the host is among them. Without an entry the target **waits for the
+    operator**: a hint in `status` (`waiting`) and the next record, no alert. With an entry,
+    anything missing or not matching is `backup.target_not_ready` with what is missing.
+  - Limits (both sides): `flush.max_bytes` 1 MiB to 64 MiB and at most `buffer_budget`,
+    `flush.max_age` 10 s to 1 h, `lock.days` 7 to 400, `set.max_age` at least 1 d or unset, at
+    most one new set a day by the policy (`set.generation` and `set.max_age` together), and five
+    targets per tenant (the sixth by creation is refused; it takes a free place once it is saved
+    again), `lock.require` not `false`. A target that breaks a rule is
+    `backup.target_not_ready` with the reason once the operator's entry is there, a hint before.
+  - The tenant's objects are bounded in the drone: a read keeps at most 10 000 lines or 4 MiB
+    for discovery (only rows of the three tables, and of a deletion only the id of a known
+    object; a read that holds more is read again by discovery on its own); per tenant five
+    targets, the names of 100 more, 250 holders and 250 links are kept, the rest counted as left
+    out. Reasons and hints from a tenant's text are one line of at most 200 characters; at most
+    five targets per tenant are named, at most ten waiting targets in a record of a run, and at
+    most 20 hints per record. Discovery reads at most 50 answers per round over all tenants, in
+    turn, and changes of the targets found reach the configuration at most once a minute.
+  - Changes follow the stream: a holder linked is added to the running set; a holder unlinked or
+    `plaintext` changed takes effect with the next set; a changed address or bucket is not ready
+    until the operator's entry follows, then a new set begins in the new store; a deleted target
+    gets what was read written and a last head state (in the background, at most 30 s), then
+    nothing more. A target that leaves for another reason (the operator's entry removed or
+    changed, not ready, the tenant's stream read anew) gets no last head state.
+  - After a lost state a tenant target comes back from its own sets; the discovery state is
+    rebuilt from the sets of an instance target of the drone, or, without one, by reading each
+    tenant of the scope once from the beginning.
+  - The records of runs cover tenant targets; they and the tasks lie in the operator tenant. **The
+    tenant's admin sees nothing of the backup in this version.**
 
 ## 7. What lies on a target
 
@@ -517,7 +572,13 @@ plain text of the tenants: `fetch` creates its directories with mode 0700 and it
   `part_size`; larger contents are fetched once per target.
 - A lost state is rebuilt by reading the set's segments again, part by part; this takes time
   proportional to the set.
+- A manifest names waived contents by their bytes: while the same bytes still wait for another
+  object, or as a replacement read together with its redaction, `fetch` calls its content waived instead of pending.
 - Every start leaves two small probe records under retention on each target.
+- A tenant's admin sees nothing of a tenant target's state in the tenant; records of runs and
+  tasks lie in the operator tenant.
+- Without an instance target, a lost discovery state means reading every tenant of the scope
+  from the beginning once (rows only).
 
 ## 11. Store permissions and state files
 
@@ -541,8 +602,9 @@ records in parts, and the drone says so at its start check. Tested against MinIO
 
 **State files** below `state_dir` (one volume with `keys_dir`; neither holds plaintext of
 tenants): `t-<target>.json` (position, anchors and pending contents per chain),
-`links-<target>.ndjson` (index of content links), `t-<target>.lock` (one process per target),
-`replica-<replica>.json` and `.lock` (`replicate`), `watch-<target>.json` and
+`t-<target>.lock` (one process per target),
+`replica-<replica>.json` and `.lock` (`replicate`), `discovery.json` (tenant targets found in
+the change streams), `tasks.json` (the targets the drone attached a task to), `runlog.json`, `watch-<target>.json` and
 `watch-<target>.outbox.json` (`watch`). `<target>` is a hash of the target's name. `keys_dir`
 holds the data key of each set (`<target>/<set>.key`). A lost state is rebuilt from the target;
 a lost key makes the drone begin a new set.

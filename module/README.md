@@ -29,7 +29,10 @@ code, and the drone checks it when it reads a target, with `backup.config_invali
 - `prefix` is set only in the operator tenant (a tenant target always gets `<tenant id>/<name>/`);
 - `tenants` only with `scope = "instance"`, and a target outside the operator tenant has
   `scope = "tenant"`;
-- `policy` is JSON with known keys within the limits, at most five targets per tenant.
+- `policy` is JSON with known keys within the limits, at most five targets per tenant. For a
+  tenant target the limits are `flush.max_bytes` 1 MiB to 64 MiB, `flush.max_age` 10 s to 1 h,
+  `lock.days` 7 to 400, `lock.require` not `false`, `set.max_age` at least 1 d or unset, and at
+  most one new set a day.
 
 **Safe defaults.** The form of the frame sends an unticked checkbox of a new object as `false`, so
 both switches of a target are written so that `false` or a missing value is the safe default:
@@ -60,12 +63,24 @@ that no longer exists go after twice the retention time.
 
 **How the drone takes the objects.** With the module installed, the shipper drone of the
 operator tenant takes its instance targets from the `backup:Target` objects (read every minute)
-and ignores the instance targets of its settings, with a hint; replicas and tenant targets of the
+and ignores the instance and tenant targets of its settings, with a hint; replicas of the
 settings stay. While no target object is readable (none yet, or the drone lacks `backup:drone`),
 the settings' targets keep running and `backup.config_invalid` says why. The credentials stay in
 the drone's secret `s3-credentials` under the target's name: renaming a target makes it a new
 target, which needs an entry under the new name and begins a new set. The drone's checks above
 fail only the object concerned (`backup.config_invalid` for its target).
+
+**Tenant targets.** A tenant that keeps a backup of its own has the module installed and active;
+its administrator (`backup:admin`) creates a `backup:Target` with `scope = "tenant"` and its
+holders in the tenant's room `backup`. The drone needs no right in the tenant: it finds the
+objects in the tenant's change stream, which it reads for the backup anyway, and acts on them
+once it has read the stream to its end. The target is named `<tenant id>/<name>` and written
+below the fixed prefix `<tenant id>/<name>/`. It runs only after the operator has put an entry
+under that name into `s3-credentials` with the same `endpoint` and `bucket` (and allowed the host
+on the way out); until then it waits for the operator, a hint and not an alert. A holder linked
+later is added to the running set; a deleted target gets a last head state and is not written to
+any more. In this version the records of runs and the tasks lie in the operator tenant only: **the
+tenant's administrator sees nothing of the backup in the tenant**.
 
 ## Profiles
 
@@ -105,9 +120,14 @@ found in the target's room, not by the role, and a person may close it: it then 
 until the cause changes (another message). Unreachable after the retries means: no write to the
 target succeeded for `alerts.warn`, counted from the drone's start.
 
-The drone writes `origin: "backup"` and touches only tasks with that origin: a task someone else
-attached to a target is neither changed nor detached (the part type can be attached only once,
-so the drone's message waits until that task is gone). Before detaching, the drone ends the
+The drone sets no `origin`. It knows its own tasks by the role `backup:owner`, and without a role
+by the targets it attached a task to itself (kept in its state, so a restart keeps them); a task
+someone else attached to a target is neither changed nor detached (the part type can be attached
+only once, so the drone's message waits until that task is gone). The drone never closes a task.
+Where `tasks` reserves the part on a target to the module's bearer (`tasks.part_reserved`; a drone
+counts as the bearer from kernel 0.12.9), the drone attaches no task, logs it once and tries again
+after an hour; the cause stays visible in the records of runs. Tasks are attached to targets in
+the operator tenant only. Before detaching, the drone ends the
 links at the task's ends (and any end the kernel names in its refusal).
 
 ## The page "Backup"

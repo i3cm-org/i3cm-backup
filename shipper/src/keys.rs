@@ -11,9 +11,24 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// A target's name: `[a-z0-9-]`, 1 to 40 characters.
-pub fn valid_target(name: &str) -> bool {
+/// A target's own name: `[a-z0-9-]`, 1 to 40 characters.
+pub fn valid_name(name: &str) -> bool {
     (1..=40).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+/// A target's full name: its own name ([`valid_name`]), or for a tenant target found in a
+/// tenant's change stream `<tenant id>/<name>` with the tenant id in its canonical form. A name
+/// never becomes part of a path ([`target_hash`]).
+pub fn valid_target(name: &str) -> bool {
+    match name.split_once('/') {
+        Some((t, n)) => canonical_uuid(t).as_deref() == Some(t) && valid_name(n),
+        None => valid_name(name),
+    }
+}
+
+/// The tenant and own name of a tenant target found in a change stream (`<tenant id>/<name>`).
+pub fn tenant_target(name: &str) -> Option<(&str, &str)> {
+    name.split_once('/').filter(|_| valid_target(name))
 }
 
 /// A tenant id as the kernel gives it (a UUID): hex digits and `-`, at most 64 characters.
@@ -128,6 +143,11 @@ mod tests {
         assert!(valid_target("inhouse") && valid_target("offsite-2"));
         assert!(!valid_target("In-house") && !valid_target("a_b") && !valid_target("") && !valid_target(&"a".repeat(41)));
         assert!(!valid_target("../x") && !valid_target("a/b"));
+        let t = "7e5a0000-0000-4000-8000-000000000001";
+        assert!(valid_target(&format!("{t}/inhouse")));
+        assert_eq!(tenant_target(&format!("{t}/inhouse")), Some((t, "inhouse")));
+        assert!(!valid_target(&format!("{t}/In")) && !valid_target(&format!("{t}/a/b")) && !valid_target(&format!("{}/a", t.to_uppercase())));
+        assert!(!valid_target(&format!("{t}/")) && !valid_target("/a") && tenant_target("inhouse").is_none());
         assert!(valid_tenant("7e5a0000-0000-4000-8000-000000000001"));
         assert!(!valid_tenant("../x") && !valid_tenant("a/b") && !valid_tenant(""));
         assert_eq!(target_hash("inhouse").len(), 32);

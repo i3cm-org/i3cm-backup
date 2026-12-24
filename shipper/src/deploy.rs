@@ -11,8 +11,14 @@
 //! * **Volume:** only `<data>` is written: `state/`, `keys/`, `signing.key`. The signing key is
 //!   created at the first start; its public part is logged and shown by `status`.
 //! * **Module `backup`:** when it is installed in the operator tenant, targets and holders come from
-//!   its objects ([`crate::discovery`]), the drone writes records of its runs
-//!   ([`crate::runlog`]) and attaches tasks to targets that need a person ([`crate::tasks`]).
+//!   its objects ([`crate::discovery`]), tenant targets from the tenants' change streams
+//!   ([`crate::tenant_targets`]), the drone writes records of its runs ([`crate::runlog`]) and
+//!   attaches tasks to targets of the operator tenant that need a person ([`crate::tasks`]).
+//! * **Tenant targets** from the streams run only with the operator's entry in `s3-credentials`
+//!   under their full name, whose `endpoint` and `bucket` match the target, and with the host among
+//!   the egress names where the kernel lists them. Without an entry the target waits for the
+//!   operator: a hint in `status` and in the records of runs, no alert. With an entry, anything
+//!   missing or not matching is `backup.target_not_ready`.
 //! * **Token:** a token the kernel refuses is waited on for 120 s (the file read after 1, 2, 4, 8
 //!   s, then every 15 s); then the drone ends with exit 4. A refusal of the account itself
 //!   (another `auth.*` id) ends it at once with exit 3.
@@ -215,6 +221,14 @@ pub fn egress_warnings(cfg: &Config, egress: Option<&[String]>) -> Vec<String> {
     out
 }
 
+/// The hint of a tenant target that waits for the operator.
+pub fn waiting_hint(name: &str, problem: Option<&str>) -> String {
+    match problem {
+        None => format!("tenant target {name} waits for the operator: no entry under its name in the secret s3-credentials"),
+        Some(p) => format!("tenant target {name} waits for the operator: no entry under its name in the secret s3-credentials; it cannot run as it is: {p}"),
+    }
+}
+
 /// Whether the drone may speak plain `http://` to the kernel at `server`: only to the relay of its
 /// deployment (`kern`) or on the loopback.
 pub fn plain_http_allowed(server: &str) -> bool {
@@ -385,7 +399,39 @@ pub struct Runner {
     module_gone: u32,
     /// Since when the module's objects could not be read, while that lasts.
     module_unavailable: Option<DateTime<Utc>>,
+    /// Discovery of tenant targets in the tenants' change streams.
+    pub discovery: crate::tenant_targets::Discovery,
+    /// What the found tenant targets were when the configuration was last built from them.
+    found_fp: String,
+    /// Tenant targets found that cannot be used, and why (by full name).
+    found_problems: BTreeMap<String, String>,
+    /// Tenant targets that wait for the operator's entry in `s3-credentials`, with the hint.
+    pub waiting_targets: BTreeMap<String, String>,
+    /// When the tenant targets found were last put into the configuration.
+    found_applied_at: Option<DateTime<Utc>>,
+    /// The names of the tenant targets found then (usable or not).
+    found_names: BTreeSet<String>,
+    /// Tenant targets whose objects are gone from their tenant's stream since: they get a last
+    /// head state when they leave.
+    deleted_targets: BTreeSet<String>,
+    /// Last head states being written for tenant targets that left.
+    finishing: Vec<tokio::task::JoinHandle<()>>,
+    /// The tenant discovery read last on its own (the next tick goes on after it).
+    discover_after: Option<String>,
+    /// The last error of discovery per tenant (logged when it changes).
+    discover_errors: BTreeMap<String, String>,
+    /// When the discovery state was saved last.
+    discovery_saved_at: Option<DateTime<Utc>>,
 }
+
+/// Changes of the tenant targets found are put into the configuration at most this often.
+pub const FOUND_APPLY_EVERY: Duration = Duration::from_secs(60);
+
+/// The longest time a tenant target that left gets for what was read and its last head state.
+pub const FINISH_LAST_MAX: Duration = Duration::from_secs(30);
+
+/// Hints of tenant targets waiting for the operator in one record of a run, at most.
+pub const WAITING_HINTS_MAX: usize = 10;
 
 /// The scope of the drone's own alerts that belong to no target.
 pub const DRONE_SCOPE: &str = "drone";
@@ -402,6 +448,8 @@ impl Runner {
         let alerts = std::fs::read(alerts_path(&layout)).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
         let runlog = RunLog::load(&layout.state_dir());
         let objects = Objects::new(source.clone());
+        let discovery = crate::tenant_targets::Discovery::load(&layout.state_dir()).unwrap_or_default();
+        let tasks = crate::tasks::Tasks::load(&layout.state_dir());
         Ok(Runner {
             layout,
             source,
@@ -424,12 +472,23 @@ impl Runner {
             module: None,
             objects,
             runlog,
-            tasks: Default::default(),
+            tasks,
             failing: BTreeMap::new(),
             task_log: vec![],
             retention_alert: None,
             module_gone: 0,
             module_unavailable: None,
+            discovery,
+            found_fp: String::new(),
+            found_problems: BTreeMap::new(),
+            waiting_targets: BTreeMap::new(),
+            found_applied_at: None,
+            found_names: BTreeSet::new(),
+            deleted_targets: BTreeSet::new(),
+            finishing: vec![],
+            discover_after: None,
+            discover_errors: BTreeMap::new(),
+            discovery_saved_at: None,
         })
     }
 
@@ -488,6 +547,7 @@ impl Runner {
             _ if self.waiting => WAIT_SHORT,
             _ => until_config,
         };
+        self.discover(now).await;
         self.sync_alerts(now).await;
         self.module_work(now, &reports).await;
         if let Err(e) = self.write_status(now) {
@@ -517,6 +577,11 @@ impl Runner {
                     return Ok(());
                 }
                 self.module_gone = 0;
+                if let Some(m) = loaded.module.as_mut() {
+                    self.merge_found(&mut loaded.config, m, now);
+                } else {
+                    self.found_problems.clear();
+                }
                 if let Some(m) = loaded.module.take() {
                     // logged when they change, not at every reading
                     let before = self.module.as_ref();
@@ -533,7 +598,7 @@ impl Runner {
                 } else if self.module.take().is_some() {
                     tracing::warn!("the module backup is gone from the operator tenant; targets come from base:settings again");
                 }
-                match self.apply(loaded, now) {
+                match self.apply(loaded, now).await {
                     Ok(()) => self.config_alert = None,
                     Err(m) => self.config_alert = Some(self.config_invalid(now, m)),
                 }
@@ -594,11 +659,16 @@ impl Runner {
     /// The drone for a configuration and the keys of its targets.
     fn build(&self, cfg: &Config, keys: &BTreeMap<String, S3Keys>) -> Result<crate::ship::Drone> {
         let ca = cfg.ca_pem.clone();
-        crate::ship::Drone::new(cfg, self.source.clone(), &|name| {
+        let mut d = crate::ship::Drone::new(cfg, self.source.clone(), &|name| {
             let t = cfg.target(name)?;
             let k = keys.get(name).with_context(|| format!("no keys for target {name}"))?;
             (self.stores)(t, k, ca.as_deref())
-        })
+        })?;
+        // before the first round: a deletion it reads must reach discovery
+        if self.module.is_some() {
+            d.set_known(Some(&self.discovery.known()));
+        }
+        Ok(d)
     }
 
     fn config_invalid(&self, _now: DateTime<Utc>, m: String) -> Alert {
@@ -618,7 +688,7 @@ impl Runner {
     /// built again. Such a configuration is not tried again at every reading (each try lets go of
     /// the targets and loses the collected entries): only when settings or secrets change, or
     /// after [`retry_after`]; until then `backup.config_invalid` stays with its reason.
-    fn apply(&mut self, loaded: Loaded, now: DateTime<Utc>) -> Result<(), String> {
+    async fn apply(&mut self, loaded: Loaded, now: DateTime<Utc>) -> Result<(), String> {
         let mut cfg = loaded.config;
         let (ca, webhook) = self.secret_ca_webhook()?;
         cfg.ca_pem = ca;
@@ -632,14 +702,41 @@ impl Runner {
         };
         let mut keys = BTreeMap::new();
         let mut not_ready = BTreeMap::new();
+        let mut waiting = BTreeMap::new();
+        let egress: Option<BTreeSet<String>> = loaded.egress.as_ref().map(|l| l.iter().map(|h| norm_host(h)).collect());
         for t in cfg.shipping_targets() {
+            // a tenant target of a change stream: the operator's entry decides
+            let stream = crate::keys::tenant_target(&t.name).is_some();
+            if stream && !creds.contains_key(&t.name) {
+                waiting.insert(t.name.clone(), waiting_hint(&t.name, None));
+                continue;
+            }
             match target_keys(t, &creds) {
+                Ok(_) if stream && egress.as_ref().is_some_and(|e| host_of(&t.s3.endpoint).is_none_or(|h| !e.contains(&h))) => {
+                    not_ready.insert(
+                        t.name.clone(),
+                        format!("its host {} is not among the egress names of the deployment", host_of(&t.s3.endpoint).unwrap_or_default()),
+                    );
+                }
                 Ok(k) => {
                     keys.insert(t.name.clone(), k);
                 }
                 Err(why) => {
                     not_ready.insert(t.name.clone(), why);
                 }
+            }
+        }
+        // the worst alert goes only when a tenant target can run, not when one merely waits
+        if keys.keys().any(|n| crate::keys::tenant_target(n).is_some())
+            && let Some(m) = self.module.as_mut()
+        {
+            m.alerts.remove("nothing-runs");
+        }
+        for (name, why) in &self.found_problems {
+            if creds.contains_key(name) {
+                not_ready.insert(name.clone(), why.clone());
+            } else {
+                waiting.insert(name.clone(), waiting_hint(name, Some(why)));
             }
         }
         // a target that is not ready is left out, with the replicas filled from it
@@ -669,6 +766,10 @@ impl Runner {
             }
             hex::encode(h.finalize())
         };
+        for (t, h) in waiting.iter().filter(|(t, h)| self.waiting_targets.get(*t) != Some(*h)) {
+            tracing::info!(target = %t, "{h}");
+        }
+        self.waiting_targets = waiting;
         if self.fingerprint.as_deref() == Some(fingerprint.as_str()) {
             self.failed = None;
             self.not_ready = not_ready;
@@ -684,6 +785,29 @@ impl Runner {
             }
             _ => 0,
         };
+        // a tenant target whose object was deleted: what was read goes, and a last head state,
+        // in the background and bounded in time; not when it leaves for another reason (the
+        // operator's entry gone or changed, not ready, a stream read anew)
+        let deleted = std::mem::take(&mut self.deleted_targets);
+        let names: BTreeSet<&str> = cfg.targets.iter().map(|t| t.name.as_str()).collect();
+        if let (Some(d), Some(old)) = (self.drone.as_mut(), self.config.as_ref()) {
+            let last: BTreeSet<String> = d
+                .shippers
+                .iter()
+                .map(|s| s.name().to_string())
+                .filter(|n| deleted.contains(n) && !names.contains(n.as_str()))
+                .filter(|n| old.target(n).is_ok_and(|t| target_keys(t, &creds).is_ok()))
+                .collect();
+            for mut s in d.take_shippers(&last) {
+                self.finishing.push(tokio::spawn(async move {
+                    let name = s.name().to_string();
+                    if tokio::time::timeout(FINISH_LAST_MAX, s.finish_last(now)).await.is_err() {
+                        tracing::warn!(target = %name, "no last head state within {}s; the target is no longer written to", FINISH_LAST_MAX.as_secs());
+                    }
+                }));
+            }
+        }
+        self.finishing.retain(|h| !h.is_finished());
         // the old drone lets go of its targets (locks) before the new one takes them
         let previous = (self.config.take(), std::mem::take(&mut self.keys), self.fingerprint.take());
         self.drone = None;
@@ -793,6 +917,8 @@ impl Runner {
             "signing_key": self.signing_public,
             "targets": self.config.as_ref().map(|c| c.shipping_targets().map(|t| t.name.clone()).collect::<Vec<_>>()).unwrap_or_default(),
             "not_ready": self.not_ready,
+            "waiting": self.waiting_targets,
+            "discovery": self.discovery.tenants.iter().map(|(t, f)| (t.clone(), serde_json::json!({"seq": f.seq, "ready": f.ready, "targets": f.targets.len()}))).collect::<serde_json::Map<_, _>>(),
             "warnings": self.warnings,
             "alerts": self.alerts.active.values().collect::<Vec<_>>(),
             "module": self.module.as_ref().map(|m| serde_json::json!({
@@ -809,6 +935,146 @@ impl Runner {
 }
 
 impl Runner {
+    /// Put the tenant targets found in the change streams into a configuration with the module:
+    /// they supersede the tenant targets of the settings (a hint names those).
+    fn merge_found(&mut self, cfg: &mut Config, module: &mut ModuleState, now: DateTime<Utc>) {
+        let (found, mut problems) = crate::tenant_targets::found(&self.discovery, cfg.buffer_budget);
+        let fp = format!("{found:?}{problems:?}");
+        if fp != self.found_fp {
+            self.found_applied_at = Some(now);
+        }
+        self.found_fp = fp;
+        // targets gone from the stream of a tenant that is still read to its end: deleted
+        let names: BTreeSet<String> = found.iter().map(|t| t.name.clone()).chain(problems.keys().cloned()).collect();
+        for gone in self.found_names.difference(&names) {
+            let ready = crate::keys::tenant_target(gone).and_then(|(t, _)| self.discovery.tenants.get(t)).is_some_and(|f| f.ready);
+            if ready {
+                self.deleted_targets.insert(gone.clone());
+            }
+        }
+        self.deleted_targets.retain(|n| !names.contains(n));
+        self.found_names = names;
+        let replicas: BTreeSet<String> = cfg.replicas.iter().map(|r| r.name.clone()).collect();
+        let mut superseded = vec![];
+        cfg.targets.retain(|t| {
+            let keep = t.scope != crate::config::ScopeKind::Tenant || replicas.contains(&t.name);
+            if !keep {
+                superseded.push(t.name.clone());
+            }
+            keep
+        });
+        if !superseded.is_empty() {
+            module.hints.push(format!(
+                "the module backup is installed: tenant targets come from the tenants' change streams; the tenant targets of base:settings are ignored ({})",
+                superseded.join(", ")
+            ));
+        }
+        let names: BTreeSet<String> = cfg.targets.iter().map(|t| t.name.clone()).collect();
+        for t in found {
+            if names.contains(&t.name) {
+                problems.insert(t.name.clone(), "base:settings names a target of this name".into());
+            } else {
+                cfg.targets.push(t);
+            }
+        }
+        cfg.apply_profile();
+        self.found_problems = problems;
+    }
+
+    /// Discovery after a round: the reads of the targets are evaluated in passing; a tenant no
+    /// target read at the discovery's position is read for discovery only, up to the highest
+    /// `seq` of this round's tenant list, within [`crate::tenant_targets::ANSWERS_PER_TICK`]
+    /// answers per tick over all tenants (in turn). When the tenant targets found change, the
+    /// configuration is read again, at most every [`FOUND_APPLY_EVERY`].
+    async fn discover(&mut self, now: DateTime<Utc>) {
+        if self.module.is_none() {
+            if let Some(d) = self.drone.as_mut() {
+                d.set_known(None);
+            }
+            return;
+        }
+        let (Some(d), Some(cfg)) = (self.drone.as_mut(), self.config.as_ref()) else { return };
+        let reads = d.take_reads();
+        let Some(tenants) = d.last_tenants.clone() else { return };
+        let source = d.source.clone();
+        let (max_rows, budget) = (cfg.max_rows, cfg.buffer_budget);
+        let tenants: Vec<_> = tenants.into_iter().filter(|t| !t.purged && t.raw["operator"].as_bool() != Some(true)).collect();
+        // tenants that left the list or the scope are forgotten
+        self.discovery.tenants.retain(|id, _| tenants.iter().any(|t| &t.id == id));
+        let before = self.discovery.clone();
+        // in turn: after the tenant read last on its own
+        let start = self.discover_after.as_ref().and_then(|a| tenants.iter().position(|t| &t.id == a)).map_or(0, |i| i + 1);
+        let mut answers = crate::tenant_targets::ANSWERS_PER_TICK;
+        let mut fresh = vec![];
+        for i in 0..tenants.len() {
+            let t = &tenants[(start + i) % tenants.len()];
+            let f = self.discovery.tenants.entry(t.id.clone()).or_default();
+            crate::tenant_targets::check_source(f, t);
+            let mut mine: Vec<&crate::tenant_targets::TapRead> = reads.iter().filter(|r| r.tenant == t.id).collect();
+            mine.sort_by_key(|r| r.from);
+            let mut passed = false;
+            while let Some(r) = mine.iter().find(|r| r.from <= f.seq && r.to > f.seq) {
+                f.apply_read(r);
+                passed = true;
+            }
+            if !passed && f.seq < t.seq && answers > 0 {
+                self.discover_after = Some(t.id.clone());
+                match crate::tenant_targets::read(&*source, &t.id, f, t.seq, max_rows, &mut answers).await {
+                    Ok(()) => {
+                        self.discover_errors.remove(&t.id);
+                    }
+                    Err(e) => {
+                        let e = e.to_string();
+                        if self.discover_errors.get(&t.id) != Some(&e) {
+                            tracing::warn!(tenant = %t.id, "discovery of tenant targets: {e}");
+                        }
+                        self.discover_errors.insert(t.id.clone(), e);
+                    }
+                }
+            }
+            if f.seq >= t.seq && !f.ready {
+                f.ready = true;
+                fresh.push(t.id.clone());
+            }
+        }
+        for t in fresh {
+            tracing::info!(tenant = %t, "discovery of tenant targets reached the end of the tenant's stream");
+        }
+        if let Some(d) = self.drone.as_mut() {
+            d.set_known(Some(&self.discovery.known()));
+        }
+        // what was found at once, the positions at most every minute
+        let changed = self.discovery.found_part() != before.found_part();
+        let moved = self.discovery != before;
+        if (changed || (moved && self.discovery_saved_at.is_none_or(|a| now - a >= chrono::Duration::seconds(60))))
+            && match self.discovery.save(&self.layout.state_dir()) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("discovery state: {e:#}");
+                    false
+                }
+            }
+        {
+            self.discovery_saved_at = Some(now);
+        }
+        let (found, problems) = crate::tenant_targets::found(&self.discovery, budget);
+        if format!("{found:?}{problems:?}") != self.found_fp {
+            let at = self
+                .found_applied_at
+                .map_or(now, |a| (a + chrono::Duration::from_std(FOUND_APPLY_EVERY).unwrap_or_default()).max(now));
+            if self.next_config.is_some_and(|n| at < n) {
+                self.next_config = Some(at);
+            }
+        }
+    }
+
+    /// Wait for the last head states of tenant targets that left (tests, and a stop).
+    pub async fn settle(&mut self) {
+        for h in std::mem::take(&mut self.finishing) {
+            let _ = h.await;
+        }
+    }
+
     /// The view of a target for its record of a run: its set and tenants from the shipper, if it
     /// runs, and its open alerts (the shipper's, the drone's for it, and the drone's own).
     fn target_view(&self, name: &str, hints: &[String]) -> crate::runlog::TargetView {
@@ -860,7 +1126,14 @@ impl Runner {
         let (Some(module), Some(cfg)) = (self.module.as_ref(), self.config.as_ref()) else {
             return;
         };
-        let (room, hints) = (module.room.clone(), module.hints.clone());
+        let (room, mut hints) = (module.room.clone(), module.hints.clone());
+        hints.extend(self.waiting_targets.values().take(WAITING_HINTS_MAX).cloned());
+        if self.waiting_targets.len() > WAITING_HINTS_MAX {
+            hints.push(format!(
+                "{} more tenant targets wait for the operator (see the drone's status)",
+                self.waiting_targets.len() - WAITING_HINTS_MAX
+            ));
+        }
         let (drone, interval, retention, warn) = (cfg.drone_name(), cfg.run_interval, cfg.run_retention, cfg.alerts.warn);
         // targets that cannot be written to: since when, and the first error
         for r in reports {
@@ -923,7 +1196,7 @@ impl Runner {
             }
         }
         if let Some(m) = self.module.as_mut() {
-            let done = self.tasks.sync(&self.objects, m, &want).await;
+            let done = self.tasks.sync(&self.objects, m, &want, now).await;
             self.task_log.extend(done);
         }
         // the retention, at most every hour (or every run_retention when shorter); at once again
@@ -1049,6 +1322,8 @@ where
             return None;
         }
         if stopped() {
+            // last head states of tenant targets that left, each bounded in time
+            r.settle().await;
             tracing::info!("stopped");
             return Some(0);
         }

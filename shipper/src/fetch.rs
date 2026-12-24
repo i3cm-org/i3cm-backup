@@ -611,6 +611,18 @@ async fn rows(root: Arc<dyn ObjectStore>, r: &Request<'_>) -> Result<(VerifyRepo
             });
         }
     }
+    if r.tenants.is_empty() {
+        for t in &rows {
+            let Some(id) = t["id"].as_str() else { continue };
+            if !todo.iter().any(|(_, x, _)| x == id) {
+                rep.left_out.push(LeftOut {
+                    tenant: id.to_string(),
+                    reason: "no chain in the head state of the set".into(),
+                    named: false,
+                });
+            }
+        }
+    }
     let contents_tmp = run_tmp(&out.join("shipper"), "contents.ndjson");
     let mut contents_file = new_file(&contents_tmp)?;
     let mut fetched_rows = vec![];

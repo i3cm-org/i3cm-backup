@@ -150,6 +150,12 @@ pub trait ObjectStore: Send + Sync {
     }
     /// All keys below `prefix` after `start_after`, sorted.
     async fn list(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>>;
+    /// The first `max` keys below `prefix` after `start_after`, sorted; fewer only at the end.
+    async fn list_page(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>> {
+        let mut l = self.list(prefix, start_after).await?;
+        l.truncate(max);
+        Ok(l)
+    }
     /// Whether the bucket has Object Lock enabled.
     async fn lock_enabled(&self) -> Result<bool>;
     /// Delete the current object. On a versioned bucket (every bucket with Object Lock) this only
@@ -224,6 +230,10 @@ impl ObjectStore for Sub {
     async fn list(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>> {
         let after = start_after.map(|s| self.k(s));
         Ok(self.strip(self.inner.list(&self.k(prefix), after.as_deref()).await?))
+    }
+    async fn list_page(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>> {
+        let after = start_after.map(|s| self.k(s));
+        Ok(self.strip(self.inner.list_page(&self.k(prefix), after.as_deref(), max).await?))
     }
     async fn lock_enabled(&self) -> Result<bool> {
         self.inner.lock_enabled().await
@@ -319,6 +329,8 @@ pub struct MemStore {
     pub fail_puts: Mutex<u32>,
     /// Heads that fail (an ambiguous write: stored, but not confirmed).
     pub fail_heads: Mutex<u32>,
+    /// The next n HEADs of keys containing the text fail.
+    pub fail_heads_matching: Mutex<Option<(String, u32)>>,
     /// Every request fails (target not reachable).
     pub down: Mutex<bool>,
     /// `put` replaces an object instead of refusing (a store without conditional writes).
@@ -483,6 +495,14 @@ impl ObjectStore for MemStore {
             let mut f = self.fail_heads.lock().unwrap();
             if *f > 0 {
                 *f -= 1;
+                bail!("simulated failure reading {key}");
+            }
+            let mut m = self.fail_heads_matching.lock().unwrap();
+            if let Some((text, n)) = m.as_mut()
+                && *n > 0
+                && key.contains(text.as_str())
+            {
+                *n -= 1;
                 bail!("simulated failure reading {key}");
             }
         }
@@ -933,6 +953,9 @@ impl ObjectStore for S3Store {
         self.parts_of(key, size).await
     }
     async fn list(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>> {
+        self.list_page(prefix, start_after, usize::MAX).await
+    }
+    async fn list_page(&self, prefix: &str, start_after: Option<&str>, max: usize) -> Result<Vec<String>> {
         let mut out = vec![];
         let mut token: Option<String> = None;
         loop {
@@ -952,12 +975,17 @@ impl ObjectStore for S3Store {
                     out.push(k.strip_prefix(&self.prefix).unwrap_or(k).to_string());
                 }
             }
+            // S3 answers in the order of the keys
+            if out.len() >= max {
+                break;
+            }
             match (res.is_truncated(), res.next_continuation_token()) {
                 (Some(true), Some(t)) => token = Some(t.to_string()),
                 _ => break,
             }
         }
         out.sort();
+        out.truncate(max);
         Ok(out)
     }
 

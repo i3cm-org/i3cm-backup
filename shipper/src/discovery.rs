@@ -20,8 +20,9 @@
 //! own target invalid (`backup.config_invalid` for it); the other targets run.
 //!
 //! **Precedence.** With the module, targets of the operator tenant come from objects only. The
-//! instance targets of `base:settings` are ignored, with a hint; the stores of replicas and tenant
-//! targets stay there. Without the module the targets come from `base:settings`, as before.
+//! instance and tenant targets of `base:settings` are ignored, with a hint; the stores of replicas
+//! stay there. Tenant targets come from the tenants' change streams ([`crate::tenant_targets`]).
+//! Without the module the targets come from `base:settings`, as before.
 
 use crate::config::{Config, Policy, ScopeKind, Target};
 use crate::deploy::ConfigError;
@@ -43,8 +44,10 @@ pub const HOLDERS_MAX: usize = 50;
 pub struct TaskPart {
     pub subject: String,
     pub status: String,
-    /// `backup` for the drone's own tasks.
+    /// Set by an earlier version of the drone (`backup`), or by someone else.
     pub origin: Option<String>,
+    /// `backup:owner` on the drone's tasks where the role is taken.
+    pub role: Option<String>,
 }
 
 /// A `backup:Target` object the drone read.
@@ -117,7 +120,7 @@ pub fn check_limits(p: &Policy, buffer_budget: u64) -> Result<(), String> {
 /// object).
 pub fn target_of(a: &Value, recipients: &[String], buffer_budget: u64) -> Result<Target, String> {
     let name = text(a, "name")?.ok_or("name is missing")?;
-    if !crate::keys::valid_target(&name) {
+    if !crate::keys::valid_name(&name) {
         return Err(format!("name {name:?} may use only a-z, 0-9 and -, 1 to 40 characters"));
     }
     match text(a, "scope")?.as_deref() {
@@ -154,7 +157,7 @@ pub fn target_of(a: &Value, recipients: &[String], buffer_budget: u64) -> Result
         tenant: None,
         tenants,
         encrypt,
-        holders: recipients.to_vec(),
+        holders: dedup(recipients),
         location: text(a, "location")?.unwrap_or_default(),
         avv: text(a, "avv")?.unwrap_or_default(),
         s3: crate::store::S3Config {
@@ -170,6 +173,12 @@ pub fn target_of(a: &Value, recipients: &[String], buffer_budget: u64) -> Result
     };
     t.validate_shipping().map_err(|e| format!("{e:#}"))?;
     Ok(t)
+}
+
+/// The recipients once each (two holders may name the same key), in their order.
+pub fn dedup(recipients: &[String]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    recipients.iter().map(|r| r.trim().to_string()).filter(|r| seen.insert(r.clone())).collect()
 }
 
 /// Read the module: `None` when it is not installed in the operator tenant (no room `backup`, or
@@ -206,11 +215,12 @@ pub async fn read(objects: &Objects, buffer_budget: u64) -> Result<Option<(Modul
             subject: t["subject"].as_str().unwrap_or_default().to_string(),
             status: t["status"].as_str().unwrap_or_default().to_string(),
             origin: t["origin"].as_str().map(String::from),
+            role: t["role"].as_str().map(String::from),
         });
         // the name under which the target is known: its own when usable, else the object's id
         let key = a["name"]
             .as_str()
-            .filter(|n| crate::keys::valid_target(n))
+            .filter(|n| crate::keys::valid_name(n))
             .map(String::from)
             .unwrap_or_else(|| format!("object-{id}"));
         if state.targets.contains_key(&key) {

@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.1.0-alpha.2 — 2026-12-24
+
+### Shipper
+
+- Tenant targets from the tenants' change streams: a `backup:Target` with `scope = "tenant"` and
+  its holders, created by a tenant's admin, are found in the tenant's stream (no new right) and
+  kept in `state/discovery.json`; they act once the stream is read to its end. Named
+  `<tenant id>/<name>`, written below the fixed prefix `<tenant id>/<name>/`.
+- A tenant target runs only when the operator's entry in `s3-credentials` names the same endpoint
+  and bucket (and the host is among the egress names); without an entry it waits for the
+  operator (a hint, no alert), otherwise `backup.target_not_ready` names what is missing.
+- Limits for tenant targets: policy bounds, Object Lock required, at most one new set a day, five
+  targets per tenant. What a tenant writes is bounded in memory, state, hints and records; discovery
+  reads within a budget per round and applies changes at most once a minute.
+- Changes follow the stream: a holder linked is added to the running set, a changed store begins
+  a new set there, a deleted target gets a last head state (bounded in time) and stops; a revoked
+  entry stops it without one. Instance targets keep `holder-add` by hand and their state on a
+  store changed by hand.
+- After a lost state the discovery is rebuilt from an instance target's sets, or by reading each
+  tenant from the beginning.
+- With the module, tenant targets in the settings are ignored with a hint.
+- Tasks: no `origin` any more; own tasks are known by the role or by the ids the drone attached
+  (kept in `state/tasks.json`, not dropped on an empty reading). `tasks.part_reserved` stops
+  attaching for an hour, logged once; the role is tried again after the pause.
+- Deletions of targets and holders made while the drone was down, or read right after a change of
+  its configuration, take effect.
+- **Fixed: contents missing from the backup.** A redaction of attributes or texts waived the
+  object's contents although the kernel keeps them; read together with the upload (a first run,
+  every new set) they were never fetched, and the set called itself complete. A set begun by
+  0.1.0-alpha.1 whose tenants have such redactions should be replaced by a new one (raise
+  `policy.set.generation`).
+- Fixed: a manifest of late contents that was stored but not confirmed no longer forks the chain.
+- While a new set is built beside the old one, the old one counts as the current set for `fetch`
+  and cannot be retired; both go on when the drone's state is lost meanwhile.
+- `fetch` names every tenant of the list that has no chain in the head state.
+- Renewing the retention lists page by page; a record that cannot be looked at raises
+  `backup.retention_error` until a pass without failures, which follows within a day.
+- The index of content links is gone (kernel 0.12.8 names the address of a replacement content).
+- Two holders with the same key count once; a set that cannot begin leaves no key behind.
+
+### Test bench
+
+- A tenant target created by a tenant's admin against the real kernel: waiting, shipping to the
+  fixed prefix, fetch and restore, a bucket that does not match, deletion with a last head state.
+
 ## 0.1.0-alpha.1 — 2026-12-20
 
 First reviewed pre-release of the shipper (the backup drone) and the module `backup`. Requires

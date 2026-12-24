@@ -173,6 +173,14 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
     a full one stays. The rows of a deletion are checked (only `object_change` and `object_state`,
     of records the drone knows), and over three passes of the retention no record that is not
     full is written without another transaction.
+
+    Then a **tenant target**: the module is activated in `acme`, whose admin (with
+    `backup:admin`) creates a `backup:Target` with `scope = "tenant"` and a holder over the API.
+    Without an entry in `s3-credentials` it waits for the operator (a hint, no alert); with the
+    entry (endpoint and bucket) the drone ships `acme` to the fixed prefix `<acme id>/tt/`, from
+    where it is fetched and restored as `acme-tt` and compared. A bucket changed by the tenant's
+    admin gives `backup.target_not_ready`; changed back, the target runs again. Deleted, it gets a
+    last head state and nothing is written after it.
 15. **A large content** (`BENCH_LARGE`): one content of 256 MiB (an upload session in parts) is
     shipped, fetched and restored with its hash; the peak resident memory of the drone and of
     `fetch` stays within `BENCH_RSS_MAX_MIB`.

@@ -1,8 +1,8 @@
 //! What the shipper remembers per target, on the volume. It is a cache: lost, it is rebuilt from
 //! the target (manifests, segments, head states) as long as the set's data key is still there.
 //!
-//! Files are named after a hash of the target's name (`state/t-<h>.json`,
-//! `state/links-<h>.ndjson`); `state/targets.json` maps the hashes back to names.
+//! Files are named after a hash of the target's name (`state/t-<h>.json`); `state/targets.json`
+//! maps the hashes back to names.
 
 use crate::journal::Anchor;
 use crate::layout::{BlobRef, ObjRef};
@@ -244,6 +244,13 @@ pub struct SetState {
     /// The earliest retention end among the records whose renewal failed, while it fails.
     #[serde(default)]
     pub renew_failed: Option<(DateTime<Utc>, String)>,
+    /// The same for the pass under way.
+    #[serde(default)]
+    pub renew_pass_failed: Option<(DateTime<Utc>, String)>,
+    /// The recipients the set's data key is wrapped for (its descriptor's holders and those
+    /// added since); unknown in a state written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holders: Option<BTreeSet<String>>,
 }
 
 impl SetState {
@@ -267,6 +274,8 @@ impl SetState {
             renew_cursor: None,
             renew_done_at: None,
             renew_failed: None,
+            renew_pass_failed: None,
+            holders: None,
         }
     }
 }
@@ -287,6 +296,10 @@ pub struct TargetState {
     /// Webhook events not yet delivered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outbox: Vec<crate::alerts::Queued>,
+    /// The store the sets were written to (endpoint, bucket, prefix); unknown in a state written
+    /// before it was kept. Another store begins a new set there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
 }
 
 impl TargetState {
@@ -318,6 +331,10 @@ impl StateFile {
         }
     }
     pub fn save(&self, s: &TargetState) -> Result<()> {
+        // the index of content links of earlier versions
+        if self.links.exists() {
+            let _ = std::fs::remove_file(&self.links);
+        }
         write_atomic(&self.path, &serde_json::to_vec_pretty(s)?)
     }
     pub fn remove(&self) -> Result<()> {
@@ -329,39 +346,6 @@ impl StateFile {
             }
         }
         Ok(())
-    }
-
-    /// The last link seen per tenant and object (a redaction's replacement content is fetched
-    /// over it).
-    pub fn load_links(&self) -> Result<BTreeMap<(String, String), String>> {
-        let text = match std::fs::read_to_string(&self.links) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut out = BTreeMap::new();
-        for l in text.lines().filter(|l| !l.is_empty()) {
-            #[derive(Deserialize)]
-            struct L {
-                tenant: String,
-                object: String,
-                link: String,
-            }
-            // a line cut off by a crash is skipped
-            if let Ok(x) = serde_json::from_str::<L>(l) {
-                out.insert((x.tenant, x.object), x.link);
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn save_links(&self, links: &BTreeMap<(String, String), String>) -> Result<()> {
-        let mut out = vec![];
-        for ((tenant, object), link) in links {
-            out.extend(serde_json::to_vec(&serde_json::json!({"tenant": tenant, "object": object, "link": link}))?);
-            out.push(b'\n');
-        }
-        write_atomic(&self.links, &out)
     }
 }
 
@@ -404,20 +388,5 @@ mod tests {
         assert_eq!(c.complete_seq(), 6);
         c.contents.retain(|x| x.seq != 7);
         assert_eq!(c.complete_seq(), 10);
-    }
-
-    #[test]
-    fn links_survive_and_cut_lines_are_skipped() {
-        let d = tempfile::tempdir().unwrap();
-        let f = StateFile::new(d.path(), "inhouse");
-        let mut l = BTreeMap::new();
-        l.insert(("t".to_string(), "o".to_string()), "/v1/objects/o/content?at=1".to_string());
-        f.save_links(&l).unwrap();
-        assert_eq!(f.load_links().unwrap(), l);
-        let p = d.path().join(format!("links-{}.ndjson", crate::keys::target_hash("inhouse")));
-        let mut text = std::fs::read_to_string(&p).unwrap();
-        text.push_str("{\"tenant\":\"x\",\"obj");
-        std::fs::write(&p, text).unwrap();
-        assert_eq!(f.load_links().unwrap().len(), 1);
     }
 }

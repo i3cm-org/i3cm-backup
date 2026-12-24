@@ -56,6 +56,8 @@ pub struct Env {
     pub inline_max: u64,
     pub part_size: u64,
     pub snapshot: bool,
+    /// What the target reads is left here for discovery of tenant targets.
+    pub tap: crate::tenant_targets::Tap,
 }
 
 impl Env {
@@ -207,7 +209,8 @@ async fn changes_waiting(source: &dyn Source, tenant: &str, after: i64, max_rows
 pub enum Effect {
     /// A content row that opens: its bytes are to be fetched.
     Content { object: String, sha256: String, size: u64, link: String },
-    /// An object was redacted: earlier contents are waived; a replacement may come.
+    /// An object was redacted. With a replacement content the earlier ones are gone (waived) and
+    /// the replacement is to be fetched; without one the kernel keeps the content as it is.
     Redacted {
         object: String,
         replacement: Option<(String, u64, Option<String>)>,
@@ -274,8 +277,8 @@ pub fn effect_of(line: &str) -> Option<Effect> {
 }
 
 /// Register the effects of entries that are now on the target: contents to fetch, waivers,
-/// replacements, the last link per object.
-fn apply_effects(ch: &mut ChainState, links: &mut BTreeMap<(String, String), String>, key: &SetKey, tenant: &str, effects: Vec<(i64, DateTime<Utc>, Effect)>) {
+/// replacements.
+fn apply_effects(ch: &mut ChainState, key: &SetKey, tenant: &str, effects: Vec<(i64, DateTime<Utc>, Effect)>) {
     let chain = chain_of(tenant);
     let waive = |ch: &mut ChainState, object: &str, before: i64| {
         let (gone, keep): (Vec<PendingContent>, Vec<PendingContent>) = std::mem::take(&mut ch.contents).into_iter().partition(|c| c.object == object && c.seq < before);
@@ -290,9 +293,6 @@ fn apply_effects(ch: &mut ChainState, links: &mut BTreeMap<(String, String), Str
     for (seq, at, e) in effects {
         match e {
             Effect::Content { object, sha256, size, link } => {
-                if !link.is_empty() {
-                    links.insert((tenant.into(), object.clone()), link.clone());
-                }
                 if ch.unlisted.contains_key(&key.blob_name(&chain, &sha256)) || ch.contents.iter().any(|c| c.object == object && c.sha256 == sha256) {
                     continue;
                 }
@@ -310,10 +310,10 @@ fn apply_effects(ch: &mut ChainState, links: &mut BTreeMap<(String, String), Str
             }
             Effect::Redacted { object, replacement } => {
                 ch.redacted += 1;
-                waive(ch, &object, seq);
+                // a redaction of attributes or texts leaves the content as it was
                 if let Some((sha256, size, link)) = replacement {
-                    // the row names no address: the last link seen of the object leads to the new bytes
-                    let link = link.or_else(|| links.get(&(tenant.to_string(), object.clone())).cloned()).unwrap_or_default();
+                    waive(ch, &object, seq);
+                    let link = link.unwrap_or_default();
                     ch.contents.push(PendingContent {
                         object,
                         sha256,
@@ -374,6 +374,8 @@ struct Streaming {
     hasher: Option<crate::journal::EntryHasher>,
     hash: String,
     effects: Vec<Effect>,
+    /// Lines that may matter for discovery of tenant targets (bounded).
+    found: crate::tenant_targets::Keep,
 }
 
 impl Streaming {
@@ -402,6 +404,7 @@ impl Streaming {
             hasher: Some(crate::journal::EntryHasher::new(&header)),
             hash: String::new(),
             effects: vec![],
+            found: crate::tenant_targets::Keep::new(None),
         })
     }
 
@@ -413,6 +416,7 @@ impl Streaming {
         if let Some(e) = effect_of(l) {
             self.effects.push(e);
         }
+        self.found.line(self.seq, l);
         let enc = self.enc.as_mut().context("segment already finished")?;
         enc.write_all(l.as_bytes())?;
         enc.write_all(b"\n")?;
@@ -535,8 +539,6 @@ pub struct Live {
     heads_due: bool,
     /// Alerts of this round, by chain.
     events: Vec<(String, &'static str, &'static str, String)>,
-    /// The last link seen per tenant and object.
-    pub links: BTreeMap<(String, String), String>,
     /// What this round did.
     pub segments: usize,
     pub contents: usize,
@@ -548,10 +550,12 @@ pub struct Live {
     heads_checked: bool,
     /// The kernel refused the token (also after reading the file again): the drone ends.
     unauthorized: Option<String>,
+    /// Where reads are left for discovery of tenant targets.
+    tap: crate::tenant_targets::Tap,
 }
 
 impl Live {
-    fn new(st: SetState, key: SetKey, root: &Arc<dyn ObjectStore>) -> Live {
+    fn new(st: SetState, key: SetKey, root: &Arc<dyn ObjectStore>, tap: &crate::tenant_targets::Tap) -> Live {
         Live {
             store: Arc::new(Sub::new(root.clone(), layout::set_prefix(&st.set))),
             st,
@@ -560,13 +564,13 @@ impl Live {
             reconciled: BTreeSet::new(),
             heads_due: false,
             events: vec![],
-            links: BTreeMap::new(),
             segments: 0,
             contents: 0,
             behind: false,
             read_any: false,
             heads_checked: false,
             unauthorized: None,
+            tap: tap.clone(),
         }
     }
 
@@ -593,6 +597,7 @@ impl Live {
         // segments with the hash of the entry before each
         let mut segs: Vec<(i64, i64, ObjRef, String)> = vec![];
         let mut listed: BTreeSet<String> = BTreeSet::new();
+        let mut waived: BTreeSet<String> = BTreeSet::new();
         let mut adopted = 0;
         for k in keys {
             let bytes = self.store.get(&k).await?.with_context(|| format!("{k} listed but not found"))?;
@@ -603,9 +608,10 @@ impl Live {
                 st.unlisted.remove(&b.name);
                 listed.insert(b.name.clone());
             }
+            // only the waiver is listed: another object may still wait for the same bytes
             for w in &m.waived {
                 st.waived.remove(w);
-                listed.insert(w.clone());
+                waived.insert(w.clone());
             }
             if m.count > 0 {
                 st.late_n = 0;
@@ -626,6 +632,8 @@ impl Live {
         let chain = chain_of(tenant);
         let now = Utc::now();
         let n = segs.len();
+        let tap_from = segs.first().map(|s| s.0 - 1);
+        let mut found = crate::tenant_targets::tap_keep(&self.tap, tenant);
         for (i, (first, last, seg, prev)) in segs.iter().enumerate() {
             let mut effects: Vec<(i64, DateTime<Utc>, Effect)> = vec![];
             let mut cur_at = now;
@@ -643,15 +651,14 @@ impl Live {
                         if let Some(e) = effect_of(line) {
                             effects.push((seq, cur_at, e));
                         }
+                        found.line(seq, line);
                     }
                     crate::journal::SegItem::End { .. } => {}
                 }
                 Ok(())
             })
             .await?;
-            let mut links = std::mem::take(&mut self.links);
-            apply_effects(&mut st, &mut links, &self.key, tenant, effects);
-            self.links = links;
+            apply_effects(&mut st, &self.key, tenant, effects);
             if i + 1 == n {
                 if *last != st.shipped_seq || hash != st.shipped_hash {
                     return Err(ChainError::Fork("the last segment does not end at its manifest".into()));
@@ -660,11 +667,15 @@ impl Live {
                 tracing::info!(set = %self.st.set, tenant, "adopted {adopted} manifests from the target");
             }
         }
+        // the segments read back hold the tenant's stream: discovery evaluates them too
+        if let Some(from) = tap_from {
+            crate::tenant_targets::tap_push(&self.tap, tenant, from, st.shipped_seq, found);
+        }
         if !listed.is_empty() {
             let key = self.key.clone();
             st.contents.retain(|c| !listed.contains(&key.blob_name(&chain, &c.sha256)));
-            st.waived.retain(|w| !listed.contains(w));
         }
+        st.waived.retain(|w| !listed.contains(w) && !waived.contains(w));
         st.listed_complete = st.listed_complete.max(if st.unlisted.is_empty() { st.complete_seq() } else { 0 });
         self.st.chains.insert(tenant.into(), st);
         self.reconciled.insert(tenant.into());
@@ -711,6 +722,24 @@ impl Live {
             Item::Small(e, _) => e.seq,
             Item::Big(b) => b.seq,
         });
+        // whole transactions without a gap after the position: discovery evaluates them in passing
+        if let Some(to) = last_read {
+            let mut keep = crate::tenant_targets::tap_keep(&self.tap, tenant);
+            for i in &items {
+                match i {
+                    Item::Small(e, _) => {
+                        for l in &e.lines {
+                            keep.line(e.seq, l);
+                        }
+                    }
+                    Item::Big(b) => keep.merge(&b.found),
+                }
+                if keep.over() {
+                    break;
+                }
+            }
+            crate::tenant_targets::tap_push(&self.tap, tenant, pos, to, keep);
+        }
         let more = end.is_some_and(|e| e.1) || last_read.unwrap_or(pos) < highest;
         let mut rest = items.into_iter();
         while let Some(item) = rest.next() {
@@ -959,6 +988,17 @@ impl Live {
         if c.entries.is_empty() {
             return Ok(());
         }
+        if !self.reconciled.contains(tenant) {
+            // the target may hold a manifest the state does not know: a segment now would fork
+            // the chain. What was collected is read again if this fails.
+            self.reconcile(tenant).await.map_err(|e| match e {
+                ChainError::Other(e) => e,
+                e => anyhow::anyhow!("{e:?}"),
+            })?;
+            if self.chain(tenant).shipped_seq + 1 != c.entries[0].seq {
+                return Ok(());
+            }
+        }
         // an entry above `max_bytes` goes in a segment of its own (in parts, as it is large)
         let max = env.policy.flush.max_bytes();
         let mut runs: Vec<Vec<Entry>> = vec![];
@@ -1064,14 +1104,10 @@ impl Live {
         now: DateTime<Utc>,
     ) -> Result<()> {
         let saved = self.chain(tenant).clone();
-        let saved_links = self.links.clone();
         let key = self.key.clone();
-        let mut links = std::mem::take(&mut self.links);
-        apply_effects(self.chain(tenant), &mut links, &key, tenant, effects);
-        self.links = links;
+        apply_effects(self.chain(tenant), &key, tenant, effects);
         if let Err(e) = self.write_manifest(env, tenant, Some(seg), now).await {
             self.st.chains.insert(tenant.into(), saved);
-            self.links = saved_links;
             return Err(e);
         }
         Ok(())
@@ -1241,6 +1277,17 @@ impl Live {
             if ch.rewound.is_some() {
                 continue;
             }
+            if !self.reconciled.contains(&t) {
+                // the target may hold a manifest the state does not know (a write that was not
+                // confirmed): another one now would fork the chain
+                if self.collected.contains_key(&t) || (ch.contents.is_empty() && ch.unlisted.is_empty() && ch.waived.is_empty()) {
+                    continue;
+                }
+                if let Err(e) = self.reconcile(&t).await {
+                    tracing::warn!(set = %self.st.set, tenant = %t, "contents wait until the chain is compared with the target: {e:?}");
+                    continue;
+                }
+            }
             let p = ch.pseudonym.clone();
             let chain = chain_of(&t);
             let mut i = 0;
@@ -1289,6 +1336,8 @@ impl Live {
             if (!ch.unlisted.is_empty() || !ch.waived.is_empty())
                 && let Err(e) = self.write_manifest(env, &t, None, now).await
             {
+                // it may be on the target all the same: look there before the next one
+                self.reconciled.remove(&t);
                 self.event(&t, "backup.ship_error", "warn", format!("manifest of contents: {e:#}"));
             }
         }
@@ -1402,17 +1451,24 @@ impl Live {
 
     /// Renew the retention of every record of a running set, in a slow pass: a record with less
     /// than half of `lock.days` left is locked again for `lock.days` from now. At most `budget`
-    /// records per round; a new pass begins every quarter of `lock.days`.
+    /// records per round; a new pass begins every quarter of `lock.days`, after a pass with
+    /// failures at most a day later.
     async fn renew(&mut self, env: &Env, now: DateTime<Utc>, budget: usize) {
         let days = env.policy.lock.days as i64;
         if days == 0 {
             return;
         }
         let full = chrono::Duration::days(days);
-        if self.st.renew_cursor.is_none() && self.st.renew_done_at.is_some_and(|t| now - t < full / 4) {
+        let pause = if self.st.renew_failed.is_some() {
+            (full / 4).min(chrono::Duration::days(1))
+        } else {
+            full / 4
+        };
+        if self.st.renew_cursor.is_none() && self.st.renew_done_at.is_some_and(|t| now - t < pause) {
+            self.retention_alert(full, now);
             return;
         }
-        let keys = match self.store.list("", self.st.renew_cursor.as_deref()).await {
+        let keys = match self.store.list_page("", self.st.renew_cursor.as_deref(), budget).await {
             Ok(k) => k,
             Err(e) => {
                 self.event("", "backup.retention_error", "warn", format!("listing set {}: {e:#}", self.st.set));
@@ -1421,14 +1477,20 @@ impl Live {
         };
         let mode = env.policy.lock.mode;
         let mut failed: Option<(DateTime<Utc>, String)> = None;
-        let mut n = 0;
         for k in &keys {
-            if n >= budget {
-                break;
-            }
-            n += 1;
             self.st.renew_cursor = Some(k.clone());
-            let Ok(Some(m)) = self.store.head(k).await else { continue };
+            let m = match self.store.head(k).await {
+                Ok(Some(m)) => m,
+                Ok(None) => continue,
+                Err(e) => {
+                    // how long the record is locked is not known: seen again in the next pass
+                    tracing::warn!(set = %self.st.set, key = %k, "retention not read: {e:#}");
+                    if failed.is_none() {
+                        failed = Some((now + full / 2, format!("{k}: {e:#}")));
+                    }
+                    continue;
+                }
+            };
             let until = m.retain_until.unwrap_or(now);
             if until - now >= full / 2 {
                 continue;
@@ -1440,18 +1502,22 @@ impl Live {
                 }
             }
         }
-        if n >= keys.len() {
+        if let Some(f) = failed {
+            let min = |o: &Option<(DateTime<Utc>, String)>| o.as_ref().map_or(f.0, |o| o.0.min(f.0));
+            self.st.renew_failed = Some((min(&self.st.renew_failed), f.1.clone()));
+            self.st.renew_pass_failed = Some((min(&self.st.renew_pass_failed), f.1));
+        }
+        if keys.len() < budget {
+            // the end of the pass: what failed on any of its pages counts, an older failure not
             self.st.renew_cursor = None;
             self.st.renew_done_at = Some(now);
+            self.st.renew_failed = self.st.renew_pass_failed.take();
         }
-        match failed {
-            Some(f) => {
-                let earliest = self.st.renew_failed.as_ref().map_or(f.0, |o| o.0.min(f.0));
-                self.st.renew_failed = Some((earliest, f.1));
-            }
-            None if self.st.renew_cursor.is_none() => self.st.renew_failed = None,
-            None => {}
-        }
+        self.retention_alert(full, now);
+    }
+
+    /// The failure of the renewal stands until a pass without one, also between two passes.
+    fn retention_alert(&mut self, full: chrono::Duration, now: DateTime<Utc>) {
         if let Some((until, e)) = self.st.renew_failed.clone() {
             let lvl = if until - now < full / 4 { "alarm" } else { "warn" };
             self.event(
@@ -1656,6 +1722,9 @@ pub fn next_pause(reps: &[RoundReport], poll: Duration, stalled: &mut u32) -> Du
 /// Longest pause while a target refuses writes.
 pub const STALLED_PAUSE_MAX: Duration = Duration::from_secs(900);
 
+/// A tenant target found in a change stream begins a new set by its policy at most this often.
+pub const TENANT_SET_EVERY: Duration = Duration::from_secs(86400);
+
 /// Least pause between two rounds while catching up.
 pub const CATCH_UP_PAUSE: Duration = Duration::from_secs(1);
 
@@ -1725,6 +1794,7 @@ impl Shipper {
                 inline_max: cfg.inline_max,
                 part_size: cfg.part_size,
                 snapshot: cfg.mode == crate::config::Mode::Snapshot,
+                tap: Default::default(),
             }),
             root,
             keys,
@@ -1749,26 +1819,7 @@ impl Shipper {
     fn save(&mut self) -> Result<()> {
         self.state.cur = self.cur.as_ref().map(|l| l.st.clone());
         self.state.next = self.next.as_ref().map(|l| l.st.clone());
-        self.state_file.save(&self.state)?;
-        let mut links = BTreeMap::new();
-        for l in self.cur.iter().chain(self.next.iter()) {
-            links.extend(l.links.clone());
-        }
-        if !links.is_empty() {
-            self.state_file.save_links(&links)?;
-        }
-        Ok(())
-    }
-
-    /// Give every open set the links known on this instance.
-    fn load_links(&mut self) -> Result<()> {
-        let links = self.state_file.load_links()?;
-        for l in self.cur.iter_mut().chain(self.next.iter_mut()) {
-            if l.links.is_empty() {
-                l.links = links.clone();
-            }
-        }
-        Ok(())
+        self.state_file.save(&self.state)
     }
 
     fn note(&mut self, id: &str, level: &str, detail: String, now: DateTime<Utc>) {
@@ -1863,10 +1914,10 @@ impl Shipper {
                     st.set
                 )
             })?;
-            self.cur = Some(Live::new(st, k, &self.root));
+            self.cur = Some(Live::new(st, k, &self.root, &self.env.tap));
             if let Some(nx) = self.state.next.clone() {
                 match self.keys.set_key(&name, &nx.set)? {
-                    Some(k) => self.next = Some(Live::new(nx, k, &self.root)),
+                    Some(k) => self.next = Some(Live::new(nx, k, &self.root, &self.env.tap)),
                     None => self.state.next = None,
                 }
             }
@@ -1895,22 +1946,16 @@ impl Shipper {
                 && let Some(k) = self.keys.set_key(&name, &set)?
                 && d.encrypted == k.encrypted
             {
-                tracing::info!(target = %name, set, "continuing the drone's set found on the target");
-                let mut st = SetState::new(&set, d.created_at, d.generation);
-                if let Some(snap) = self.first_heads_snapshot(&set, &k, now).await? {
-                    st.snapshot = Some(snap.0);
-                    st.sealed = snap.1;
-                    st.sealed_heads = snap.1;
+                let old = self.still_running(&d, now).await?;
+                let live = self.take_up(&d, k, now).await?;
+                match old {
+                    // the state was lost while this set was being built: both go on
+                    Some((od, ok)) => {
+                        self.cur = Some(self.take_up(&od, ok, now).await?);
+                        self.next = Some(live);
+                    }
+                    None => self.cur = Some(live),
                 }
-                // every chain the newest head state names, also of tenants that were purged or
-                // left the scope since: the set keeps naming them
-                let recovered = self.recover_chains(&set, &k, now).await?;
-                let mut live = Live::new(st, k, &self.root);
-                for (t, ch) in recovered {
-                    live.st.unreconciled.insert(t, ch);
-                }
-                live.retry_unreconciled().await;
-                self.cur = Some(live);
                 return Ok(None);
             }
             // the drone's own set, written with a key this instance no longer has: its lost
@@ -1926,17 +1971,72 @@ impl Shipper {
         Ok(Some(set))
     }
 
+    /// The set `d` was to replace, when it still runs: the drone's own, with its key still on the
+    /// volume (the switch removes it) and no successor in its newest head state.
+    async fn still_running(&self, d: &layout::SetDescriptor, now: DateTime<Utc>) -> Result<Option<(layout::SetDescriptor, SetKey)>> {
+        let Some(p) = &d.predecessor else { return Ok(None) };
+        let own = self.env.signer.public_hex();
+        let Ok(Some(od)) = crate::sets::descriptor_self(&*self.root, p).await else {
+            return Ok(None);
+        };
+        if od.target != d.target || od.drone != d.drone || od.signing_key != own {
+            return Ok(None);
+        }
+        let Some(k) = self.keys.set_key(&self.env.name, p)? else { return Ok(None) };
+        if od.encrypted != k.encrypted {
+            return Ok(None);
+        }
+        let sub = Sub::new(self.root.clone(), layout::set_prefix(p));
+        let (h, _) = crate::replicate::latest_heads(&sub, p, &[own], now).await?;
+        Ok(h.filter(|h| h.body.successor.is_none()).map(|_| (od, k)))
+    }
+
+    /// Continue a set of the drone found on the target (a lost state).
+    async fn take_up(&self, d: &layout::SetDescriptor, k: SetKey, now: DateTime<Utc>) -> Result<Live> {
+        let set = &d.set;
+        tracing::info!(target = %self.env.name, set, "continuing the drone's set found on the target");
+        let mut st = SetState::new(set, d.created_at, d.generation);
+        if let Some(snap) = self.first_heads_snapshot(set, &k, now).await? {
+            st.snapshot = Some(snap.0);
+            st.sealed = snap.1;
+            st.sealed_heads = snap.1;
+        }
+        // every chain the newest head state names, also of tenants that were purged or left the
+        // scope since: the set keeps naming them
+        let recovered = self.recover_chains(set, &k, now).await?;
+        let mut live = Live::new(st, k, &self.root, &self.env.tap);
+        for (t, ch) in recovered {
+            live.st.unreconciled.insert(t, ch);
+        }
+        live.retry_unreconciled().await;
+        Ok(live)
+    }
+
     /// Write a new set's holder files and descriptor; its chains begin at seq 1.
     async fn begin_set(&mut self, now: DateTime<Utc>, predecessor: Option<String>) -> Result<Live> {
-        let env = self.env.clone();
         let set = layout::new_set_id(now);
+        let r = self.begin_set_as(&set, now, predecessor).await;
+        if r.is_err() {
+            // the set never began: its key does not stay on the volume
+            let _ = self.keys.remove(&self.env.name, &set);
+        }
+        r
+    }
+
+    async fn begin_set_as(&mut self, set: &str, now: DateTime<Utc>, predecessor: Option<String>) -> Result<Live> {
+        let env = self.env.clone();
+        let set = set.to_string();
         let k = SetKey::generate(&set, env.target.encrypt);
         self.keys.save(&env.name, &k)?;
         let sub: Arc<dyn ObjectStore> = Arc::new(Sub::new(self.root.clone(), layout::set_prefix(&set)));
         let mut holders = vec![];
         if k.encrypted {
+            let mut seen = std::collections::BTreeSet::new();
             for r in env.target.holder_recipients()? {
                 let id = crypto::holder_id(&r);
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
                 env.put(&*sub, &layout::holder_key(&id), k.wrap(&r)?, now).await?;
                 holders.push(HolderRef { id, recipient: r.to_string() });
             }
@@ -1959,7 +2059,8 @@ impl Shipper {
         };
         env.put(&*sub, layout::DESCRIPTOR, Signed::sign(&env.signer, KIND_SET, &d)?, now).await?;
         tracing::info!(target = %env.name, set, "new set");
-        let mut live = Live::new(SetState::new(&set, now, generation), k, &self.root);
+        let mut live = Live::new(SetState::new(&set, now, generation), k, &self.root, &self.env.tap);
+        live.st.holders = Some(env.target.holders.iter().map(|h| h.trim().to_string()).collect());
         live.heads_due = true;
         Ok(live)
     }
@@ -1968,10 +2069,14 @@ impl Shipper {
     pub async fn add_holder(&mut self, recipient: &crypto::Recipient, now: DateTime<Utc>) -> Result<String> {
         self.check_target(now).await?;
         self.open(now).await?;
-        let live = self.cur.as_ref().context("no set open")?;
+        let live = self.cur.as_mut().context("no set open")?;
         anyhow::ensure!(live.key.encrypted, "set {} is plain: it has no holders", live.st.set);
         let id = crypto::holder_id(recipient);
         self.env.put(&*live.store, &layout::holder_key(&id), live.key.wrap(recipient)?, now).await?;
+        if let Some(h) = live.st.holders.as_mut() {
+            h.insert(recipient.to_string());
+        }
+        self.save()?;
         Ok(id)
     }
 
@@ -1981,10 +2086,52 @@ impl Shipper {
         self.events.clear();
         self.check_target(now).await?;
         let made = self.open(now).await?;
-        self.load_links()?;
         self.drop_old_keys()?;
+        self.add_holders(now).await?;
         self.new_set_due(now).await?;
         Ok(made)
+    }
+
+    /// Holders of the target the open sets do not know yet: the data key is wrapped for each
+    /// (a holder removed from the target stays in the sets it was in; a new set leaves it out).
+    async fn add_holders(&mut self, now: DateTime<Utc>) -> Result<()> {
+        let env = self.env.clone();
+        // instance targets: by hand only (`holder-add`)
+        if crate::keys::tenant_target(&env.name).is_none() {
+            return Ok(());
+        }
+        let mut added = false;
+        for which in [false, true] {
+            let root = self.root.clone();
+            let Some(live) = (if which { self.next.as_mut() } else { self.cur.as_mut() }) else {
+                continue;
+            };
+            if !live.key.encrypted || live.st.sealed {
+                continue;
+            }
+            if live.st.holders.is_none() {
+                // a state from before the holders were kept: the descriptor names them
+                let d = crate::sets::descriptor_self(&*root, &live.st.set).await?.context("the set's descriptor cannot be read")?;
+                live.st.holders = Some(d.holders.iter().map(|h| h.recipient.trim().to_string()).collect());
+                added = true;
+            }
+            for r in &env.target.holders {
+                let r = r.trim();
+                if live.st.holders.as_ref().is_some_and(|h| h.contains(r)) {
+                    continue;
+                }
+                let rec = crypto::parse_recipient(r)?;
+                let id = crypto::holder_id(&rec);
+                env.put(&*live.store, &layout::holder_key(&id), live.key.wrap(&rec)?, now).await?;
+                tracing::info!(target = %env.name, set = %live.st.set, holder = %id, "holder added to the running set");
+                live.st.holders.get_or_insert_with(Default::default).insert(r.to_string());
+                added = true;
+            }
+        }
+        if added {
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Remove the keys of replaced sets from the instance (idempotent: also after a crash between
@@ -2481,6 +2628,11 @@ impl Shipper {
             return Ok(());
         }
         let Some(cur) = &self.cur else { return Ok(()) };
+        // a tenant target begins at most one new set a day by its policy: its objects are the
+        // tenant's, and every new set reads the tenant from 0
+        if crate::keys::tenant_target(&self.env.name).is_some() && age(now, cur.st.created_at) < TENANT_SET_EVERY {
+            return Ok(());
+        }
         let p = &self.env.policy.set;
         let why = if p.generation > cur.st.generation {
             Some(format!("generation {} (set has {})", p.generation, cur.st.generation))
@@ -2502,8 +2654,11 @@ impl Shipper {
         let pred = self.cur.as_ref().map(|l| l.st.set.clone());
         let mut live = self.begin_set(now, pred).await?;
         live.st.force_switch = force;
-        live.links = self.cur.as_ref().map(|l| l.links.clone()).unwrap_or_default();
         self.next = Some(live);
+        // a head state of the current set at the time the new one began: it still runs
+        if let Some(c) = self.cur.as_mut() {
+            c.heads_due = true;
+        }
         self.save()
     }
 
@@ -2522,7 +2677,9 @@ impl Shipper {
                 .is_some_and(|n| n.shipped_seq >= c.shipped_seq && n.contents.is_empty() && n.rewound.is_none())
                 && !next.collected.contains_key(t)
         });
-        if !caught_up && !next.st.force_switch {
+        // every chain out of the scope compares nothing: a broken scope is no reason to switch
+        let blind = !cur.st.chains.is_empty() && cur.st.chains.values().all(|c| c.out_of_scope);
+        if (!caught_up || blind) && !next.st.force_switch {
             return Ok(false);
         }
         let env = self.env.clone();
@@ -2544,6 +2701,53 @@ impl Shipper {
         self.save()?;
         self.drop_old_keys()?;
         Ok(true)
+    }
+
+    /// A tenant target of a change stream that names another store than its sets were written to
+    /// (the tenant changed address or bucket, and the operator's entry followed): its sets are
+    /// not there; a new set begins in the new store, the old one stays where it is and its key
+    /// leaves the volume. Only in the drone, only for tenant targets: an instance target keeps
+    /// its state when its store is changed by hand.
+    pub fn follow_store(&mut self) {
+        if crate::keys::tenant_target(&self.env.name).is_none() {
+            return;
+        }
+        let t = &self.env.target;
+        let store_id = format!(
+            "{}|{}|{}",
+            t.s3.endpoint.trim_end_matches('/').to_ascii_lowercase(),
+            t.s3.bucket,
+            t.s3.prefix.trim_matches('/')
+        );
+        if self.state.store.as_deref().is_some_and(|s| s != store_id) {
+            tracing::warn!(target = %self.env.name, "the target names another store than its sets were written to; a new set begins there");
+            for set in self.state.cur.iter().chain(self.state.next.iter()).map(|x| x.set.clone()).collect::<Vec<_>>() {
+                let _ = self.keys.remove(&self.env.name, &set);
+            }
+            self.state = crate::state::TargetState::default();
+        }
+        self.state.store = Some(store_id);
+    }
+
+    /// The target is no longer wanted (its object was deleted): what was read goes, and a last
+    /// head state; nothing is written after it. The set stays on the target.
+    pub async fn finish_last(&mut self, now: DateTime<Utc>) {
+        if self.cur.is_none() {
+            return;
+        }
+        self.write_due(now, true).await;
+        let env = self.env.clone();
+        let trusted = self.trusted_heads.clone();
+        if let Some(cur) = self.cur.as_mut()
+            && let Err(e) = cur.write_heads(&env, now, None, &trusted).await
+        {
+            tracing::warn!(target = %env.name, "the last head state could not be written: {e:#}");
+        } else {
+            tracing::info!(target = %env.name, "last head state written; the target is no longer written to");
+        }
+        if let Err(e) = self.save() {
+            tracing::warn!(target = %env.name, "state: {e:#}");
+        }
     }
 
     /// The tenants of this round's tenant list the target takes: highest seq, its time, name.
@@ -2575,16 +2779,21 @@ pub struct Drone {
     pub part_size: u64,
     /// Since when the kernel cannot be reached.
     pub unreachable_since: Option<DateTime<Utc>>,
+    /// The tenant list of the last round, when it could be read.
+    pub last_tenants: Option<Vec<Tenant>>,
 }
 
 impl Drone {
     pub fn new(cfg: &Config, source: Arc<dyn Source>, stores: &dyn Fn(&str) -> Result<Arc<dyn ObjectStore>>) -> Result<Drone> {
         let keys = Arc::new(Keys::open(&cfg.keys_dir)?);
         let signer = Arc::new(SigningKey::read(&cfg.signing_key_file)?);
-        let shippers = cfg
+        let mut shippers = cfg
             .shipping_targets()
             .map(|t| Shipper::new(cfg, t, stores(&t.name)?, keys.clone(), signer.clone()))
             .collect::<Result<Vec<_>>>()?;
+        for s in &mut shippers {
+            s.follow_store();
+        }
         Ok(Drone {
             source,
             shippers,
@@ -2593,6 +2802,7 @@ impl Drone {
             downloads: cfg.downloads,
             part_size: cfg.part_size,
             unreachable_since: None,
+            last_tenants: None,
         })
     }
 
@@ -2602,6 +2812,8 @@ impl Drone {
 
     /// One round. Errors only for what ends the drone: the kernel refuses its token.
     pub async fn round(&mut self, now: DateTime<Utc>) -> Result<Vec<RoundReport>> {
+        // the list of an earlier round is no measure of the streams any more
+        self.last_tenants = None;
         // a sealed snapshot neither writes nor asks the kernel anything
         if !self.shippers.is_empty() && self.shippers.iter().all(|s| s.cur.as_ref().is_some_and(|l| l.st.sealed)) {
             let mut out = vec![];
@@ -2613,6 +2825,7 @@ impl Drone {
         let tenants = match self.source.tenants().await {
             Ok(t) => {
                 self.unreachable_since = None;
+                self.last_tenants = Some(t.clone());
                 t
             }
             Err(e @ SourceError::Unauthorized(_)) => return Err(anyhow::Error::new(e)),
@@ -2712,6 +2925,35 @@ impl Drone {
             return Err(anyhow::Error::new(SourceError::Unauthorized(id)));
         }
         Ok(out)
+    }
+
+    /// What the targets read since the last call, for discovery of tenant targets.
+    pub fn take_reads(&mut self) -> Vec<crate::tenant_targets::TapRead> {
+        let mut out = vec![];
+        for s in &self.shippers {
+            out.append(&mut s.env.tap.lock().unwrap_or_else(|e| e.into_inner()).reads);
+        }
+        out
+    }
+
+    /// The ids of the objects discovery knows, per tenant: the reads keep deletions of these.
+    /// `None`: there is no discovery, the reads keep nothing for it.
+    pub fn set_known(&mut self, known: Option<&BTreeMap<String, std::collections::BTreeSet<String>>>) {
+        for s in &self.shippers {
+            let mut t = s.env.tap.lock().unwrap_or_else(|e| e.into_inner());
+            t.on = known.is_some();
+            t.known = known.cloned().unwrap_or_default();
+            if !t.on {
+                t.reads.clear();
+            }
+        }
+    }
+
+    /// Take the shippers of these targets out of the drone.
+    pub fn take_shippers(&mut self, names: &std::collections::BTreeSet<String>) -> Vec<Shipper> {
+        let (out, keep): (Vec<Shipper>, Vec<Shipper>) = std::mem::take(&mut self.shippers).into_iter().partition(|s| names.contains(s.name()));
+        self.shippers = keep;
+        out
     }
 
     /// `new-set`: begin a new set on a target (see [`Shipper::plan_new_set`]).

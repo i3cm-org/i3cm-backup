@@ -423,7 +423,8 @@ async fn tasks_with_a_role_fall_back_without_and_links_are_ended_before_the_deta
         for id in [&b, &c] {
             let t = d.task(id).expect("task");
             assert_eq!(t["role"].as_str(), role.then_some("backup:owner"), "{t}");
-            assert_eq!((t["status"].as_str(), t["origin"].as_str()), (Some("open"), Some("backup")));
+            // no origin: the drone knows its tasks by the role, or by the ids it attached
+            assert_eq!((t["status"].as_str(), t.get("origin")), (Some("open"), None));
         }
         assert!(d.task(&a).is_none());
         assert_eq!(d.r().tasks.role, Some(role));
@@ -527,7 +528,7 @@ async fn a_kernel_without_the_rooms_route_has_no_module() {
     d.at(0).await;
     assert_eq!(d.targets(), vec!["old"]);
     assert!(d.r().module.is_none());
-    assert!(d.r.as_ref().unwrap().alerts().is_empty(), "{:?}", d.r.as_ref().unwrap().alerts());
+    assert!(d.other_alerts().is_empty(), "{:?}", d.other_alerts());
 }
 
 #[tokio::test]
@@ -587,4 +588,730 @@ async fn without_the_drones_right_the_module_says_so() {
     d.k.module().down = true;
     d.at(120).await;
     assert_eq!(d.targets(), vec!["inhouse"]);
+}
+
+// ---- tenant targets from the tenants' change streams ----
+
+/// The attributes of a `backup:Target` as a tenant's admin writes it, every column of the type.
+fn tenant_target(name: &str, extra: Value) -> Value {
+    let mut a = json!({"name": name, "scope": "tenant", "tenants": null, "endpoint": "https://s3.example.org", "bucket": name,
+        "prefix": null, "virtualHost": null, "plaintext": null, "location": null, "avv": null, "policy": null});
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        a[k] = v;
+    }
+    a
+}
+
+/// The secret `s3-credentials` with entries naming endpoint and bucket (full name, bucket).
+fn entries(list: &[(&str, &str)]) -> String {
+    let m: serde_json::Map<String, Value> = list
+        .iter()
+        .map(|(n, b)| {
+            (
+                n.to_string(),
+                json!({"access_key": "AK", "secret_key": "SK", "endpoint": "https://s3.example.org", "bucket": b}),
+            )
+        })
+        .collect();
+    Value::Object(m).to_string()
+}
+
+impl Dep {
+    fn has(&self, id: &str, target: &str) -> Option<String> {
+        self.r
+            .as_ref()
+            .unwrap()
+            .alerts()
+            .iter()
+            .find(|a| a.id == id && a.target == target)
+            .map(|a| a.detail.clone())
+    }
+
+    fn set_of(&mut self, target: &str) -> Option<String> {
+        self.r().drone.as_mut()?.shipper(target)?.cur.as_ref().map(|l| l.st.set.clone())
+    }
+
+    fn shipped(&mut self, target: &str, tenant: &str) -> i64 {
+        self.r().drone.as_mut().unwrap().shipper(target).unwrap().cur.as_ref().unwrap().st.chains[tenant].shipped_seq
+    }
+
+    fn store_keys(&self, target: &str, part: &str) -> usize {
+        self.stores.lock().unwrap()[target].keys().iter().filter(|k| k.contains(part)).count()
+    }
+
+    /// The alerts of the drone but those that say no target object of the operator tenant is
+    /// readable (these tests have none) and that nothing runs.
+    fn other_alerts(&self) -> Vec<String> {
+        self.r
+            .as_ref()
+            .unwrap()
+            .alerts()
+            .iter()
+            .filter(|a| !matches!(a.chain.as_deref(), Some("module-unreadable" | "nothing-runs")))
+            .map(|a| format!("{} {} {}", a.id, a.target, a.detail))
+            .collect()
+    }
+
+    fn attaches(&self) -> usize {
+        self.k.module().attempts.iter().filter(|o| o.to_string().contains("\"attach\"")).count()
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_target_counts_only_once_discovery_reached_the_end_of_the_stream() {
+    let mut d = Dep::new(&[], settings(json!({"max_rows": 1}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    // an old target, deleted later, and many transactions before the target that stays
+    let (gone, _) = d.k.stream_create(&acme, "backup:Target", tenant_target("gone", json!({"plaintext": true})));
+    for i in 0..60 {
+        d.k.put_object(&acme, &format!("o{i}"), None);
+    }
+    d.k.stream_delete(&acme, &gone);
+    d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({"plaintext": true})));
+    let own = format!("{acme}/own");
+    d.at(0).await;
+    let f = d.r().discovery.tenants[&acme].clone();
+    assert!(!f.ready && f.seq == i3cm_shipper::tenant_targets::ANSWERS_PER_TICK as i64, "{f:?}");
+    assert!(f.targets.contains_key(&gone), "the old version is seen first");
+    assert!(d.r().waiting_targets.is_empty(), "nothing before the end of the stream");
+    let ops = d.ops.clone();
+    assert!(!d.r().discovery.tenants.contains_key(&ops), "the operator tenant holds instance targets only");
+    d.at(10).await;
+    assert!(d.r().discovery.tenants[&acme].ready);
+    d.at(20).await;
+    let waiting: Vec<String> = d.r().waiting_targets.keys().cloned().collect();
+    assert_eq!(waiting, vec![own.clone()], "the deleted target never counted");
+    assert!(d.r().waiting_targets[&own].contains("waits for the operator"));
+    // a hint, no alert
+    assert!(d.other_alerts().is_empty(), "{:?}", d.other_alerts());
+    // the operator's entry: the target runs, under its fixed prefix
+    d.secret("s3-credentials", entries(&[(&own, "own")]));
+    d.at(30).await;
+    assert_eq!(d.targets(), vec![own.clone()]);
+    let t = d.r().config.as_ref().unwrap().target(&own).unwrap().clone();
+    assert_eq!((t.s3.prefix.as_str(), t.tenant.as_deref()), (format!("{acme}/own/").as_str(), Some(acme.as_str())));
+    assert!(d.r().waiting_targets.is_empty());
+}
+
+#[tokio::test]
+async fn a_tenant_target_runs_only_on_the_operators_matching_entry_and_egress() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    let (tid, _) = d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({"plaintext": true, "bucket": "b1"})));
+    let own = format!("{acme}/own");
+    d.at(0).await;
+    d.at(10).await;
+    assert!(d.r().waiting_targets.contains_key(&own));
+    // the entry names another bucket: not ready, and the record says why
+    d.secret("s3-credentials", entries(&[(&own, "other")]));
+    d.at(20).await;
+    assert!(
+        d.has("backup.target_not_ready", &own).is_some_and(|w| w.contains("bucket")),
+        "{:?}",
+        d.r.as_ref().unwrap().alerts()
+    );
+    assert!(d.targets().is_empty());
+    let runs = d.runs_of(&own);
+    assert_eq!(runs.len(), 1);
+    let alerts = runs[0]["alerts"].as_array().unwrap();
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a["id"] == "backup.target_not_ready" && a["detail"].as_str().unwrap_or_default().contains("bucket")),
+        "{alerts:?}"
+    );
+    // the entry matches: the target ships the tenant from seq 1
+    d.secret("s3-credentials", entries(&[(&own, "b1")]));
+    d.at(30).await;
+    d.at(40).await;
+    assert_eq!(d.targets(), vec![own.clone()]);
+    assert!(d.has("backup.target_not_ready", &own).is_none());
+    assert_eq!(d.shipped(&own, &acme), d.k.seq(&acme));
+    assert_eq!(
+        d.r().drone.as_mut().unwrap().shipper(&own).unwrap().cur.as_ref().unwrap().st.chains.len(),
+        1,
+        "only its own tenant"
+    );
+    // the host not among the egress names of the deployment
+    d.k.drone.lock().unwrap().as_mut().unwrap()["config"]["egressHosts"] = json!(["s3.other.org"]);
+    d.at(50).await;
+    assert!(d.has("backup.target_not_ready", &own).is_some_and(|w| w.contains("egress")));
+    d.k.drone.lock().unwrap().as_mut().unwrap()["config"]["egressHosts"] = json!(["s3.example.org"]);
+    d.at(60).await;
+    assert_eq!(d.targets(), vec![own.clone()]);
+    let set = d.set_of(&own).unwrap();
+    // the tenant moves the target to another bucket: not ready until the operator follows
+    d.k.stream_update(&acme, &tid, "backup:Target", tenant_target("own", json!({"plaintext": true, "bucket": "b2"})));
+    d.at(70).await;
+    d.at(80).await;
+    assert!(d.has("backup.target_not_ready", &own).is_some_and(|w| w.contains("bucket")));
+    d.secret("s3-credentials", entries(&[(&own, "b2")]));
+    d.at(90).await;
+    let moved = d.set_of(&own).unwrap();
+    assert_ne!(moved, set, "a new set in the new store");
+    d.at(100).await;
+    assert_eq!(d.shipped(&own, &acme), d.k.seq(&acme), "read from 0 again");
+}
+
+#[tokio::test]
+async fn tenant_targets_are_bounded_and_the_sixth_is_refused() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    let ops = d.ops.clone();
+    let p = json!({"plaintext": true});
+    let mk = |n: &str, extra: Value| {
+        let mut a = tenant_target(n, p.clone());
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            a[k] = v;
+        }
+        a
+    };
+    d.k.stream_create(&acme, "backup:Target", mk("lim", json!({"policy": "{\"lock\": {\"days\": 500}}"})));
+    d.k.stream_create(&acme, "backup:Target", mk("inst", json!({"scope": "instance"})));
+    d.k.stream_create(&acme, "backup:Target", mk("other", json!({"tenants": [ops]})));
+    d.k.stream_create(&acme, "backup:Target", mk("ok1", json!({})));
+    d.k.stream_create(&acme, "backup:Target", mk("ok2", json!({})));
+    d.k.stream_create(&acme, "backup:Target", mk("six", json!({})));
+    d.k.stream_create(&acme, "backup:Target", mk("seven", json!({})));
+    let n = |x: &str| format!("{acme}/{x}");
+    let all: Vec<(String, String)> = ["lim", "inst", "other", "ok1", "ok2", "six"].iter().map(|x| (n(x), x.to_string())).collect();
+    let refs: Vec<(&str, &str)> = all.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    d.secret("s3-credentials", entries(&refs));
+    d.at(0).await;
+    d.at(10).await;
+    let mut names = d.targets();
+    names.sort();
+    assert_eq!(names, vec![n("ok1"), n("ok2")]);
+    for (t, why) in [("lim", "lock.days"), ("inst", "scope"), ("other", "another tenant"), ("six", "more than 5")] {
+        assert!(
+            d.has("backup.target_not_ready", &n(t)).is_some_and(|w| w.contains(why)),
+            "{t}: {:?}",
+            d.has("backup.target_not_ready", &n(t))
+        );
+    }
+    // without an entry, the refusal is part of the hint, no alert
+    assert!(d.r().waiting_targets[&n("seven")].contains("more than 5"));
+    assert!(d.has("backup.target_not_ready", &n("seven")).is_none());
+    // no task in the tenant (tasks are attached in the operator tenant only)
+    assert_eq!(d.attaches(), 0);
+}
+
+#[tokio::test]
+async fn a_tenant_target_begins_at_most_one_new_set_a_day() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    let (tid, _) = d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({"plaintext": true})));
+    let own = format!("{acme}/own");
+    d.secret("s3-credentials", entries(&[(&own, "own")]));
+    d.at(0).await;
+    d.at(10).await;
+    let first = d.set_of(&own).unwrap();
+    // the tenant raises the generation: a new set is due, but the set began less than a day ago
+    d.k.stream_update(
+        &acme,
+        &tid,
+        "backup:Target",
+        tenant_target("own", json!({"plaintext": true, "policy": "{\"set\": {\"generation\": 1}}"})),
+    );
+    d.at(20).await;
+    d.at(3600).await;
+    assert!(d.r().drone.as_mut().unwrap().shipper(&own).unwrap().next.is_none(), "no new set within a day");
+    assert_eq!(d.set_of(&own).unwrap(), first);
+    d.at(86400 + 20).await;
+    let s = d.r().drone.as_mut().unwrap().shipper(&own).unwrap();
+    assert!(s.next.is_some() || s.cur.as_ref().unwrap().st.set != first, "a day later the new set begins");
+}
+
+#[tokio::test]
+async fn a_holder_joins_the_running_set_and_a_deleted_target_ends_with_a_last_head() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    let (h1, _) = d.k.stream_create(&acme, "backup:Holder", json!({"name": "h1", "recipient": recipient()}));
+    let (tid, _) = d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({})));
+    d.k.stream_link(&acme, &tid, &h1);
+    let own = format!("{acme}/own");
+    d.secret("s3-credentials", entries(&[(&own, "own")]));
+    d.at(0).await;
+    d.at(10).await;
+    assert_eq!(d.targets(), vec![own.clone()]);
+    let set = d.set_of(&own).unwrap();
+    assert_eq!(d.store_keys(&own, "/holders/"), 1);
+    // a holder added: wrapped into the running set
+    let (h2, _) = d.k.stream_create(&acme, "backup:Holder", json!({"name": "h2", "recipient": recipient()}));
+    d.k.stream_link(&acme, &tid, &h2);
+    d.at(20).await;
+    d.at(30).await;
+    assert_eq!(d.set_of(&own).unwrap(), set, "the same set");
+    assert_eq!(d.store_keys(&own, "/holders/"), 2);
+    assert_eq!(d.r().config.as_ref().unwrap().target(&own).unwrap().holders.len(), 2);
+    // the tenant deletes the target: a last head state, then nothing more
+    d.k.put_object(&acme, "late", None);
+    d.k.stream_delete(&acme, &tid);
+    d.at(40).await;
+    let heads = d.store_keys(&own, "/heads/");
+    d.at(50).await;
+    d.r().settle().await;
+    assert!(d.targets().is_empty());
+    let last = d.store_keys(&own, "/heads/");
+    assert!(last > heads, "a last head state");
+    d.k.put_object(&acme, "after", None);
+    d.at(60).await;
+    d.at(400).await;
+    assert_eq!(d.store_keys(&own, "/heads/"), last, "nothing after it");
+    assert!(d.r().waiting_targets.is_empty());
+    assert!(d.other_alerts().is_empty(), "{:?}", d.other_alerts());
+}
+
+#[tokio::test]
+async fn after_a_lost_state_discovery_comes_back_from_an_instance_target() {
+    let mut d = Dep::new(&["inhouse"], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    d.target("inhouse", json!({"plaintext": true}), None);
+    let acme = d.acme.clone();
+    d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({"plaintext": true})));
+    for i in 0..5 {
+        d.k.put_object(&acme, &format!("o{i}"), None);
+    }
+    let own = format!("{acme}/own");
+    let mut c = serde_json::from_str::<Value>(&creds(&["inhouse"])).unwrap();
+    c[&own] = json!({"access_key": "AK", "secret_key": "SK", "endpoint": "https://s3.example.org", "bucket": "own"});
+    d.secret("s3-credentials", c.to_string());
+    for s in [0, 10, 20, 30] {
+        d.at(s).await;
+    }
+    assert_eq!(d.shipped("inhouse", &acme), d.k.seq(&acme));
+    assert_eq!(d.shipped(&own, &acme), d.k.seq(&acme));
+    let set = d.set_of(&own).unwrap();
+    // the state is lost, the keys stay
+    d.r = None;
+    std::fs::remove_dir_all(d.layout.state_dir()).unwrap();
+    d.start();
+    let asked = d.k.counters().changes_after.len();
+    for s in [40, 50, 60] {
+        d.at(s).await;
+    }
+    assert!(d.r().discovery.tenants[&acme].ready);
+    assert_eq!(d.set_of(&own).unwrap(), set, "the tenant target continues its set");
+    let from_0: Vec<(String, i64)> = d.k.counters().changes_after[asked..].iter().filter(|(t, a)| t == &acme && *a == 0).cloned().collect();
+    assert!(from_0.is_empty(), "rebuilt from the instance target's segments: {from_0:?}");
+}
+
+#[tokio::test]
+async fn after_a_lost_discovery_state_without_an_instance_target_discovery_starts_at_0() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({"plaintext": true})));
+    let own = format!("{acme}/own");
+    d.secret("s3-credentials", entries(&[(&own, "own")]));
+    for s in [0, 10, 20] {
+        d.at(s).await;
+    }
+    let set = d.set_of(&own).unwrap();
+    d.r = None;
+    std::fs::remove_file(d.layout.state_dir().join("discovery.json")).unwrap();
+    d.start();
+    let asked = d.k.counters().changes_after.len();
+    d.at(30).await;
+    assert!(d.targets().is_empty(), "not before discovery reached the end again");
+    assert!(d.k.counters().changes_after[asked..].iter().any(|(t, a)| t == &acme && *a == 0));
+    d.at(40).await;
+    assert_eq!(d.targets(), vec![own.clone()]);
+    assert_eq!(d.set_of(&own).unwrap(), set);
+}
+
+#[tokio::test]
+async fn without_a_role_the_drone_knows_its_tasks_after_a_restart() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    d.k.module().no_role = true;
+    let t = d.target("a", json!({"plaintext": true}), None);
+    d.at(0).await;
+    let task = d.task(&t).expect("a task");
+    assert!(task.get("origin").is_none() && task.get("role").is_none(), "{task}");
+    d.r = None;
+    d.start();
+    d.k.module().no_role = true;
+    d.at(10).await;
+    assert!(d.task(&t).is_some());
+    // the cause goes: the drone detaches the task it attached before the restart
+    d.secret("s3-credentials", creds(&["a"]));
+    d.at(20).await;
+    assert!(d.task(&t).is_none(), "its own task, known by the id kept on the volume");
+}
+
+#[tokio::test]
+async fn a_reserved_task_part_attaches_nothing_and_the_alert_stays() {
+    // kernel 0.12.8 with a tasks that reserves the part: the role is refused first, then the part
+    for role_reserved in [true, false] {
+        let mut d = Dep::new(&[], settings(json!({}))).await;
+        d.k.install_module(&d.ops);
+        {
+            let mut m = d.k.module();
+            m.role_reserved = role_reserved;
+            m.part_reserved = true;
+        }
+        let a = d.target("a", json!({"plaintext": true}), None);
+        let b = d.target("b", json!({"plaintext": true}), None);
+        d.at(0).await;
+        assert!(d.task(&a).is_none() && d.task(&b).is_none());
+        // with the role, then without; nothing more in this run
+        assert_eq!(d.attaches(), if role_reserved { 2 } else { 1 });
+        assert!(d.has("backup.target_not_ready", "a").is_some() && d.has("backup.target_not_ready", "b").is_some());
+        assert!(
+            d.r()
+                .task_log
+                .iter()
+                .any(|x| matches!(x, Done::Failed { error, .. } if error.contains("tasks.part_reserved")))
+        );
+        assert!(d.runs_of("a")[0]["alerts"][0]["id"] == "backup.target_not_ready");
+        // tried again after an hour, not before
+        d.at(60).await;
+        assert_eq!(d.attaches(), if role_reserved { 2 } else { 1 });
+        d.at(3700).await;
+        assert!(d.attaches() > if role_reserved { 2 } else { 1 });
+        assert!(d.task(&a).is_none() && d.task(&b).is_none());
+    }
+}
+
+impl Dep {
+    fn nothing_runs(&self) -> bool {
+        self.r.as_ref().unwrap().alerts().iter().any(|a| a.chain.as_deref() == Some("nothing-runs"))
+    }
+
+    fn holders_of_set(&mut self, target: &str) -> usize {
+        self.r()
+            .drone
+            .as_mut()
+            .unwrap()
+            .shipper(target)
+            .unwrap()
+            .cur
+            .as_ref()
+            .unwrap()
+            .st
+            .holders
+            .as_ref()
+            .map_or(0, |h| h.len())
+    }
+}
+
+#[tokio::test]
+async fn tenant_targets_of_the_same_name_in_two_tenants_stay_apart() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    let beta = d.k.add_tenant("beta");
+    d.k.stream_create(&acme, "backup:Target", tenant_target("x", json!({"plaintext": true})));
+    d.k.stream_create(&beta, "backup:Target", tenant_target("x", json!({"plaintext": true})));
+    let (a, b) = (format!("{acme}/x"), format!("{beta}/x"));
+    d.secret("s3-credentials", entries(&[(&a, "x")]));
+    for s in [0, 10, 20] {
+        d.at(s).await;
+    }
+    assert_eq!(d.targets(), vec![a.clone()]);
+    assert!(d.r().waiting_targets.contains_key(&b) && !d.r().waiting_targets.contains_key(&a));
+    assert_eq!(d.r().config.as_ref().unwrap().target(&a).unwrap().s3.prefix, format!("{acme}/x/"));
+    let chains: Vec<String> = d.r().drone.as_mut().unwrap().shipper(&a).unwrap().cur.as_ref().unwrap().st.chains.keys().cloned().collect();
+    assert_eq!(chains, vec![acme.clone()], "only its own tenant");
+}
+
+#[tokio::test]
+async fn a_holder_of_another_tenant_counts_for_nothing() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    let beta = d.k.add_tenant("beta");
+    let (foreign, _) = d.k.stream_create(&beta, "backup:Holder", json!({"name": "h", "recipient": recipient()}));
+    let (tid, _) = d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({})));
+    d.k.stream_link(&acme, &tid, &foreign);
+    let own = format!("{acme}/own");
+    d.secret("s3-credentials", entries(&[(&own, "own")]));
+    for s in [0, 10, 20] {
+        d.at(s).await;
+    }
+    assert!(d.targets().is_empty());
+    assert!(
+        d.has("backup.target_not_ready", &own).is_some_and(|w| w.contains("holder")),
+        "{:?}",
+        d.has("backup.target_not_ready", &own)
+    );
+}
+
+#[tokio::test]
+async fn holders_removed_and_plaintext_changed_take_effect_with_the_next_set_and_a_key_counts_once() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    let r1 = recipient();
+    let (h1, _) = d.k.stream_create(&acme, "backup:Holder", json!({"name": "h1", "recipient": r1}));
+    // a second holder with the same key
+    let (h1b, _) = d.k.stream_create(&acme, "backup:Holder", json!({"name": "h1b", "recipient": r1}));
+    let (h2, _) = d.k.stream_create(&acme, "backup:Holder", json!({"name": "h2", "recipient": recipient()}));
+    let (tid, _) = d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({})));
+    d.k.stream_link(&acme, &tid, &h1);
+    d.k.stream_link(&acme, &tid, &h1b);
+    let (l2, _) = d.k.stream_link(&acme, &tid, &h2);
+    let own = format!("{acme}/own");
+    d.secret("s3-credentials", entries(&[(&own, "own")]));
+    for s in [0, 10, 20] {
+        d.at(s).await;
+    }
+    assert_eq!(d.targets(), vec![own.clone()], "{:?}", d.other_alerts());
+    let set = d.set_of(&own).unwrap();
+    assert_eq!(d.store_keys(&own, "/holders/"), 2, "the same key once");
+    // a holder unlinked and plaintext ticked: the running set stays as it is
+    d.k.stream_unlink(&acme, &tid, &l2);
+    d.k.stream_update(&acme, &tid, "backup:Target", tenant_target("own", json!({"plaintext": true})));
+    for s in [30, 40, 50] {
+        d.at(s).await;
+    }
+    assert_eq!(d.set_of(&own).unwrap(), set);
+    assert_eq!(d.store_keys(&own, "/holders/"), 2);
+    assert_eq!(d.holders_of_set(&own), 2);
+    assert!(d.r().drone.as_mut().unwrap().shipper(&own).unwrap().cur.as_ref().unwrap().key.encrypted);
+    assert!(!d.r().config.as_ref().unwrap().target(&own).unwrap().encrypt, "the next set is plain");
+}
+
+#[tokio::test]
+async fn a_waiting_tenant_target_does_not_hide_that_nothing_runs() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({"plaintext": true})));
+    let own = format!("{acme}/own");
+    for s in [0, 10, 20] {
+        d.at(s).await;
+    }
+    assert!(d.r().waiting_targets.contains_key(&own));
+    assert!(d.nothing_runs(), "{:?}", d.r().alerts());
+    d.secret("s3-credentials", entries(&[(&own, "own")]));
+    d.at(30).await;
+    assert_eq!(d.targets(), vec![own]);
+    d.at(40).await;
+    assert!(!d.nothing_runs(), "{:?}", d.r().alerts());
+}
+
+#[tokio::test]
+async fn a_revoked_entry_stops_a_tenant_target_without_a_last_head() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({"plaintext": true})));
+    let own = format!("{acme}/own");
+    d.secret("s3-credentials", entries(&[(&own, "own")]));
+    for s in [0, 10, 20] {
+        d.at(s).await;
+    }
+    assert_eq!(d.targets(), vec![own.clone()]);
+    d.k.put_object(&acme, "late", None);
+    let heads = d.store_keys(&own, "/heads/");
+    d.secret("s3-credentials", "{}");
+    d.at(30).await;
+    d.r().settle().await;
+    d.at(40).await;
+    assert!(d.targets().is_empty() && d.r().waiting_targets.contains_key(&own));
+    assert_eq!(d.store_keys(&own, "/heads/"), heads, "nothing written with the revoked entry");
+}
+
+#[tokio::test]
+async fn an_instance_target_keeps_its_set_when_its_store_changes_by_hand() {
+    let mut d = Dep::new(&["inhouse"], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let t = d.target("inhouse", json!({"plaintext": true}), None);
+    for s in [0, 10] {
+        d.at(s).await;
+    }
+    let set = d.set_of("inhouse").unwrap();
+    d.k.update_part(&t, "backup:Target", json!({"prefix": "other/"}));
+    for s in [20, 30] {
+        d.at(s).await;
+    }
+    assert_eq!(d.set_of("inhouse").unwrap(), set, "no new set for an instance target");
+}
+
+#[tokio::test]
+async fn a_rewound_tenant_stream_takes_the_target_out_until_discovery_reached_the_end_again() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({"plaintext": true})));
+    let own = format!("{acme}/own");
+    d.secret("s3-credentials", entries(&[(&own, "own")]));
+    for s in [0, 10, 20] {
+        d.at(s).await;
+    }
+    assert_eq!(d.targets(), vec![own.clone()]);
+    d.k.new_life(&acme);
+    d.at(30).await;
+    assert!(!d.r().discovery.tenants[&acme].ready || d.targets() == vec![own.clone()]);
+    for s in [40, 50, 60] {
+        d.at(s).await;
+    }
+    assert!(d.r().discovery.tenants[&acme].ready);
+    assert_eq!(d.targets(), vec![own]);
+}
+
+#[tokio::test]
+async fn discovery_reads_within_a_budget_per_tick_in_turn() {
+    let mut d = Dep::new(&[], settings(json!({"max_rows": 1}))).await;
+    d.k.install_module(&d.ops);
+    let mut tenants = vec![d.acme.clone()];
+    for n in ["b", "c", "e"] {
+        tenants.push(d.k.add_tenant(n));
+    }
+    for t in &tenants {
+        for i in 0..40 {
+            d.k.put_object(t, &format!("o{i}"), None);
+        }
+    }
+    let mut ready_after = 0;
+    for tick in 0..10 {
+        let before = d.k.counters().changes_after.len();
+        d.at(tick * 10).await;
+        let asked = d.k.counters().changes_after.len() - before;
+        assert!(asked <= i3cm_shipper::tenant_targets::ANSWERS_PER_TICK, "tick {tick}: {asked} answers");
+        if tenants.iter().all(|t| d.r().discovery.tenants.get(t).is_some_and(|f| f.ready)) {
+            ready_after = tick;
+            break;
+        }
+    }
+    assert!(ready_after >= 2, "more than one tick, every tenant in turn ({ready_after})");
+    assert!(tenants.iter().all(|t| d.r().discovery.tenants[t].ready));
+}
+
+#[tokio::test]
+async fn hostile_tenant_objects_are_bounded_in_hints_records_and_state() {
+    let mut d = Dep::new(&["inhouse"], settings(json!({"run_interval": "10s"}))).await;
+    d.k.install_module(&d.ops);
+    d.target("inhouse", json!({"plaintext": true}), None);
+    let mut tenants = vec![d.acme.clone()];
+    for i in 0..3 {
+        tenants.push(d.k.add_tenant(&format!("t{i}")));
+    }
+    for t in &tenants {
+        for i in 0..40 {
+            let mut a = tenant_target(&format!("n{i}"), json!({"plaintext": true}));
+            a["scope"] = json!(format!("bad\nlines {}", "x".repeat(5000)));
+            a["policy"] = json!("y".repeat(100_000));
+            d.k.stream_create(t, "backup:Target", a);
+        }
+        for i in 0..300 {
+            d.k.stream_create(t, "backup:Holder", json!({"name": format!("h{i}"), "recipient": "z".repeat(5000)}));
+        }
+    }
+    for s in 0..8 {
+        d.k.put_object(&d.acme.clone(), &format!("p{s}"), None);
+        d.at(s * 20).await;
+    }
+    let r = d.r();
+    assert!(tenants.iter().all(|t| r.discovery.tenants[t].ready));
+    for t in &tenants {
+        let f = &r.discovery.tenants[t];
+        assert!(
+            f.targets.len() <= 5 && f.holders.len() <= 250 && f.ignored > 0,
+            "{} {} {}",
+            f.targets.len(),
+            f.holders.len(),
+            f.ignored
+        );
+    }
+    assert!(r.waiting_targets.len() <= tenants.len() * 6, "{}", r.waiting_targets.len());
+    assert!(
+        r.waiting_targets.values().all(|h| !h.contains('\n') && h.chars().count() < 600),
+        "{:?}",
+        r.waiting_targets.values().next()
+    );
+    let state = std::fs::metadata(d.layout.state_dir().join("discovery.json")).unwrap().len();
+    assert!(state < 1 << 20, "discovery.json is {state} bytes");
+    let runs = d.runs_of("inhouse");
+    let last = runs.last().unwrap();
+    let hints = last["hints"].as_array().unwrap();
+    assert!(hints.len() <= 20, "{}", hints.len());
+    assert!(hints.iter().all(|h| !h.as_str().unwrap().contains('\n') && h.as_str().unwrap().chars().count() <= 301));
+    assert!(hints.iter().any(|h| h.as_str().unwrap().contains("more tenant targets wait")), "{hints:?}");
+}
+
+#[tokio::test]
+async fn own_task_ids_survive_an_empty_reading_and_a_legacy_task_counts_as_own() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    d.k.module().no_role = true;
+    let t = d.target("a", json!({"plaintext": true}), None);
+    // a task an earlier version attached, with its origin
+    let legacy = d.target("b", json!({"plaintext": true}), None);
+    d.k.apply_order(&json!({"ops": [{"op": "attach", "id": legacy, "type": "tasks:Task", "values": {"subject": "old", "status": "open", "origin": "backup"}}]}))
+        .unwrap();
+    d.secret("s3-credentials", creds(&["b"]));
+    d.at(0).await;
+    assert!(d.task(&t).is_some());
+    assert!(d.task(&legacy).is_none(), "the legacy task is the drone's: detached, b has no cause");
+    // two readings without any target object (a kernel restarting), then the object is back
+    let saved = d.k.module().objects.remove(&t).unwrap();
+    let saved_b = d.k.module().objects.remove(&legacy).unwrap();
+    d.at(10).await;
+    d.at(20).await;
+    d.at(30).await;
+    d.k.module().objects.insert(t.clone(), saved);
+    d.k.module().objects.insert(legacy.clone(), saved_b);
+    d.at(40).await;
+    let own = std::fs::read_to_string(d.layout.state_dir().join("tasks.json")).unwrap();
+    assert!(own.contains(&t), "{own}");
+    // the cause goes: still the drone's task
+    d.secret("s3-credentials", creds(&["a", "b"]));
+    d.at(50).await;
+    assert!(d.task(&t).is_none());
+}
+
+#[tokio::test]
+async fn deletions_while_the_drone_was_down_reach_discovery() {
+    let mut d = Dep::new(&[], settings(json!({}))).await;
+    d.k.install_module(&d.ops);
+    let acme = d.acme.clone();
+    let (h1, _) = d.k.stream_create(&acme, "backup:Holder", json!({"name": "h1", "recipient": recipient()}));
+    let (h2, _) = d.k.stream_create(&acme, "backup:Holder", json!({"name": "h2", "recipient": recipient()}));
+    let (own_id, _) = d.k.stream_create(&acme, "backup:Target", tenant_target("own", json!({})));
+    let (gone_id, _) = d.k.stream_create(&acme, "backup:Target", tenant_target("gone", json!({"plaintext": true})));
+    d.k.stream_link(&acme, &own_id, &h1);
+    d.k.stream_link(&acme, &own_id, &h2);
+    let (own, gone) = (format!("{acme}/own"), format!("{acme}/gone"));
+    d.secret("s3-credentials", entries(&[(&own, "own"), (&gone, "gone")]));
+    for s in [0, 10, 20] {
+        d.at(s).await;
+    }
+    assert_eq!(d.targets().len(), 2, "{:?}", d.other_alerts());
+    // the drone is down while a target and a holder are deleted: the first round reads it
+    d.r = None;
+    d.k.stream_delete(&acme, &gone_id);
+    d.k.stream_delete(&acme, &h2);
+    d.start();
+    for s in [100, 110, 200] {
+        d.at(s).await;
+    }
+    d.r().settle().await;
+    assert_eq!(d.targets(), vec![own.clone()], "the deleted target is gone");
+    assert_eq!(d.r().config.as_ref().unwrap().target(&own).unwrap().holders.len(), 1, "the deleted holder is gone");
+}
+
+#[tokio::test]
+async fn without_the_module_the_reads_keep_nothing_for_discovery() {
+    let mut d = Dep::new(
+        &["inhouse"],
+        settings(json!({"target": [
+        {"name": "inhouse", "encrypt": false, "s3": {"endpoint": "https://s3.example.org", "bucket": "inhouse"}}]})),
+    )
+    .await;
+    for i in 0..5 {
+        d.k.put_object(&d.acme, &format!("o{i}"), None);
+        d.at(i * 10).await;
+    }
+    assert_eq!(d.targets(), vec!["inhouse".to_string()], "{:?}", d.other_alerts());
+    let acme = d.acme.clone();
+    assert!(d.shipped("inhouse", &acme) > 0);
+    assert!(d.r().drone.as_mut().unwrap().take_reads().is_empty());
 }

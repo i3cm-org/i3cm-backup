@@ -501,6 +501,12 @@ impl Target {
         if !crate::keys::valid_target(&self.name) {
             bail!("target name {:?} may use only a-z, 0-9 and -, 1 to 40 characters", self.name);
         }
+        // `<tenant id>/<name>`: a tenant target of that tenant only
+        if let Some((t, _)) = crate::keys::tenant_target(&self.name)
+            && (self.scope != ScopeKind::Tenant || self.tenant.as_deref() != Some(t))
+        {
+            bail!("target {}: a name <tenant id>/<name> is for a tenant target of that tenant only", self.name);
+        }
         match (self.scope, &self.tenant) {
             (ScopeKind::Tenant, None) => bail!("scope = \"tenant\" needs tenant"),
             (ScopeKind::Tenant, Some(t)) if !crate::keys::valid_tenant(t) => bail!("invalid tenant {t:?}"),

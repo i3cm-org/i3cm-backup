@@ -18,7 +18,10 @@ This page gives the model behind it.
 ```
 
 - **Set id:** `<UTC yyyymmddThhmmssZ>-<8 hex>`. The current set is the one with a valid descriptor
-  and head state that no other such set names as its predecessor; names alone do not decide.
+  and head state that no other such set has replaced; names alone do not decide. A set has
+  replaced the one it names as its predecessor when the predecessor's newest head state names it
+  as `successor`, when another signing key began it, or when the predecessor got no head state
+  since it began. Until then it is still being built, and the predecessor is the current one.
 - **Sealing:** every record under a key derived from the set's data key, XChaCha20-Poly1305 with a
   fresh 24-byte nonce; the set id and the record's context are authenticated, so a record cannot
   be passed off under another name or in another set. In a plain set records are framed, not

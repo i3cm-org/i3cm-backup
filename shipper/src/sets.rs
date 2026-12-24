@@ -21,30 +21,60 @@ pub async fn list(root: &dyn ObjectStore) -> Result<Vec<String>> {
     Ok(out.into_iter().collect())
 }
 
-/// Sets with a valid descriptor and a valid head state, without those a newer one of them names
-/// as predecessor: the current ones (normally one). Set names alone do not decide: a clock that
-/// went back at `new-set` must not make the old set the newest.
+/// Whether `new`, which names `old` as its predecessor, has replaced it. While a new set is built
+/// beside the old one, the old one still runs: its drone writes head states until the new one
+/// caught up, and the last names the successor. Without such a last head state the old set is
+/// replaced only when its drone cannot go on with it: another signing key began the new set (the
+/// volume was lost), or the old one got no head state since the new one began.
+fn has_replaced(new: &SetDescriptor, old: &SetDescriptor, old_heads: &layout::HeadsBody) -> bool {
+    old_heads.successor.as_deref() == Some(new.set.as_str()) || new.signing_key != old.signing_key || old_heads.at < new.created_at
+}
+
+/// Sets with a valid descriptor and a valid head state, without those another of them replaced
+/// ([`has_replaced`]) and without those still being built: the current ones (normally one). Set
+/// names alone do not decide: a clock that went back at `new-set` must not make the old set the
+/// newest.
 pub async fn current(root: std::sync::Arc<dyn ObjectStore>, trusted: &[String], now: DateTime<Utc>) -> Result<Vec<String>> {
-    let mut live = vec![];
+    let mut live: std::collections::BTreeMap<String, (SetDescriptor, layout::HeadsBody)> = Default::default();
     for set in list(&*root).await? {
         let Ok(Some(d)) = descriptor(&*root, &set, trusted).await else { continue };
         let sub = crate::store::Sub::new(root.clone(), layout::set_prefix(&set));
-        if crate::replicate::latest_heads(&sub, &set, trusted, now).await.ok().and_then(|x| x.0).is_some() {
-            live.push(d);
+        if let Some(h) = crate::replicate::latest_heads(&sub, &set, trusted, now).await.ok().and_then(|x| x.0) {
+            live.insert(d.set.clone(), (d, h.body));
         }
     }
-    let replaced: std::collections::BTreeSet<String> = live.iter().filter_map(|d| d.predecessor.clone()).collect();
-    Ok(live.into_iter().map(|d| d.set).filter(|s| !replaced.contains(s)).collect())
+    let mut out: std::collections::BTreeSet<String> = live.keys().cloned().collect();
+    for (new, _) in live.values() {
+        let Some((old, heads)) = new.predecessor.as_ref().and_then(|p| live.get(p)) else {
+            continue;
+        };
+        if has_replaced(new, old, heads) {
+            out.remove(&old.set);
+        } else {
+            tracing::info!(set = %new.set, "being built beside set {}, which still runs", old.set);
+            out.remove(&new.set);
+        }
+    }
+    Ok(out.into_iter().collect())
 }
 
-/// The set that replaced `set`: a valid set naming it as predecessor, with a valid head state.
+/// The set that replaced `set`: a valid set naming it as predecessor, with a valid head state,
+/// that is no longer being built ([`has_replaced`]).
 pub async fn successor(root: std::sync::Arc<dyn ObjectStore>, set: &str, trusted: &[String], now: DateTime<Utc>) -> Result<Option<String>> {
+    let old = descriptor(&*root, set, trusted).await.ok().flatten();
+    let sub = crate::store::Sub::new(root.clone(), layout::set_prefix(set));
+    let heads = crate::replicate::latest_heads(&sub, set, trusted, now).await?.0;
     for s in list(&*root).await? {
         if s == set {
             continue;
         }
         let Ok(Some(d)) = descriptor(&*root, &s, trusted).await else { continue };
         if d.predecessor.as_deref() != Some(set) {
+            continue;
+        }
+        if let (Some(old), Some(h)) = (&old, &heads)
+            && !has_replaced(&d, old, &h.body)
+        {
             continue;
         }
         let sub = crate::store::Sub::new(root.clone(), layout::set_prefix(&s));

@@ -619,12 +619,15 @@ async fn content_that_changes_midway_is_not_written() {
     let ch = w.chain("inhouse", &a);
     assert_eq!(ch.contents.len(), 1);
     assert!(ch.complete_seq() < ch.shipped_seq);
-    w.k.faults().differ_from_range.clear();
+    // a redaction of attributes leaves the content as it was: still missing
     w.k.redact(&a, &o, None);
     w.round(later(120)).await;
     let ch = w.chain("inhouse", &a);
-    assert!(ch.contents.is_empty() && ch.complete_seq() == ch.shipped_seq, "waived after the redaction");
-    assert_eq!(ch.redacted, 1);
+    assert!(ch.contents.len() == 1 && ch.redacted == 1 && ch.complete_seq() < ch.shipped_seq);
+    w.k.purge_object(&a, &o);
+    w.round(later(180)).await;
+    let ch = w.chain("inhouse", &a);
+    assert!(ch.contents.is_empty() && ch.complete_seq() == ch.shipped_seq, "waived after the purge");
 }
 
 #[tokio::test]
@@ -909,7 +912,7 @@ async fn failing_target_does_not_move_the_position() {
 }
 
 #[tokio::test]
-async fn lost_state_and_links_rebuild_pending_contents() {
+async fn a_lost_state_rebuilds_pending_contents() {
     let mut w = World::new(&["inhouse"], true, |_| {}).await;
     let a = w.k.add_tenant("acme");
     let (o, _) = w.k.put_object(&a, "x", Some(bytes(100, 1)));
@@ -920,7 +923,6 @@ async fn lost_state_and_links_rebuild_pending_contents() {
     w.drone = None;
     let h = keys::target_hash("inhouse");
     std::fs::remove_file(w.dir.path().join("state").join(format!("t-{h}.json"))).unwrap();
-    let _ = std::fs::remove_file(w.dir.path().join("state").join(format!("links-{h}.ndjson")));
     w.k.faults().missing.clear();
     w.start();
     let r = w.round(later(120)).await;
@@ -1394,6 +1396,11 @@ async fn sealed_snapshot_set_is_at_rest_for_the_dead_mans_switch() {
         w.round(base + Duration::seconds(i)).await;
     }
     assert!(w.shipper("inhouse").cur.as_ref().unwrap().st.sealed);
+    w.round(base + Duration::seconds(10)).await;
+    assert!(
+        w.drone.as_ref().unwrap().last_tenants.is_none(),
+        "a round that asks nothing leaves no list of an earlier one"
+    );
     let (mut rp, _) = replicator(&w, "inhouse", Arc::new(MemStore::new(true)), 0);
     let rep = rp.round(base + Duration::days(3)).await.unwrap();
     assert!(rep.errors.is_empty(), "{rep:?}");
@@ -2363,23 +2370,17 @@ async fn verify_export_finds_what_the_restore_would_refuse() {
 }
 
 #[tokio::test]
-async fn a_redaction_with_a_download_link_is_fetched_through_it() {
-    for links in [false, true] {
-        let mut w = World::new(&["inhouse"], false, |_| {}).await;
-        *w.k.redaction_links.lock().unwrap() = links;
-        let a = w.k.add_tenant("acme");
-        let (o, _) = w.k.put_object(&a, "x", Some(bytes(100, 1)));
-        w.round(later(60)).await;
-        let red = w.k.redact(&a, &o, Some(bytes(50, 9)));
-        let txn = w.k.tenant(&a).txns[(red - 1) as usize].id;
-        w.round(later(120)).await;
-        let ch = w.chain("inhouse", &a);
-        assert!(ch.contents.is_empty() && ch.complete_seq() == ch.shipped_seq, "{:?}", ch.contents);
-        let asked = w.k.counters().asked.clone();
-        let last = asked.last().unwrap().clone();
-        // with the link the redaction's own address; without it the last link of the object
-        assert_eq!(last, (o.clone(), Some(if links { txn } else { 1001 })), "links {links}: {asked:?}");
-    }
+async fn a_replacement_is_fetched_through_the_link_of_its_redaction() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (o, _) = w.k.put_object(&a, "x", Some(bytes(100, 1)));
+    w.round(later(60)).await;
+    let red = w.k.redact(&a, &o, Some(bytes(50, 9)));
+    let txn = w.k.tenant(&a).txns[(red - 1) as usize].id;
+    w.round(later(120)).await;
+    let ch = w.chain("inhouse", &a);
+    assert!(ch.contents.is_empty() && ch.complete_seq() == ch.shipped_seq, "{:?}", ch.contents);
+    assert_eq!(w.k.counters().asked.last().unwrap().clone(), (o.clone(), Some(txn)));
 }
 
 /// Mode bits of every entry under a directory, the directory included.
@@ -2689,4 +2690,249 @@ async fn problems_are_counted_and_a_few_kept() {
     let c = &rep.chains[0];
     assert!(!rep.ok);
     assert_eq!((c.problem_count, c.problems.len()), (25, fetch::EXAMPLES), "{c:?}");
+}
+
+/// A redaction of attributes leaves the content in the kernel: the backup must hold it, also when
+/// both are read at once (a first run, every new set).
+#[tokio::test]
+async fn a_redaction_without_new_content_does_not_waive_the_content() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (o, _) = w.k.put_object(&a, "secret title", Some(bytes(100, 1)));
+    w.k.redact(&a, &o, None);
+    w.round(later(60)).await;
+    let ch = w.chain("inhouse", &a);
+    assert!(ch.contents.is_empty() && ch.waived.is_empty() && ch.redacted == 1);
+    assert_eq!(w.blob_keys("inhouse").len(), 1, "the content is on the target");
+    // the same in a new set
+    let old = w.shipper("inhouse").state.set().unwrap().to_string();
+    w.cfg.targets[0].policy.set.generation = 1;
+    w.start();
+    for i in 0..4 {
+        w.round(later(120 + i * 60)).await;
+    }
+    assert_ne!(w.shipper("inhouse").state.set().unwrap(), old);
+    let out = tempfile::tempdir().unwrap();
+    let rep = fetch::run(w.store("inhouse"), &request(&w, "inhouse", out.path())).await.unwrap();
+    assert!(rep.ok && rep.chains[0].complete, "{rep:?}");
+    assert_eq!(contents_lines(out.path()).iter().map(|c| c.state.as_str()).collect::<Vec<_>>(), vec!["present"]);
+}
+
+/// The manifest of a content is stored but its confirmation is lost: the next segment follows it.
+#[tokio::test]
+async fn an_unconfirmed_late_manifest_does_not_fork_the_chain() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", Some(bytes(100, 1)));
+    *w.store("inhouse").fail_heads_matching.lock().unwrap() = Some(("-00000001.json".into(), 1));
+    w.round(later(60)).await;
+    assert!(w.has_alert("inhouse", "backup.ship_error"), "{:?}", w.alerts("inhouse"));
+    assert_eq!(w.manifests("inhouse").len(), 2, "the late manifest is on the target");
+    w.k.put_object(&a, "y", Some(bytes(100, 2)));
+    for i in 0..3 {
+        w.round(later(120 + i * 60)).await;
+    }
+    assert!(w.alerts("inhouse").is_empty(), "{:?}", w.alerts("inhouse"));
+    assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0));
+    let out = tempfile::tempdir().unwrap();
+    let rep = fetch::run(w.store("inhouse"), &request(&w, "inhouse", out.path())).await.unwrap();
+    assert!(rep.ok && rep.chains[0].complete, "{rep:?}");
+}
+
+/// While a new set is built, the old one is the current one: `fetch` reads it, and it cannot be
+/// retired, not even without the drone's state.
+#[tokio::test]
+async fn a_set_being_built_does_not_replace_the_running_one() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (o, _) = w.k.put_object(&a, "x", Some(bytes(100, 1)));
+    w.round(later(60)).await;
+    let old = w.shipper("inhouse").state.set().unwrap().to_string();
+    // the content does not come again: the new set cannot catch up
+    w.k.faults().missing.insert(o);
+    w.cfg.targets[0].policy.set.generation = 1;
+    w.start();
+    let trusted = vec![crypto::SigningKey::read(&w.cfg.signing_key_file).unwrap().public_hex()];
+    for i in 0..3 {
+        w.round(later(120 + i * 60)).await;
+        assert!(w.shipper("inhouse").next.is_some());
+        let current = fetch::newest_set(w.store("inhouse"), &trusted, later(400)).await.unwrap();
+        assert_eq!(current.as_deref(), Some(old.as_str()), "round {i}");
+    }
+    let none = state::TargetState::default();
+    let r = i3cm_shipper::sets::retire_replaced(w.store("inhouse"), &old, &trusted, &none, later(400)).await;
+    assert!(r.is_err(), "{r:?}");
+    // the new one caught up: it is the current one
+    w.k.faults().missing.clear();
+    for i in 0..3 {
+        w.round(later(500 + i * 60)).await;
+    }
+    let new = w.shipper("inhouse").state.set().unwrap().to_string();
+    assert_ne!(new, old);
+    let current = fetch::newest_set(w.store("inhouse"), &trusted, later(900)).await.unwrap();
+    assert_eq!(current.as_deref(), Some(new.as_str()));
+}
+
+/// A waiver names bytes, not objects: another object with the same bytes keeps its content.
+#[tokio::test]
+async fn a_waiver_read_back_leaves_the_same_bytes_of_another_object_pending() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (one, _) = w.k.put_object(&a, "one", Some(bytes(100, 1)));
+    let (two, _) = w.k.put_object(&a, "two", Some(bytes(100, 1)));
+    w.k.faults().missing.insert(one.clone());
+    w.k.faults().missing.insert(two);
+    w.round(later(60)).await;
+    let state = w.dir.path().join("state").join(format!("t-{}.json", keys::target_hash("inhouse")));
+    let before = std::fs::read(&state).unwrap();
+    w.k.purge_object(&a, &one);
+    w.round(later(120)).await;
+    // a crash before the state was saved
+    w.drone = None;
+    std::fs::write(&state, before).unwrap();
+    w.k.faults().missing.clear();
+    w.start();
+    w.round(later(180)).await;
+    w.round(later(240)).await;
+    assert_eq!(w.blob_keys("inhouse").len(), 1, "{:?}", w.chain("inhouse", &a));
+}
+
+#[tokio::test]
+async fn a_tenant_without_a_chain_in_the_head_state_is_named_by_fetch() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let b = w.k.add_tenant("beta");
+    w.k.put_object(&a, "x", None);
+    w.k.put_object(&b, "y", None);
+    w.round(later(60)).await;
+    // the tenant list stays, a head state without beta's chain follows (the kernel is away)
+    let live = w.shipper("inhouse").cur.as_mut().unwrap();
+    live.st.chains.remove(&b);
+    live.st.written = true;
+    w.k.faults().down = true;
+    assert!(w.round(later(120)).await[0].heads);
+    let out = tempfile::tempdir().unwrap();
+    let mut r = request(&w, "inhouse", out.path());
+    r.phase = fetch::Phase::Rows;
+    let rep = fetch::run(w.store("inhouse"), &r).await.unwrap();
+    assert!(rep.left_out.iter().any(|l| l.tenant == b && !l.named), "{rep:?}");
+    assert!(!rep.left_out.iter().any(|l| l.tenant == a));
+}
+
+/// A record whose retention cannot be read is reported and seen again within a day.
+#[tokio::test]
+async fn a_failed_look_at_the_retention_is_an_alert() {
+    let mut w = World::new(&["inhouse"], false, |c| c.targets[0].policy.lock.days = 8).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    let base = later(60);
+    w.round(base).await;
+    *w.store("inhouse").fail_heads_matching.lock().unwrap() = Some(("/s/".into(), 1));
+    w.round(base + Duration::days(5)).await;
+    assert!(w.has_alert("inhouse", "backup.retention_error"), "{:?}", w.alerts("inhouse"));
+    w.round(base + Duration::days(6) + Duration::minutes(1)).await;
+    assert!(!w.has_alert("inhouse", "backup.retention_error"), "{:?}", w.alerts("inhouse"));
+    for (k, until) in w.store("inhouse").retention() {
+        if k.contains("/s/") {
+            assert!(until.unwrap() > base + Duration::days(13), "{k}");
+        }
+    }
+}
+
+/// A late manifest is stored but not confirmed while the chain has collected entries, and the
+/// tenant is not in the next list: the segment is written after a look at the target.
+#[tokio::test]
+async fn collected_entries_follow_an_unconfirmed_late_manifest() {
+    let mut w = World::new(&["inhouse"], true, |c| {
+        c.targets[0].policy.flush.on = Some(config::FlushOn::Time);
+        c.targets[0].policy.flush.max_age = Some(std::time::Duration::from_secs(1800));
+    })
+    .await;
+    let a = w.k.add_tenant("acme");
+    let b = w.k.add_tenant("beta");
+    let (o, _) = w.k.put_object(&a, "x", Some(bytes(100, 1)));
+    w.k.put_object(&b, "b", None);
+    w.k.faults().missing.insert(o);
+    let base = later(60);
+    w.round(base).await;
+    w.round(base + Duration::hours(2)).await;
+    assert_eq!(w.chain("inhouse", &a).contents.len(), 1, "shipped, its content is missing");
+    // new entries wait for the flush while the content comes late
+    w.k.faults().missing.clear();
+    w.k.set_clock(Some(base + Duration::hours(3)));
+    w.k.put_object(&a, "y", None);
+    w.k.set_clock(None);
+    *w.store("inhouse").fail_heads_matching.lock().unwrap() = Some(("-00000001.json".into(), 1));
+    w.round(base + Duration::hours(3) + Duration::minutes(1)).await;
+    assert!(w.has_alert("inhouse", "backup.ship_error"), "{:?}", w.alerts("inhouse"));
+    assert!(w.chain("inhouse", &a).shipped_seq < w.k.seq(&a), "y is collected, not written");
+    w.k.set_scope(&a, false);
+    w.round(base + Duration::hours(4)).await;
+    w.k.set_scope(&a, true);
+    w.k.put_object(&a, "z", None);
+    w.round(base + Duration::hours(6)).await;
+    w.round(base + Duration::hours(8)).await;
+    assert!(w.alerts("inhouse").is_empty(), "{:?}", w.alerts("inhouse"));
+    assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0));
+}
+
+/// The state is lost while a new set is built: both sets go on, and the switch still happens.
+#[tokio::test]
+async fn a_state_lost_during_the_overlap_keeps_both_sets() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    let (o, _) = w.k.put_object(&a, "x", Some(bytes(100, 1)));
+    w.round(later(60)).await;
+    let old = w.shipper("inhouse").state.set().unwrap().to_string();
+    w.k.faults().missing.insert(o);
+    w.cfg.targets[0].policy.set.generation = 1;
+    w.start();
+    w.round(later(120)).await;
+    w.round(later(180)).await;
+    let new = w.shipper("inhouse").next.as_ref().unwrap().st.set.clone();
+    w.drone = None;
+    std::fs::remove_file(w.dir.path().join("state").join(format!("t-{}.json", keys::target_hash("inhouse")))).unwrap();
+    w.start();
+    w.round(later(240)).await;
+    let s = w.shipper("inhouse");
+    assert_eq!(s.cur.as_ref().unwrap().st.set, old);
+    assert_eq!(s.next.as_ref().unwrap().st.set, new);
+    let trusted = vec![crypto::SigningKey::read(&w.cfg.signing_key_file).unwrap().public_hex()];
+    assert_eq!(fetch::newest_set(w.store("inhouse"), &trusted, later(400)).await.unwrap(), Some(old.clone()));
+    w.k.faults().missing.clear();
+    for i in 0..3 {
+        w.round(later(500 + i * 60)).await;
+    }
+    assert_eq!(w.shipper("inhouse").state.set().unwrap(), new);
+    assert_eq!(fetch::newest_set(w.store("inhouse"), &trusted, later(900)).await.unwrap(), Some(new));
+    assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0));
+}
+
+/// A failure on an early page of the pass counts to its end and brings the next one forward.
+#[tokio::test]
+async fn a_retention_failure_on_an_early_page_is_not_forgotten() {
+    let mut w = World::new(&["inhouse"], false, |c| c.targets[0].policy.lock.days = 8).await;
+    let a = w.k.add_tenant("acme");
+    for i in 0..1100u32 {
+        w.k.put_object(&a, "x", Some(i.to_be_bytes().to_vec()));
+    }
+    let base = later(60);
+    w.round(base).await;
+    w.round(base + Duration::minutes(1)).await;
+    assert_eq!(w.blob_keys("inhouse").len(), 1100);
+    let t = base + Duration::days(5);
+    *w.store("inhouse").fail_heads_matching.lock().unwrap() = Some(("/b/".into(), 1));
+    for i in 0..4 {
+        w.round(t + Duration::minutes(i)).await;
+    }
+    assert!(w.has_alert("inhouse", "backup.retention_error"), "{:?}", w.alerts("inhouse"));
+    for i in 0..4 {
+        w.round(t + Duration::days(1) + Duration::minutes(10 + i)).await;
+    }
+    assert!(!w.has_alert("inhouse", "backup.retention_error"), "{:?}", w.alerts("inhouse"));
+    for (k, until) in w.store("inhouse").retention() {
+        if k.contains("/b/") {
+            assert!(until.unwrap() > base + Duration::days(12), "{k}");
+        }
+    }
 }

@@ -21,4 +21,5 @@ pub mod source;
 pub mod state;
 pub mod store;
 pub mod tasks;
+pub mod tenant_targets;
 pub mod tls;
