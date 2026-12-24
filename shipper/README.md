@@ -126,6 +126,10 @@ keeps its state when its store is changed by hand.
 | of its own drone name, signed with another key (empty volume) | begins a new set naming the old one as predecessor; never writes to the old one |
 | of another drone name | writes nothing and raises `backup.target_foreign` |
 
+While the descriptor of the predecessor cannot be read after a lost state, the drone writes nothing
+to this target and raises `backup.ship_error` each round: it cannot tell yet whether the old set
+still runs.
+
 **A new set** begins on `new-set --target T [--force]`, when `policy.set.generation` is raised,
 when the set reaches `policy.set.max_age`, and, with `policy.set.on_rewind = "new-set"`, when a
 chain was rewound. It is built beside the running one from `seq` 1 of every tenant (overlap).
@@ -473,7 +477,7 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 | `backup.fork` | the target holds manifests the state does not follow |
 | `backup.retention_error` | the retention could not be renewed |
 | `backup.snapshot_complete` | (info) a snapshot set is sealed |
-| `backup.snapshot_incomplete` | (alarm) a snapshot set is sealed, but the named tenants do not reach the snapshot point: a rewound or purged tenant, or rows that cannot be read |
+| `backup.snapshot_incomplete` | (alarm) a snapshot set is sealed, but the named tenants do not reach the snapshot point: a rewound or purged tenant, or rows that cannot be read. It stands as long as the set; a one-shot command exits 1 |
 | `backup.config_invalid` | (drone) the configuration or a secret cannot be read or is not allowed; the one in effect stays. Also while a `/data/config.toml` lies on the volume |
 | `backup.paused` (level `alarm`) | (drone) `paused` is set in the drone's `base:DroneConfig` (kernel 0.13): the drone rests, nothing is backed up |
 | `backup.target_not_ready` | (drone) a target has no matching keys in `s3-credentials`; the other targets run |

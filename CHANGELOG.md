@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.4 — 2026-12-24
+
+Checked against kernel 0.12.8 (the oldest supported) and 0.13.0-alpha.1.
 
 ### Shipper
 
@@ -9,7 +11,7 @@
 - A new set takes over only when it could read every row the old one could; `new-set --force` lets
   one being built take over as it is.
 - A line of the kernel that begins like the head of an entry in a segment is refused.
-- `replicate` no longer reports two running sets while a drone builds a new set beside the old one
+- `replicate` no longer raises `backup.set_invalid` for two running sets while a drone builds a new set beside the old one
   (sets begun by this version on).
 - `fetch` no longer calls a content waived that still waits for another object with the same bytes.
 - After a crash at the start of a new set the old one gets its head state at once, so it stays the
