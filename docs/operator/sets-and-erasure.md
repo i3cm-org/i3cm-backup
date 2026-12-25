@@ -39,8 +39,9 @@ nobody can delete a set earlier, so erased data stay in it until the lock ends.
 **Redaction** (overwriting named attributes of an object in place)
 reaches the backup as a new change with a new number and a new entry that names what was
 redacted; old entries are not rewritten. The old values stay in existing sets until a new set is
-started and the old one is retired. A redaction does not start a new set by itself; `status` counts
-redactions and purges per set, so that the operator can decide.
+started and the old one is retired. A redaction does not start a new set by itself. With the module
+`backup`, the drone's records of runs count redactions and purges per tenant since the set began, so that
+the operator can decide.
 
 ## Retention and new sets
 

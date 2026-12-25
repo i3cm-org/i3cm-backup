@@ -55,8 +55,7 @@ In short:
 - Without `--tenant` it restores every tenant of the directory. A tenant whose id or name the
   instance holds is refused (`restore.tenant_exists`), the others go on; `--as` restores under a new
   name and id.
-- Exit codes: 0 restored; 1 a tenant failed, also when the instance holds it already (a later kernel
-  may exit 3 when that is the only kind of failure); 8 restored, but contents were missing and are
+- Exit codes: 0 restored; 1 a tenant failed, also when the instance holds it already; 8 restored, but contents were missing and are
   lost (they answer `content.lost`); 9 the `--report` file could not be written. Run
   `i3cm-shipper verify-export --complete DIR` before it: exit 8 then means contents waived in the
   backup.
@@ -67,7 +66,8 @@ In short:
 - **Two phases:** `--phase rows` makes the tenant usable, contents answer `503
   content.not_restored` until `--phase contents --complete` has brought them.
 - **Tokens.** Under the same id they work as before, also one revoked after the last backed-up
-  state: revoke it once more. With `--as`, `--until` or `--revoke-credentials` all tokens and open
+  state: revoke it once more. With `--as`, `--until` or `--revoke-credentials`, and when the
+  directory ends before the backup did (`fetch --until`, `--until-time`), all tokens and open
   invitations of the tenant are revoked. Tokens of backup readers are always revoked.
 - Generators, credentials for third-party systems, module packages and the instance's own secrets are not
   in the backup and are set up again.
