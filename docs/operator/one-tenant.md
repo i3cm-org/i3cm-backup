@@ -138,14 +138,14 @@ done
 
 Each round prints a line and reads up to 10,000 rows per tenant, so a large tenant takes many. The loop may
 be interrupted and started again. **It does not end by itself when something is missing.** If the lines show
-no `segments` and no `contents` over many rounds, stop it and look at
+errors, or a `pending` that stands still over many rounds, stop it and look at
 
 ```sh
 i3cm-shipper status --config backup.toml | jq '.state.alerts, .state.cur.chains'
 ```
 
-No chains at all: the kernel was not reached or lists no tenant; check `URL` and step 2. A `pending` above 0 that
-does not change: the kernel does not hand out that many contents.
+No chains at all: the kernel was not reached or lists no tenant; `once` says which and ends with exit 1. Check
+`URL` and step 2. A `pending` above 0 that does not change: the kernel does not hand out that many contents.
 
 Sealed does not yet mean complete. This compares the backup with the list of step 2:
 

@@ -1707,6 +1707,9 @@ pub struct RoundReport {
     pub behind: bool,
     /// Transactions were read in this round.
     pub read: bool,
+    /// Contents that wait after this round, over all tenants: not asked for yet, or not handed
+    /// out by the kernel. No error by itself; a number that stands still is a reason to look.
+    pub pending: usize,
     pub errors: Vec<String>,
 }
 
@@ -2185,6 +2188,16 @@ impl Shipper {
             }
             // a snapshot drone fixes its point in the first round: every tenant up to its seq now
             if env.snapshot && live.st.snapshot.is_none() {
+                // a snapshot of nothing would be sealed at once and look like a finished backup
+                if mine.is_empty() {
+                    live.event(
+                        "",
+                        "backup.ship_error",
+                        "warn",
+                        "the kernel lists no tenant for this target: no snapshot is begun; check the BackupScope of the token's account and the target's tenants".into(),
+                    );
+                    continue;
+                }
                 live.st.snapshot = Some(mine.iter().map(|t| (t.id.clone(), t.seq)).collect());
                 live.heads_due = true;
             }
@@ -2429,6 +2442,7 @@ impl Shipper {
             // behind counts only with something written: a target that refuses writes is not caught up by reading faster
             rep.behind |= live.behind && live.segments > 0;
             rep.read |= live.read_any;
+            rep.pending += live.st.chains.values().map(|c| c.contents.len()).sum::<usize>();
             live.read_any = false;
             live.segments = 0;
             live.contents = 0;
@@ -2630,10 +2644,18 @@ impl Shipper {
         let store = Sub::new(self.root.clone(), layout::set_prefix(set));
         let trusted = vec![self.env.signer.public_hex()];
         let keys = store.list("heads/", None).await?;
-        let Some(first) = keys.first() else { return Ok(None) };
-        let bytes = store.get(first).await?.context("heads listed but not found")?;
-        let body: HeadsBody = serde_json::from_slice(&Signed::open(&bytes, KIND_HEADS, &trusted)?)?;
-        let Some(snap) = body.snapshot else { return Ok(None) };
+        // the point stands from the first round that read the tenant list; head states before it
+        // (the kernel away, no tenant in the scope yet) carry none
+        let mut found = None;
+        for key in &keys {
+            let bytes = store.get(key).await?.context("heads listed but not found")?;
+            let mut body: HeadsBody = serde_json::from_slice(&Signed::open(&bytes, KIND_HEADS, &trusted)?)?;
+            if let Some(snap) = body.snapshot.take() {
+                found = Some((body, snap));
+                break;
+            }
+        }
+        let Some((body, snap)) = found else { return Ok(None) };
         let (latest, _) = crate::replicate::latest_heads(&store, set, &trusted, now).await?;
         let sealed = latest.is_some_and(|h| h.body.sealed);
         // pseudonyms back to tenants: the tenant list of the set names them
@@ -2824,6 +2846,9 @@ pub struct Drone {
     pub part_size: u64,
     /// Since when the kernel cannot be reached.
     pub unreachable_since: Option<DateTime<Utc>>,
+    /// Why the last round did not get the tenant list. The alert for it may come later (an
+    /// unreachable kernel) or never (no token yet).
+    pub unread: Option<String>,
     /// The tenant list of the last round, when it could be read.
     pub last_tenants: Option<Vec<Tenant>>,
 }
@@ -2847,6 +2872,7 @@ impl Drone {
             downloads: cfg.downloads,
             part_size: cfg.part_size,
             unreachable_since: None,
+            unread: None,
             last_tenants: None,
         })
     }
@@ -2859,6 +2885,7 @@ impl Drone {
     pub async fn round(&mut self, now: DateTime<Utc>) -> Result<Vec<RoundReport>> {
         // the list of an earlier round is no measure of the streams any more
         self.last_tenants = None;
+        self.unread = None;
         // a sealed snapshot neither writes nor asks the kernel anything
         if !self.shippers.is_empty() && self.shippers.iter().all(|s| s.cur.as_ref().is_some_and(|l| l.st.sealed)) {
             let mut out = vec![];
@@ -2895,6 +2922,7 @@ impl Drone {
                     }
                     e => Some(("backup.ship_error", "warn", format!("tenant list: {e}"))),
                 };
+                self.unread = Some(e.to_string());
                 let denied = matches!(e, SourceError::Denied(_));
                 let mut out = vec![];
                 for s in &mut self.shippers {

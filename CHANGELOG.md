@@ -8,6 +8,12 @@
   that cannot be deleted; the retention of the records of runs takes every object a refusal names
   out of its order at once; the holders of a deleted tenant target stay known, for kernels that
   will restore deleted objects.
+- `once` ends with exit 1 and says why when the kernel's tenant list could not be read; its line per
+  target counts the contents that still wait (`pending`).
+- A snapshot is not begun while the kernel lists no tenant (an account without a `BackupScope`);
+  before, an empty set was sealed at once and looked finished.
+- A snapshot whose local state is lost finds its point again also when the first head states of the
+  set carry none.
 
 ### Documentation
 

@@ -72,7 +72,9 @@ struct Kernel {
 enum Cmd {
     /// Ship continuously to every target of the configuration (the default command).
     Run(RunArgs),
-    /// One round over every target, then exit (non-zero if a target had errors).
+    /// One round over every target, then exit (non-zero if a target had errors or the kernel's
+    /// tenant list could not be read). Prints a line per target; `pending` counts the contents
+    /// that still wait.
     Once {
         #[arg(long, env = "I3CM_SHIPPER_CONFIG")]
         config: PathBuf,
@@ -456,7 +458,11 @@ async fn main() -> Result<()> {
             let mut d = drone(&cfg, &kernel)?;
             match d.round(now).await {
                 Ok(reps) => {
-                    if print_reports(&reps) {
+                    let failed = print_reports(&reps);
+                    if let Some(why) = &d.unread {
+                        eprintln!("the kernel's tenant list could not be read, nothing was backed up: {why}");
+                    }
+                    if failed || d.unread.is_some() {
                         std::process::exit(1);
                     }
                 }

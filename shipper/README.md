@@ -269,7 +269,9 @@ When the kernel refuses the token in use (`auth.invalid_token`, `auth.revoked_to
 `auth.expired_token`) and there is no previous one, the drone reads the file after 1, 2, 4 and
 8 s, then every 15 s, and goes on with a new token; after 120 s without one it ends with **exit
 4**. Another `auth.*` id refuses the account: **exit 3** at once. What was written is kept
-either way. `once` ends at the first refusal with the same codes.
+either way. `once` ends at the first refusal with the same codes. It ends with exit 1 when a
+target had errors or the tenant list could not be read, for example because the kernel does not
+answer. Its line per target has `pending`, the contents that still wait; that alone is no error.
 
 **CA.** `ca_file` (PEM) adds certificates to the system's roots (`SSL_CERT_FILE` or the system's
 store) for the targets and the webhook; an empty file adds none; anything but certificates is

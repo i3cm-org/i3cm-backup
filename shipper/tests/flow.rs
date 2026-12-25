@@ -1552,6 +1552,51 @@ async fn snapshot_is_not_sealed_while_contents_wait_for_their_manifest() {
 }
 
 #[tokio::test]
+async fn snapshot_of_no_tenant_is_not_begun() {
+    let mut w = World::new(&["inhouse"], false, |c| c.mode = config::Mode::Snapshot).await;
+    // an account without a scope: the list is empty
+    for i in 0..2 {
+        let r = w.round(later(60 + i * 60)).await;
+        assert!(r[0].errors.iter().any(|e| e.contains("BackupScope")), "{:?}", r[0].errors);
+        let st = &w.shipper("inhouse").cur.as_ref().unwrap().st;
+        assert!(st.snapshot.is_none() && !st.sealed);
+    }
+    // with the scope set the same set takes its point
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    let point = w.k.seq(&a);
+    w.k.faults().refuse = Some((403, "backup.right_required".into()));
+    w.k.faults().refuse_changes = 2;
+    w.round(later(180)).await;
+    assert!(w.shipper("inhouse").cur.as_ref().unwrap().st.snapshot.is_some());
+    // the state is lost: the point is found, though the first head states carry none
+    w.k.put_object(&a, "after the point", None);
+    w.drone = None;
+    std::fs::remove_file(w.dir.path().join("state").join(format!("t-{}.json", keys::target_hash("inhouse")))).unwrap();
+    w.start();
+    for i in 0..3 {
+        w.round(later(240 + i * 60)).await;
+    }
+    let st = &w.shipper("inhouse").cur.as_ref().unwrap().st;
+    assert!(st.sealed);
+    assert_eq!((st.snapshot.as_ref().unwrap()[&a], st.chains[&a].shipped_seq), (point, point));
+}
+
+#[tokio::test]
+async fn a_round_says_when_the_tenant_list_was_not_read() {
+    let mut w = World::new(&["inhouse"], false, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    w.k.faults().down = true;
+    let r = w.round(later(60)).await;
+    // no alert yet, yet nothing was backed up
+    assert!(r[0].errors.is_empty() && w.d().unread.is_some());
+    w.k.faults().down = false;
+    w.round(later(120)).await;
+    assert!(w.d().unread.is_none());
+}
+
+#[tokio::test]
 async fn snapshot_with_a_tenant_purged_before_it_was_read_seals() {
     let mut w = World::new(&["inhouse"], false, |c| c.mode = config::Mode::Snapshot).await;
     let a = w.k.add_tenant("acme");
