@@ -7,6 +7,12 @@
 - The exit codes of `i3cm-server restore`: a tenant that exists already is exit 1 with every kernel
   so far, not 3 from kernel 0.12.10 on.
 
+### Tests
+
+- Checked against kernel 0.13.0-alpha.2: a deletion there also writes the row of the type table,
+  which the drone already takes; unit tests cover it.
+- The bench has a case with a kernel upgrade in the middle of a set (`BENCH_UPGRADE_FROM`).
+
 ## 0.1.0-alpha.4 — 2026-12-24
 
 Checked against kernel 0.12.8 (the oldest supported) and 0.13.0-alpha.1.

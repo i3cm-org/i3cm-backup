@@ -50,9 +50,10 @@ const DETAIL_MAX: usize = 300;
 /// The most record ids the drone remembers as its own (see [`note_run`]).
 const KNOWN_MAX: usize = 50_000;
 
-/// Ids of records of runs this process wrote or deleted. A deletion is written by the kernel as
-/// rows of `object_change` and `object_state` only, which do not say the object was a record:
-/// the ids the drone deleted itself tell.
+/// Ids of records of runs this process wrote or deleted. Kernels before 0.13.0-alpha.2 write a
+/// deletion as rows of `object_change` and `object_state` only, which do not say the object was a
+/// record: the ids the drone deleted itself tell. Later ones also write the row of the type table,
+/// with `deletedAt`.
 fn known() -> &'static std::sync::Mutex<(std::collections::VecDeque<String>, BTreeSet<String>)> {
     static K: std::sync::OnceLock<std::sync::Mutex<(std::collections::VecDeque<String>, BTreeSet<String>)>> = std::sync::OnceLock::new();
     K.get_or_init(Default::default)
@@ -724,7 +725,7 @@ mod tests {
 
     #[test]
     fn deletions_of_own_records_beget_no_record() {
-        // as the kernel writes a delete: object_change and object_state only
+        // as kernels before 0.13.0-alpha.2 write a delete: object_change and object_state only
         let id = "d0d0d0d0-run";
         let del = vec![
             r#"{"seq":48,"txn":{"id":70,"seq":48}}"#.to_string(),
@@ -735,6 +736,12 @@ mod tests {
         assert!(!only_run_records(&del), "an object the drone does not know as a record");
         note_run(id);
         assert!(only_run_records(&del));
+        // later ones mark the row of the type table too: enough to tell for an unknown id
+        let mut marked: Vec<String> = del.iter().map(|l| l.replace(id, "e0e0e0e0-run")).collect();
+        assert!(!only_run_records(&marked));
+        marked.push(r#"{"seq":48,"table":"t_backup_run","op":"closed","row":{"objectId": "e0e0e0e0-run", "validFrom": 65}}"#.into());
+        marked.push(r#"{"seq":48,"table":"t_backup_run","op":"opened","row":{"objectId": "e0e0e0e0-run", "deletedAt": "2026-12-25T07:18:58Z"}}"#.into());
+        assert!(only_run_records(&marked));
     }
 
     #[test]

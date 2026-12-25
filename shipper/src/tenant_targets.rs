@@ -20,8 +20,9 @@
 //! * **Rows** as the kernel writes them: the type tables `t_backup_target` and `t_backup_holder`
 //!   (one row per version, columns named after the attributes), the reference table
 //!   `r_backup_target_holders` (`aId` the target, `bId` the holder), and `object_state` with
-//!   `deletedAt` for a deletion (a deletion on kernel 0.12.8 writes `object_change` and
-//!   `object_state` only, without the type: the ids found tell). Rows of one transaction are
+//!   `deletedAt` for a deletion (kernels before 0.13.0-alpha.2 write a deletion as `object_change`
+//!   and `object_state` only, without the type: the ids found tell; later ones also write the row
+//!   of the type table with `deletedAt`). Rows of one transaction are
 //!   evaluated together: closed rows first, then opened ones, then deletions.
 
 use crate::config::{ScopeKind, Target};
@@ -819,8 +820,16 @@ mod tests {
         apply(&mut f, 3, &[line(3, LINK_TABLE, "closed", json!({"id": "l", "validFrom": 9}))]);
         assert!(f.recipients("a").is_empty());
         // a deletion on 0.12.8: object_change and object_state only
+        let mut marked = f.clone();
         apply(&mut f, 4, &deletion(4, "a"));
         assert!(f.targets.is_empty());
+        // from 0.13.0-alpha.2 on also the row of the type table, with `deletedAt`
+        let mut row = target("a", 4, "x");
+        row["row"]["deletedAt"] = json!("2026-12-25T07:18:58Z");
+        let mut lines = vec![line(4, TARGET_TABLE, "closed", json!({"objectId": "a", "validFrom": 10})), row];
+        lines.extend(deletion(4, "a"));
+        apply(&mut marked, 4, &lines);
+        assert!(marked.targets.is_empty() && marked.extra.is_empty());
     }
 
     #[test]

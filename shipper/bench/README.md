@@ -44,6 +44,7 @@ leaves that out.
 | `BENCH_DRONE` | `1` | `0` leaves out the case with the drone image |
 | `BENCH_MODULE` | `1` | `0` leaves out the case with the module `backup` (needs node 22.18 or later for `module/check.sh`) |
 | `BENCH_DRONE_IMAGE` | (built) | the drone image to run; otherwise `shipper/Dockerfile` is built as `i3cm-shipper-bench/drone:local` (cached by Docker, kept like the kernel image) |
+| `BENCH_UPGRADE_FROM` | unset | an earlier kernel image, e.g. `ghcr.io/i3cm-org/i3cm-kernel:v0.12.10`: runs the case with an upgrade within a set (needs a kernel from 0.13.0-alpha.2 under test) |
 | `BENCH_SWEEP_HOURS` | `6` | at its start a run removes what runs of this bench that began longer ago left behind (killed with SIGKILL, host gone down); `0` removes nothing |
 | `BENCH_KEEP` | unset | `1` keeps containers, volumes and the work directory |
 | `BENCH_WORK` | `$TMPDIR` | parent of the work directory (keys, state, exports) |
@@ -171,8 +172,8 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
     true`; `attr=at&from=…&desc=true` paged with `after`; `DELETE …?dry_run=true` by the operator
     and by `backup:owner`), and a detach of `tasks:Task` by `backup:owner` (no `delete`) is tried
     as a dry run. Keys for the second target end its task; records older than the retention go,
-    a full one stays. The rows of a deletion are checked (only `object_change` and `object_state`,
-    of records the drone knows), and over three passes of the retention no record that is not
+    a full one stays. The rows of a deletion are checked (only `object_change`, `object_state` and,
+    from kernel 0.13.0-alpha.2 on, the type table `t_backup_run`), and over three passes of the retention no record that is not
     full is written without another transaction.
 
     Then a **tenant target**: the module is activated in `acme`, whose admin (with
@@ -190,7 +191,12 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
     change stream holds nothing of it, and a restore of that state equals the source and leaves no
     lock behind. Ended, all of it comes under the one `seq` of its end, is shipped and fetched
     within `BENCH_RSS_MAX_MIB` and restored with every content. One rolled back leaves nothing.
-16. **A large content** (`BENCH_LARGE`): one content of 256 MiB (an upload session in parts) is
+16. **An upgrade within a set** (`BENCH_UPGRADE_FROM`): under the earlier kernel two groups are
+    created and deleted, and a drone ships the tenant. The same database then runs under the
+    kernel under test, the name of one group is given to a new one, and the drone goes on with the
+    same set, which still holds the rows of the deleted groups without their deletion mark. The
+    set restores; the name in use is taken there and the other one is free.
+17. **A large content** (`BENCH_LARGE`): one content of 256 MiB (an upload session in parts) is
     shipped, fetched and restored with its hash; the peak resident memory of the drone and of
     `fetch` stays within `BENCH_RSS_MAX_MIB`.
 

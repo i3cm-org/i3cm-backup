@@ -72,6 +72,8 @@ RSS_MAX_MIB = int(os.environ.get("BENCH_RSS_MAX_MIB", "256"))
 DRONE_IMAGE = os.environ.get("BENCH_DRONE_IMAGE", "")
 DRONE = os.environ.get("BENCH_DRONE", "1") == "1"
 MODULE = os.environ.get("BENCH_MODULE", "1") == "1"
+# an earlier kernel image for the case with an upgrade in the middle of a set (unset leaves it out)
+UPGRADE_FROM = os.environ.get("BENCH_UPGRADE_FROM", "")
 
 RESULTS = []  # (name, ok, detail)
 PROCS = []
@@ -236,8 +238,9 @@ def sha(b):
 class Kernel:
     """A kernel server on its own database, with its volumes."""
 
-    def __init__(self, name, db, env=None):
+    def __init__(self, name, db, env=None, image=None):
         self.name = name
+        self.image = image or KERNEL_IMAGE
         self.db = db
         self.env = env  # a further env file (switches of the instance)
         self.container = f"{PFX}-{name}"
@@ -253,7 +256,7 @@ class Kernel:
 
     def start(self):
         docker("run", "-d", "--name", self.container, *self.common(), "--env-file", OP_ENV,
-               "-p", "127.0.0.1::8480", KERNEL_IMAGE)
+               "-p", "127.0.0.1::8480", self.image)
         self.base = f"http://127.0.0.1:{port_of(self.container, 8480)}"
         for _ in range(180):
             if docker("inspect", "-f", "{{.State.Running}}", self.container, check_rc=False, quiet=True).stdout.strip() != "true":
@@ -282,7 +285,7 @@ class Kernel:
         return docker("inspect", "-f", "{{.State.Running}}", self.container, check_rc=False, quiet=True).stdout.strip() == "true"
 
     def cli(self, *args, extra=(), check_rc=True):
-        return docker("run", "--rm", *self.common(), *extra, KERNEL_IMAGE, *args, check_rc=check_rc)
+        return docker("run", "--rm", *self.common(), *extra, self.image, *args, check_rc=check_rc)
 
     def token(self, tenant, login="admin"):
         p = self.cli("create-token", tenant, login, "--ttl", "2", "--json")
@@ -1226,8 +1229,8 @@ def module_case(holder_pub):
                                                      and (r_.get("row") or {}).get("deletedAt") for r_ in rows)]
         tables = sorted({r_.get("table") for q_ in dels for r_ in by[q_] if r_.get("table")})
         log(f"tables of the deletion of records: {tables}")
-        check(dels and set(tables) <= {"object_change", "object_state"} and all(runs_only(by[q_]) for q_ in dels),
-              "a deletion of records writes object_change and object_state only, of records the drone knows", f"{dels} {tables}")
+        check(dels and set(tables) <= {"object_change", "object_state", "t_backup_run"} and all(runs_only(by[q_]) for q_ in dels),
+              "a deletion of records writes object_change, object_state and rows of the record only (the last from 0.13.0-alpha.2)", f"{dels} {tables}")
     # records and their deletions beget no records: over three passes of the retention, records
     # that are not full come only from other transactions
     s0 = {t_: max(changes(t_) or [0]) for t_ in (ops.id, acme.id)}
@@ -1494,6 +1497,83 @@ def transaction_case(src, dst, reader, holder_pub, minio):
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         wrong = [o_ for o_, ok in zip(made, pool.map(right, made)) if not ok]
     check(not wrong, f"all {len(made)} contents of the transaction are there with their hashes", f"{len(wrong)} wrong: {wrong[:3]}")
+
+
+# ---------------------------------------------------------------- an upgrade within a set
+
+
+def upgrade_case(dst, holder_pub, minio):
+    """A set begun under an earlier kernel (BENCH_UPGRADE_FROM) goes on under this one. The upgrade
+    to 0.13 marks the rows of objects deleted before it in place, which no change stream shows; a
+    unique value freed by that and given away again must not stop the restore."""
+    docker("exec", f"{PFX}-pg", "psql", "-U", "postgres", "-c", "CREATE DATABASE upg")
+    k = Kernel("upg", "upg", image=UPGRADE_FROM)
+    k.start()
+    v_old = js(http("GET", k.base + "/v1/version")[2]).get("version")
+    kops = k.init_tenant("ops", operator=True)
+    t = k.init_tenant("upg")
+
+    def group(who, name):
+        st_, r_ = who.api("POST", "/v1/orders", {"ops": [{"op": "create", "ref": "g", "types": {"base:Group": {"name": name}}}]})
+        return st_, r_, (r_.get("created") or {}).get("g")
+
+    doc = t.create("Before the upgrade", (b"before " + os.urandom(100), "b.bin", "application/octet-stream"), "text before")
+    gone = {}
+    for name in ("Taken again", "Left free"):
+        st, r, gone[name] = group(t, name)
+        need(st in (200, 201), f"create the group {name}", r)
+        st, r = t.api("DELETE", f"/v1/objects/{gone[name]}")
+        need(st == 200, f"delete the group {name}", r)
+    st, r, _ = group(t, "Taken again")
+    need(st not in (200, 201), f"kernel {v_old} keeps the unique value of a deleted object taken", r)
+
+    st, r = kops.api("POST", "/v1/drones", {"name": "bench-upg", "profiles": ["base:backupReader"], "ttl": 30})
+    need(st in (200, 201), "drone account bench-upg", r)
+    did = r.get("id") or r.get("drone", {}).get("id")
+    tok = r["token"]["token"] if isinstance(r.get("token"), dict) else r["token"]
+    st, r = k.op("PUT", f"/v1/operator/backup-scopes/{did}", {"tenants": [t.id]})
+    need(st == 200, "scope of bench-upg", r)
+    d = Drone("bench-upg", tok, "upg", "bench-upg", True, holder_pub, keygen("signing-keygen", "sign-upg.key"), minio)
+    sh([SHIPPER, "init-bucket", "--config", d.config, "--target", d.target])
+    d.start(k)
+    before = d.caught_up(k, {t.id})["cur"]
+    d.stop()
+
+    k.stop()
+    k.image = KERNEL_IMAGE
+    k.start()
+    v_new = js(http("GET", k.base + "/v1/version")[2]).get("version")
+    log(f"upgrade: {v_old} -> {v_new}")
+    t = Tenant(k, "upg", t.token)
+    st, r, again = group(t, "Taken again")
+    if not check(st in (200, 201), "after the upgrade the value of the deleted object is free", r):
+        return
+    t.update(doc, title="After the upgrade", content=(b"after " + os.urandom(100), "b.bin", "application/octet-stream"))
+    d.start(k)
+    after = d.caught_up(k, {t.id})["cur"]
+    d.stop()
+    a_, b_ = before["chains"][t.id]["shipped_seq"], after["chains"][t.id]["shipped_seq"]
+    check(before.get("set") and before.get("set") == after.get("set") and b_ > a_, "the drone goes on with the same set after the upgrade",
+          f"{before.get('set')} seq {a_} -> {after.get('set')} seq {b_}")
+
+    out, rc, rep, err = d.fetch("upg")
+    rcv, ov = verify_export(out)
+    check(rc == 0 and rcv == 0, "fetch and verify-export of the set across the upgrade", f"{rc} {rcv} {err[-300:]} {ov[-300:]}")
+    rows = [v["row"] for v in map(json.loads, export_lines(out, t.id))
+            if v.get("op") == "opened" and (v.get("row") or {}).get("objectId") in gone.values() and v.get("table") == "t_base_group"]
+    check(len(rows) >= 2 and not any(x.get("deletedAt") for x in rows), "the set holds the rows of the deleted objects as before the upgrade",
+          json.dumps(rows)[:500])
+    snap = t.snapshot([doc, again, *gone.values()])
+    rc, report, o = restore(dst, out, "--as", "upg=upg-r", name="upg")
+    if not check(rc == 0, "restore of a set across the upgrade, its unique value in use again", f"exit {rc} {o[-600:]}"):
+        return
+    tr = Tenant(dst, "upg-r", dst.token("upg-r"))
+    same("the tenant restored across the upgrade equals the source", snap, tr, [doc, again, *gone.values()])
+    st, r, _ = group(tr, "Taken again")
+    check(st not in (200, 201) and "value.not_unique" in json.dumps(r), "the value in use is taken on the restored tenant", f"{st} {r}")
+    st, r, _ = group(tr, "Left free")
+    check(st in (200, 201), "the value nobody took again is free on the restored tenant", f"{st} {r}")
+    k.stop()
 
 
 # ---------------------------------------------------------------- a large content
@@ -2149,6 +2229,8 @@ def main():
         optional("the module backup", module_case, holder_pub)
     if TX_FILES:
         optional("an explicit transaction", transaction_case, src, dst, reader, holder_pub, minio)
+    if UPGRADE_FROM:
+        optional("an upgrade within a set", upgrade_case, dst, holder_pub, minio)
     if LARGE:
         optional("a large content", large_case, src, dst, reader, holder_pub, minio)
 
