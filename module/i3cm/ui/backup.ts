@@ -166,7 +166,7 @@ class Overview extends I3cmElement {
   private deleteCell(id: string, label: string, may: Map<string, Deletable>, names: Map<string, string>): Node | string {
     const d = may.get(id);
     if (d === "yes") return this.deleteButton(id, label);
-    if (!d || d === "no") return "";
+    if (!d || d === "no" || !(d.by.length || d.more || d.hidden)) return "";
     const parts: Array<Node | string> = d.by.flatMap((x, i) => [i ? ", " : " ", this.link(x, names.get(x) ?? x)]);
     if (d.more) parts.push(" ", this.t("backup-ui-in-use-more", { count: d.more }));
     if (d.hidden) parts.push(d.by.length ? ", " : " ", this.t("backup-ui-in-use-hidden"));

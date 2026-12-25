@@ -165,7 +165,7 @@ stream, which it reads with its right `backup` anyway; it needs no right in the 
   | targets per tenant | five; the sixth created and those after it are refused (one takes a free place once it is saved again) |
 
   What a tenant writes is bounded in the drone: per tenant five targets, the names of 100 more,
-  250 holders and 250 links; reasons and hints are one line of at most 200 characters; at most
+  250 holders and 250 links (those of deleted targets make room first); reasons and hints are one line of at most 200 characters; at most
   five targets of a tenant are named, the rest in one entry; a record of a run names at most ten
   waiting targets. Discovery reads at most 50 answers of `changes` per round over all tenants, in
   turn, and changes of the targets found are applied at most once a minute.

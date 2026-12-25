@@ -184,5 +184,9 @@ test("inUseOf names each referring object once, and says when there are more", (
   assert.deepEqual(inUseOf({ total: 1, blockers: [r("a")] }), { by: ["a"], more: 0, hidden: false });
   assert.deepEqual(inUseOf({ total: 0, blockers: [], more_hidden: true }), { by: [], more: 0, hidden: true });
   assert.deepEqual(inUseOf({}), { by: [], more: 0, hidden: false });
-  assert.deepEqual(inUseOf({ blockers: [null, { object: 3 }] }), { by: [], more: 0, hidden: false });
+  assert.deepEqual(inUseOf({ blockers: [null, { object: 3 }] }), { by: [], more: 2, hidden: false });
+  // a holder of many targets: ten are named, the references of the others counted
+  const many = Array.from({ length: 100 }, (_, i) => r(`t${i}`));
+  const u = inUseOf({ total: 120, blockers: many });
+  assert.deepEqual([u.by.length, u.more], [10, 110]);
 });

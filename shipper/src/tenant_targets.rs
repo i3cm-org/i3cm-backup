@@ -471,10 +471,12 @@ impl TenantFound {
                     continue;
                 }
                 if !self.links.contains_key(id) && self.links.len() >= LINKS_KEPT {
-                    // the links of deleted targets go first: nothing in use is left out
-                    let gone = self.links.iter().find(|(_, l)| !self.lives(&l.target)).map(|(i, _)| i.clone());
-                    if let Some(i) = gone {
-                        self.links.remove(&i);
+                    // the links of deleted targets go first: nothing in use is left out. All of one
+                    // target at once: restored with some of its holders only, it would silently
+                    // encrypt for too few; without any it is refused
+                    let gone = self.links.values().find(|l| !self.lives(&l.target)).map(|l| l.target.clone());
+                    if let Some(t) = gone {
+                        self.links.retain(|_, l| l.target != t);
                     }
                 }
                 if !self.links.contains_key(id) && self.links.len() >= LINKS_KEPT {
@@ -504,8 +506,9 @@ impl TenantFound {
             self.holders.remove(id);
         }
         // The links of a deleted target stay: a kernel that ends them with the delete closes their
-        // rows in the same transaction (above); one that keeps them names them no more when the
-        // target is restored, and it would come back without its holders.
+        // rows in the same transaction (above). One that keeps them has no reason to name them
+        // again should the target be restored (no kernel restores objects yet), and it would come
+        // back without its holders.
     }
 
     /// A target in use or beyond the fifth, not a deleted one.
@@ -1010,6 +1013,32 @@ mod tests {
         let many: Vec<Value> = (0..LINKS_KEPT).map(|i| link(7, format!("x{i}"), "b")).collect();
         apply(&mut f, 7, &many);
         assert!(!f.links.contains_key("l") && f.links.len() == LINKS_KEPT && f.ignored == 0, "{}", f.ignored);
+    }
+
+    #[test]
+    fn a_deleted_target_loses_all_its_links_or_none() {
+        let mut f = TenantFound::default();
+        let holder = |h: &str| line(1, HOLDER_TABLE, "opened", json!({"objectId": h, "deletedAt": null, "recipient": R}));
+        let link = |seq: i64, id: String, a: &str, h: &str| line(seq, LINK_TABLE, "opened", json!({"id": id, "aId": a, "bId": h, "rank": null}));
+        apply(
+            &mut f,
+            1,
+            &[
+                holder("h1"),
+                holder("h2"),
+                target("a", 1, "x"),
+                target("b", 1, "y"),
+                link(1, "l1".into(), "a", "h1"),
+                link(1, "z2".into(), "a", "h2"),
+            ],
+        );
+        apply(&mut f, 2, &deletion(2, "a"));
+        let fill: Vec<Value> = (0..LINKS_KEPT - 2).map(|i| link(3, format!("m{i}"), "b", "h1")).collect();
+        apply(&mut f, 3, &fill);
+        assert_eq!((f.links.len(), f.recipients("a").len()), (LINKS_KEPT, 2), "full, nothing evicted yet");
+        apply(&mut f, 4, &[link(4, "n".into(), "b", "h2")]);
+        apply(&mut f, 5, &[target("a", 5, "x")]);
+        assert!(f.recipients("a").is_empty() && f.ignored == 0, "{:?}", f.recipients("a"));
     }
 
     #[test]

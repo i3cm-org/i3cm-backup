@@ -418,7 +418,7 @@ its targets from objects instead of the settings, every 60 s with the rest of it
     for discovery (only rows of the three tables, and of a deletion only the id of a known
     object; a read that holds more is read again by discovery on its own); per tenant five
     targets, the names of 100 more, 250 holders and 250 links are kept, the rest counted as left
-    out. Reasons and hints from a tenant's text are one line of at most 200 characters; at most
+    out (links of deleted targets make room first). Reasons and hints from a tenant's text are one line of at most 200 characters; at most
     five targets per tenant are named, at most ten waiting targets in a record of a run, and at
     most 20 hints per record. Discovery reads at most 50 answers per round over all tenants, in
     turn, and changes of the targets found reach the configuration at most once a minute.

@@ -332,9 +332,13 @@ export interface InUse {
   hidden: boolean;
 }
 
+/** Objects named in one cell of the page. */
+export const IN_USE_SHOWN = 10;
+
 export function inUseOf(params: Record<string, unknown>): InUse {
   const refs = Array.isArray(params["blockers"]) ? (params["blockers"] as Array<Record<string, unknown> | null>) : [];
   const ids = refs.map((r) => r?.["object"]).filter((x): x is string => typeof x === "string");
+  const by = [...new Set(ids)].slice(0, IN_USE_SHOWN);
   const count = typeof params["total"] === "number" ? params["total"] : refs.length;
-  return { by: [...new Set(ids)], more: Math.max(0, count - refs.length), hidden: params["more_hidden"] === true };
+  return { by, more: Math.max(0, count - ids.filter((x) => by.includes(x)).length), hidden: params["more_hidden"] === true };
 }
