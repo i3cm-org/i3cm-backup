@@ -1276,7 +1276,7 @@ def tenant_target_case(k, acme, did, tok, keys, ca, endpoint, holder_pub, vol, s
             "name": "tt", "scope": "tenant", "endpoint": endpoint, "bucket": "bench-tt", "policy": policy}}},
         {"op": "link", "reference": "backup:Target.holders", "from": "t", "to": "h"},
     ], "the tenant's admin creates a tenant target and a holder in acme")
-    t_tt = r["created"]["t"]
+    t_tt, holder = r["created"]["t"], r["created"]["h"]
     docs = [admin.create(f"tenant target {i}") for i in range(3)]
     # no entry of the operator yet: a hint, no alert
     w = wait(lambda: (lambda s_: s_ if tt in (s_.get("waiting") or {}) else None)(status()), "the tenant target waits for the operator", 200)
@@ -1322,6 +1322,18 @@ def tenant_target_case(k, acme, did, tok, keys, ca, endpoint, holder_pub, vol, s
 
     pause_case(k, admin, did, tok, tt, status, sets_info, wait)
 
+    # a kernel that protects references: a holder a target names cannot be deleted
+    protects = admin.api("GET", f"/v1/objects/{holder}/blockers")[0] == 200
+    if protects:
+        for q_ in ("?dry_run=true", ""):
+            st, e_ = admin.api("DELETE", f"/v1/objects/{holder}{q_}")
+            p_ = e_.get("params") or {}
+            check(st == 409 and e_.get("error_id") == "object.referenced" and p_.get("total") == 1
+                  and [(b_.get("object"), b_.get("target")) for b_ in p_.get("blockers") or []] == [(t_tt, holder)],
+                  f"DELETE{q_} of a holder in use is refused and names the target", f"{st} {json.dumps(e_)[:600]}")
+    else:
+        log("this kernel does not protect references: the case is left out")
+
     # the target deleted: a last head state, then nothing more
     before = time.time()
     r = admin.api("POST", "/v1/orders", {"ops": [{"op": "delete", "id": t_tt}]})
@@ -1338,6 +1350,19 @@ def tenant_target_case(k, acme, did, tok, keys, ca, endpoint, holder_pub, vol, s
         time.sleep(25)
         i2 = sets_info()
         check(i1 == i2 and i1, "nothing is written after the last head state", f"{json.dumps(i1)[:300]} {json.dumps(i2)[:300]}")
+    # the links of the deleted target: kept or ended by the kernel, the drone follows
+    p_ = docker("cp", f"{PFX}-mod-drone:/data/state/discovery.json", os.path.join(WORK, "discovery.json"), check_rc=False)
+    if p_.returncode == 0:
+        with open(os.path.join(WORK, "discovery.json")) as f:
+            found = (json.load(f).get("tenants") or {}).get(acme.id) or {}
+        kept = [l_ for l_ in (found.get("links") or {}).values() if l_["target"] == t_tt]
+        check(t_tt not in (found.get("targets") or {}) and len(kept) == (1 if protects else 0),
+              "the drone keeps the holders of a deleted target exactly when the kernel does", json.dumps(found)[:600])
+    else:
+        check(False, "the discovery state of the drone can be read", p_.stderr[-300:])
+    if protects:
+        st, e_ = admin.api("DELETE", f"/v1/objects/{holder}?dry_run=true")
+        check(st == 200, "the holder of a deleted target only can be deleted", f"{st} {json.dumps(e_)[:400]}")
 
 
 def pause_case(k, admin, did, tok, tt, status, sets_info, wait):

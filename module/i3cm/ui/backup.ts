@@ -3,8 +3,8 @@
 // transaction number; the targets and holders of the tenant with links to their objects, where the
 // frame's form edits them. Everything goes through the public API with the caller's rights.
 import { I3cmElement, ApiError, el, fetchAll, loadBatches, objectHref } from "@i3cm/ui";
-import { runOf, targetRows, windowStart, formatAge, worstLevel, ageMs } from "./state.ts";
-import type { Head, RunRecord, TargetRow, TenantRow } from "./state.ts";
+import { runOf, targetRows, windowStart, formatAge, worstLevel, ageMs, inUseOf } from "./state.ts";
+import type { Head, InUse, RunRecord, TargetRow, TenantRow } from "./state.ts";
 
 /** Safety limits on the records read; reaching one is shown on the page. */
 const MAX_FULL = 5000;
@@ -16,6 +16,10 @@ const PAGE = 500;
 /** How the records were read: back to the newest full record of each drone and target, or (while
  *  drones write no full records) only the newest ones. */
 type ReadMode = "full" | "newest";
+
+/** Whether an object may be deleted: yes, no without a reason worth showing (the right is
+ *  missing), or no because others refer to it. */
+type Deletable = "yes" | "no" | InUse;
 
 interface Summary {
   id: string;
@@ -143,19 +147,30 @@ class Overview extends I3cmElement {
     return { runs, truncated: full.truncated || rest.truncated, mode: start ? "full" : "newest" };
   }
 
-  /** The ids among `ids` the caller may delete, asked with a dry run of the deletion. */
-  private async deletable(ids: string[]): Promise<Set<string>> {
+  /** Which of `ids` the caller may delete, asked with a dry run of the deletion. */
+  private async deletable(ids: string[]): Promise<Map<string, Deletable>> {
     const ok = await Promise.all(
-      ids.map(async (id) => {
+      ids.map(async (id): Promise<[string, Deletable]> => {
         try {
           await this.api(`/v1/objects/${encodeURIComponent(id)}?dry_run=true`, { method: "DELETE" });
-          return id;
-        } catch {
-          return null;
+          return [id, "yes"];
+        } catch (e) {
+          return [id, e instanceof ApiError && e.error_id === "object.referenced" ? inUseOf(e.params ?? {}) : "no"];
         }
       }),
     );
-    return new Set(ok.filter((x): x is string => x !== null));
+    return new Map(ok);
+  }
+
+  /** The button to delete an object, or what refers to it; empty when neither applies. */
+  private deleteCell(id: string, label: string, may: Map<string, Deletable>, names: Map<string, string>): Node | string {
+    const d = may.get(id);
+    if (d === "yes") return this.deleteButton(id, label);
+    if (!d || d === "no") return "";
+    const parts: Array<Node | string> = d.by.flatMap((x, i) => [i ? ", " : " ", this.link(x, names.get(x) ?? x)]);
+    if (d.more) parts.push(" ", this.t("backup-ui-in-use-more", { count: d.more }));
+    if (d.hidden) parts.push(d.by.length ? ", " : " ", this.t("backup-ui-in-use-hidden"));
+    return el("small", {}, this.t("backup-ui-in-use"), ...parts);
   }
 
   private async objects(type: string): Promise<{ items: ObjectView[]; truncated: boolean }> {
@@ -176,11 +191,15 @@ class Overview extends I3cmElement {
       ]);
       const holderNames = new Map<string, string>();
       targets.items.forEach((o, i) => holderNames.set(o.id, holderLists[i]!.items.map((h) => h.displayName ?? h.id).join(", ")));
+      const names = new Map<string, string>();
+      for (const [type, list] of [["backup:Target", targets.items], ["backup:Holder", holders.items]] as const) {
+        for (const o of list) names.set(o.id, text(attrsOf(o, type)["name"]) || o.id);
+      }
       this.note.replaceChildren();
       this.body.replaceChildren(
         this.runsSection(rows, heads !== null, runs.truncated, runs.mode),
-        this.targetsSection(targets.items, holderNames, mayDelete, targets.truncated),
-        this.holdersSection(holders.items, mayDelete, holders.truncated),
+        this.targetsSection(targets.items, holderNames, mayDelete, names, targets.truncated),
+        this.holdersSection(holders.items, mayDelete, names, holders.truncated),
       );
     } catch (e) {
       this.fail(e);
@@ -291,7 +310,7 @@ class Overview extends I3cmElement {
     );
   }
 
-  private targetsSection(targets: ObjectView[], holderNames: Map<string, string>, mayDelete: Set<string>, truncated: boolean): HTMLElement {
+  private targetsSection(targets: ObjectView[], holderNames: Map<string, string>, mayDelete: Map<string, Deletable>, names: Map<string, string>, truncated: boolean): HTMLElement {
     const s = el("section", {}, el("h3", {}, this.t("backup-ui-targets")), el("p", {}, this.t("backup-ui-create-hint")));
     if (truncated) s.append(el("p", {}, this.t("backup-ui-list-truncated")));
     if (!targets.length) {
@@ -311,7 +330,7 @@ class Overview extends I3cmElement {
         el("td", {}, text(a["endpoint"]), " / ", text(a["bucket"]), a["prefix"] ? ` / ${text(a["prefix"])}` : "", a["virtualHost"] === true ? ` (${this.t("backup-ui-virtual-host")})` : ""),
         el("td", {}, a["plaintext"] === true ? el("strong", {}, this.t("backup-ui-plain")) : holderNames.get(o.id) ?? ""),
         el("td", {}, task["subject"] ? `${text(task["status"])}: ${text(task["subject"])}` : ""),
-        el("td", {}, mayDelete.has(o.id) ? this.deleteButton(o.id, name) : ""),
+        el("td", {}, this.deleteCell(o.id, name, mayDelete, names)),
       );
     });
     s.append(
@@ -325,7 +344,7 @@ class Overview extends I3cmElement {
     return s;
   }
 
-  private holdersSection(holders: ObjectView[], mayDelete: Set<string>, truncated: boolean): HTMLElement {
+  private holdersSection(holders: ObjectView[], mayDelete: Map<string, Deletable>, names: Map<string, string>, truncated: boolean): HTMLElement {
     const s = el("section", {}, el("h3", {}, this.t("backup-ui-holders")));
     if (truncated) s.append(el("p", {}, this.t("backup-ui-list-truncated")));
     if (!holders.length) {
@@ -339,7 +358,7 @@ class Overview extends I3cmElement {
         ...holders.map((o) => {
           const a = attrsOf(o, "backup:Holder");
           const name = text(a["name"]) || o.id;
-          return el("li", {}, this.link(o.id, name), " ", el("code", {}, text(a["recipient"])), mayDelete.has(o.id) ? " " : "", mayDelete.has(o.id) ? this.deleteButton(o.id, name) : "");
+          return el("li", {}, this.link(o.id, name), " ", el("code", {}, text(a["recipient"])), " ", this.deleteCell(o.id, name, mayDelete, names));
         }),
       ),
     );

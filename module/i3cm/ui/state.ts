@@ -322,3 +322,19 @@ export function worstLevel(alerts: Alert[]): string | null {
   for (const l of order) if (alerts.some((a) => a.level === l)) return l;
   return alerts.length ? alerts[0]!.level : null;
 }
+
+/** What stands in the way of deleting an object, from the refusal `object.referenced` of the
+ *  kernel: the objects that refer to it, each once; how many further references exist beyond those
+ *  named; whether there are others the caller may not see. */
+export interface InUse {
+  by: string[];
+  more: number;
+  hidden: boolean;
+}
+
+export function inUseOf(params: Record<string, unknown>): InUse {
+  const refs = Array.isArray(params["blockers"]) ? (params["blockers"] as Array<Record<string, unknown> | null>) : [];
+  const ids = refs.map((r) => r?.["object"]).filter((x): x is string => typeof x === "string");
+  const count = typeof params["total"] === "number" ? params["total"] : refs.length;
+  return { by: [...new Set(ids)], more: Math.max(0, count - refs.length), hidden: params["more_hidden"] === true };
+}

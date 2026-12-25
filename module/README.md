@@ -151,8 +151,10 @@ that quiet tenants may be missing. Safety limits (5000 full records, 20000 recor
 the page when reached.
 
 Below, the targets and holders of the tenant, each linked to its object, where the frame's form
-edits it, and a button to delete it, shown only where a dry run of the deletion passes. New targets and holders are created with "New…" in the
-frame's header. The page reads only through the public API and writes nothing but these
+edits it, and a button to delete it, shown only where a dry run of the deletion passes. Where the
+kernel refuses it because others refer to the object (`object.referenced`, a kernel that protects
+references), the page names them instead, a holder's targets for example. New targets and holders
+are created with "New…" in the frame's header. The page reads only through the public API and writes nothing but these
 deletions.
 
 The highest transaction numbers come from `GET /v1/backup/tenants`, which kernel 0.12.8 answers

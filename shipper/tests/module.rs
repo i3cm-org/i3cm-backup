@@ -513,7 +513,8 @@ impl Dep {
 
 #[tokio::test]
 async fn a_record_something_refers_to_does_not_stop_the_retention() {
-    for named in [true, false] {
+    use i3cm_shipper::mock::Named;
+    for named in [Named::No, Named::Id, Named::Blockers] {
         let (mut d, old) = with_old_runs().await;
         let held = BTreeSet::from([old[3].clone(), old[4].clone(), old[200].clone()]);
         {
@@ -524,7 +525,13 @@ async fn a_record_something_refers_to_does_not_stop_the_retention() {
         d.at(3600 + 10).await;
         assert_eq!(d.left(&old), held, "all others are gone");
         let n = d.delete_orders();
-        assert!(if named { n == 6 } else { n < 50 }, "{n} orders");
+        // 250 records are three orders; one more for each refusal that names what stays
+        let most = match named {
+            Named::No => 49,
+            Named::Id => 6,
+            Named::Blockers => 5,
+        };
+        assert!(n <= most, "{named:?}: {n} orders");
         assert!(d.r().retention_alert.is_none());
         let hint = i3cm_shipper::runlog::kept_hint(&d.r().runlog.kept).expect("a hint");
         assert!(hint.starts_with("3 records of runs stay") && hint.contains("object.referenced"), "{hint}");

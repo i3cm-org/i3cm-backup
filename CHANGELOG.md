@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed
+
+- For kernels that protect references (a later 0.13): the page "Backup" names what refers to a target or holder
+  that cannot be deleted; the retention of the records of runs takes every object a refusal names
+  out of its order at once; a tenant target that is deleted and restored has its holders again.
+
 ### Documentation
 
 - The exit codes of `i3cm-server restore`: a tenant that exists already is exit 1 with every kernel

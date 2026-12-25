@@ -67,6 +67,17 @@ pub struct MockObject {
     pub ends: BTreeMap<String, Vec<String>>,
 }
 
+/// How a refusal `object.referenced` names what it is about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Named {
+    #[default]
+    No,
+    /// `params.id`: the first object.
+    Id,
+    /// `params.blockers[].target`: every object.
+    Blockers,
+}
+
 /// The module `backup` and `tasks` as the mock plays them.
 #[derive(Debug, Default)]
 pub struct ModuleMock {
@@ -92,8 +103,8 @@ pub struct ModuleMock {
     pub hidden: BTreeSet<String>,
     /// Objects something refers to: deleting one is refused (`409 object.referenced`).
     pub referenced: BTreeSet<String>,
-    /// The refusals of `referenced` name the object in their params.
-    pub referenced_named: bool,
+    /// How the refusals of `referenced` name the objects in their params.
+    pub referenced_named: Named,
     /// Refuse to delete these (`None`: any object) with status, error id and params.
     pub no_delete: Option<(u16, String, Value, Option<BTreeSet<String>>)>,
     /// Every order applied, as sent.
@@ -441,7 +452,19 @@ impl MockKernel {
                 "delete" => {
                     let id = id_of(&op["id"]);
                     if m.referenced.contains(&id) {
-                        let params = if m.referenced_named { json!({"id": id}) } else { json!({}) };
+                        let params = match m.referenced_named {
+                            Named::No => json!({}),
+                            Named::Id => json!({"id": id}),
+                            // every reference in the way of the whole order
+                            Named::Blockers => {
+                                let ids = body["ops"].as_array().into_iter().flatten().filter_map(|o| o["id"].as_str());
+                                let refs: Vec<Value> = ids
+                                    .filter(|i| m.referenced.contains(*i))
+                                    .map(|i| json!({"object": "o", "type": "other:Note", "field": "run", "target": i}))
+                                    .collect();
+                                json!({"blockers": refs, "total": refs.len(), "more_hidden": false})
+                            }
+                        };
                         return Err(refused(409, "object.referenced", params));
                     }
                     if let Some((status, error, params, ids)) = &m.no_delete

@@ -1,7 +1,7 @@
 // The logic of the page "Backup" (i3cm/ui/state.ts), without DOM. Node strips the types.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { runOf, targetRows, backlogOf, windowStart, STALE_MS, formatAge, worstLevel, ageMs } from "../i3cm/ui/state.ts";
+import { runOf, targetRows, backlogOf, windowStart, STALE_MS, formatAge, worstLevel, ageMs, inUseOf } from "../i3cm/ui/state.ts";
 
 const NOW = Date.parse("2026-12-20T12:00:00Z");
 const OP = "00000000-0000-0000-0000-00000000000a";
@@ -176,4 +176,13 @@ test("formatting", () => {
   assert.equal(formatAge(2 * 86400e3 + 4 * 3600e3), "2 d 4 h");
   assert.equal(ageMs("2026-12-20T13:00:00Z", NOW), 0);
   assert.equal(worstLevel([]), null);
+});
+
+test("inUseOf names each referring object once, and says when there are more", () => {
+  const r = (object) => ({ object, type: "backup:Target", field: "holders", target: "h" });
+  assert.deepEqual(inUseOf({ total: 5, blockers: [r("a"), r("b"), r("a")], more_hidden: true }), { by: ["a", "b"], more: 2, hidden: true });
+  assert.deepEqual(inUseOf({ total: 1, blockers: [r("a")] }), { by: ["a"], more: 0, hidden: false });
+  assert.deepEqual(inUseOf({ total: 0, blockers: [], more_hidden: true }), { by: [], more: 0, hidden: true });
+  assert.deepEqual(inUseOf({}), { by: [], more: 0, hidden: false });
+  assert.deepEqual(inUseOf({ blockers: [null, { object: 3 }] }), { by: [], more: 0, hidden: false });
 });

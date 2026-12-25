@@ -428,7 +428,16 @@ fn concerns_objects(e: &ApiError) -> bool {
     matches!(e.status(), Some(404 | 409 | 422)) && !busy(e) && !no_right(e)
 }
 
-/// Delete `gone`. An order is all or nothing: a refused one goes again without the object the
+/// The objects a refusal names: `params.id`, or (`object.referenced`) the targets of the references
+/// in the way, `params.blockers[].target`.
+fn named_in(e: &ApiError) -> BTreeSet<String> {
+    let ApiError::Refused { body, .. } = e else { return BTreeSet::new() };
+    let p = &body["params"];
+    let refs = p["blockers"].as_array().into_iter().flatten().map(|r| &r["target"]);
+    std::iter::once(&p["id"]).chain(refs).filter_map(|v| v.as_str().map(String::from)).collect()
+}
+
+/// Delete `gone`. An order is all or nothing: a refused one goes again without the objects the
 /// kernel names, or is halved until the refused records stand alone.
 async fn delete(objects: &Objects, gone: &[String], now: DateTime<Utc>, kept: &mut Kept) -> Result<Pass, ApiError> {
     kept.retain(|id, _| gone.contains(id));
@@ -453,17 +462,20 @@ async fn delete(objects: &Objects, gone: &[String], now: DateTime<Utc>, kept: &m
             Err(e) => return Err(e),
         };
         refused += 1;
-        let named = match &e {
-            ApiError::Refused { body, .. } => body["params"]["id"].as_str().and_then(|n| chunk.iter().position(|id| id == n)),
-            ApiError::Source(_) => None,
-        };
-        if let Some(i) = named.or((chunk.len() == 1).then_some(0)) {
-            let id = chunk.remove(i);
-            settled += 1;
-            if e.id() == "object.not_found" {
-                kept.remove(&id);
-            } else {
-                kept.insert(id, (now, e.id().to_string()));
+        let mut named = named_in(&e);
+        named.retain(|id| chunk.contains(id));
+        if named.is_empty() && chunk.len() == 1 {
+            named.extend(chunk.first().cloned());
+        }
+        if !named.is_empty() {
+            chunk.retain(|id| !named.contains(id));
+            settled += named.len();
+            for id in named {
+                if e.id() == "object.not_found" {
+                    kept.remove(&id);
+                } else {
+                    kept.insert(id, (now, e.id().to_string()));
+                }
             }
             if !chunk.is_empty() {
                 todo.push(chunk);
