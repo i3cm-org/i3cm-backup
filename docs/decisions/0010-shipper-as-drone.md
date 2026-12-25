@@ -21,3 +21,7 @@ The backup reads the changes of many tenants and writes to stores out of house, 
 ## Consequences
 
 Backup credentials and keys never enter the kernel. The drone must stream large contents, since its temporary space is small, and reach its targets by TLS and name.
+
+## Later
+
+2026-12-25: built. Point 3 as proposed, with the profile `base:backupReader` and a `base:BackupScope`. Point 4: the module `backup` holds targets, holders and records of runs; positions and keys stay with the drone, and transactions that only write such records do not lead to further records (see [module/README.md](../../module/README.md)).

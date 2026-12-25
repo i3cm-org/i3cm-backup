@@ -21,3 +21,7 @@ An operator does not want to maintain hundreds of backups, one per tenant. A ten
 ## Consequences
 
 The decision says the tenant administrator triggers a tenant backup. **Open question:** how, for kernel 0.12: by asking the operator, or by keeping target and holders as objects in the tenant while credentials and scope stay with the operator. Today the operator configures tenant targets.
+
+## Later
+
+2026-12-25: built. Target and holders of a tenant backup are objects in the tenant (module `backup`); the credentials and the scope stay with the operator (see [tenant-admin/README.md](../tenant-admin/README.md)). The kernel restores one tenant, several or all in one call, and in two phases as an option.

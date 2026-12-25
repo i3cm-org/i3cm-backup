@@ -12,7 +12,7 @@ This page gives the model behind it.
   c/<pseudonym>/s/...              segments: entries first..last, JSON, zstd, sealed
   c/<pseudonym>/m/...              manifests (plain): segment and contents, chained by hash
   c/<pseudonym>/b/<name>.age       contents (binaries), one object per content and chain, sealed
-  c/<pseudonym>/base/...           base of a chain (on main only, see below)
+  tenants/<time>-<rand>.age        sealed tenant list: the kernel's row of every tenant of the set
   heads/<time>-<n>.json            signed head states: per chain how far the set is complete
   acks/<replica>/...               signed acknowledgements of replicas (in-house target)
 ```
@@ -39,31 +39,26 @@ This page gives the model behind it.
 
 ## Entries
 
-An entry is one transaction of one tenant: its number, the previous entry's hash, its own hash,
-the commit time and the changed rows. Chains are verified before anything is written (hashes,
-order, no gaps) and again by `fetch`.
-
-> **On `main`** an entry mirrors the draft journal (events with digests, an epoch, references to
-> contents) and a chain can start from a base (its rows at a cut) after a new set. **For kernel
-> 0.12 (in progress)** an entry is built by the shipper from one transaction of the kernel's
-> change list; a new set reads from number 0, so bases and epochs fall away, and a redaction
-> arrives as an entry of its own. The target layout, the sealing and the manifests stay; the
-> format version of the entries is raised.
+An entry is one transaction of one tenant: a header line with the format version, the number
+(`seq`), the transaction's id, its commit time and the hash of the previous entry, followed by the
+kernel's lines byte for byte. Its hash is the SHA-256 of these bytes. A chain starts at number 1 in
+every set; the first entry names 64 zeros as its predecessor. Chains are checked before anything is
+written (hashes, order, no gaps) and again by `fetch`. A redaction or a purge arrives as an entry of
+its own; earlier entries are not rewritten. See
+[shipper/README.md §3](../../shipper/README.md#3-entries-segments-manifests).
 
 ## The exchange format
 
-The directory `fetch` writes and the kernel's restore reads (mode 0700):
+The directory `fetch` writes and the kernel's `i3cm-server restore --from` reads (directories 0700,
+files 0600):
 
 | Path | Content |
 |---|---|
-| `chains/<chain>/<seq, 20 digits>.json` | One entry per file |
-| `chains/<chain>/CLOSED` | Marks a chain that ended (a removed tenant) |
-| `base/<chain>.json` | Base of a chain, where it has one (`main` only) |
-| `blobs/<aa>/<bb>/<sha256>` | Contents, addressed by SHA-256 |
-| `manifest.json`, `verify.json` | What was fetched, and the findings of the check |
+| `tenants.json` | The tenants' rows, from the set's newest tenant list |
+| `changes/<tenant id>/<first seq, 20 digits>.ndjson` | The kernel's lines from number 1 up to the state fetched |
+| `blobs/<aa>/<bb>/<sha256>` | Contents, addressed by SHA-256, only whole and checked |
+| `export.json` | Id and time of the export |
+| `shipper/` | The shipper's own files, not read by the restore: what was fetched (`fetch.json`), the findings (`verify.json`), the state of each content (`contents.ndjson`), redactions and purges after the state (`later/`) |
 
-`verify-export DIR` checks a directory in this format on its own. The same format serves as a
-source for the shipper (`kind = "dir"`) and, as a subset (no `manifest.json`, `verify.json` or
-`CLOSED`), as the output of the bench's stand-in export, which is
-how the tests run without a kernel. For kernel 0.12 the exact contents the restore expects are
-being fixed together with the kernel (**in progress**).
+`verify-export DIR` checks a directory in this format on its own. All fields are described in
+[shipper/README.md §9](../../shipper/README.md#9-commands).

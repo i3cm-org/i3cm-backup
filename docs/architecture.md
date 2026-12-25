@@ -11,7 +11,7 @@ backup of the database cluster and the file store (see
 ```
  +-----------------+   changes per tenant,      +-----------+  put-only-new,     +-----------------+
  |  i3cm kernel    |   in commit order          |  shipper  |  Object Lock       | in-house target |
- |  (source)       |  ----------------------->  |  run      |  --------------->  | sets/<set>/...  |
+ |  (source)       |  ----------------------->  |  (drone)  |  --------------->  | sets/<set>/...  |
  |                 |   contents by download     |           |                    +-----------------+
  +-----------------+                            +-----------+                       |  pull or push
         ^                                             |  alerts (log, webhook)       v
@@ -25,7 +25,9 @@ backup of the database cluster and the file store (see
   (the transaction sequence). A reader asks "everything of tenant T after number N" and gets the
   changed rows of whole transactions in that order. The kernel keeps no record of who reads; it
   does not know the shipper.
-- **Shipper.** Keeps its own position per tenant and target, reads what came after it, builds the
+- **Shipper.** A drone with an ordinary account in the operator tenant, the profile
+  `base:backupReader` and a scope that names its tenants; the same program also runs by hand with a
+  configuration file. Keeps its own position per tenant and target, reads what came after it, builds the
   chain (each entry hashed over the one before), seals segments and contents with the set's data
   key and writes them to every target as new objects under retention. Several shippers may run,
   each with its own position and targets; a shipper started on an empty target begins at 0 and so
@@ -35,26 +37,24 @@ backup of the database cluster and the file store (see
 - **Replicas.** Out-of-house targets fed from an in-house target, by pull (the replica's host
   copies, the instance has no route to it) or by push (an in-house host uploads). Both write
   signed acknowledgements back, so the shipper sees how far each replica is.
+- **Module `backup`.** Optional. With it, targets and holders are objects in the operator tenant
+  (and in a tenant that wants a backup of its own), the drone writes records of its runs and
+  attaches a task where a person must act, and the page "Backup" shows them. Positions and keys
+  stay with the shipper. See [module/README.md](../module/README.md).
 - **Restore.** `fetch` reads a set from any target, verifies it without trusting the store and
-  writes the exchange format; the kernel's restore command builds the instance or a tenant from
-  it, up to a chosen point.
+  writes the exchange format; the kernel's restore command builds the instance or single tenants
+  from it, up to a chosen point, in one run or in two phases (rows first, contents after).
 
-## What is built and what is in progress
+## Status
 
-| Part | On `main` | For kernel 0.12 |
-|---|---|---|
-| Source | A change journal of the shape of a kernel draft: PostgreSQL tables and functions created by the stand-in `init-pg`, or a directory in the exchange format. The kernel does not have this journal. | **In progress:** the kernel's backup routes (list of tenants, changes after a number, contents by download link). The shipper becomes a drone with an ordinary account in the operator tenant and the right `backup`, started by `i3cm-start`. |
-| Position | Watermarks written back into the source per target and chain | **In progress:** kept by the shipper alone, per tenant and target; the kernel stores nothing |
-| Sets, holders, encryption, plain switch | built | unchanged |
-| Targets, Object Lock, flush rules | built | unchanged; targets must be reachable by TLS by name from the drone |
-| Replicas, pull and push, acknowledgements | built | unchanged |
-| New set and retire (erasure) | built, a new set starts from a base cut of every chain | **In progress:** a new set starts from number 0 of every tenant; no base cut |
-| Redaction | not applicable to the journal | **Planned:** a redacted object arrives as a new change with a new number; the backup gains an entry, old entries are never rewritten |
-| `fetch`, tenant filter | built (default: all tenants) | unchanged |
-| Restore | the bench's reference restore for the stand-in | **In progress:** the kernel's command, one tenant per call up to a transaction number; requested of the kernel, not committed: a list of tenants, and two phases as an option |
-| Configuration and status as objects | file `config.toml`, status as JSON | **Open question:** what a `backup` module holds (targets, holders, events); running status stays with the shipper |
-| Journal gaps, bases, epochs, instance chain | built for the journal stand-in | **In progress:** dropped; they have no counterpart in the transaction sequence |
-| Large contents | held in memory whole | **Planned:** streamed, since a drone has little temporary space |
+Everything on this page is built and runs against kernel 0.12.8 and later. The test bench proves
+the path from shipping to the kernel's restore ([developer/testing.md](developer/testing.md)).
+Not built yet:
+
+- a signed package of the module `backup` and a published image of the drone;
+- a view for a tenant's administrator of the state of the tenant's own backup;
+- tests with stores other than MinIO, and parallel fetches of contents. The full list of limits is
+  in [shipper/README.md §10](../shipper/README.md#10-limits).
 
 ## Guarantees
 

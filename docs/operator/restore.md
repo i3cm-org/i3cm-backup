@@ -80,5 +80,5 @@ In short:
 - Erasures up to `--until` are applied by the restore; later ones are listed in its report. Repeat
   them before the instance is released. The same holds for redactions: those after `--until` are
   listed, not applied.
-- Run the comparison of your restore drill: the acceptance bench shows how
+- Run the comparison of your restore drill: the test bench shows how
   ([../developer/testing.md](../developer/testing.md)).

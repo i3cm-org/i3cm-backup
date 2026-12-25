@@ -30,24 +30,21 @@ database cluster and the file store, not in its place.
 
 | Folder | What it is | State |
 |---|---|---|
-| [`shipper/`](shipper/README.md) | `i3cm-shipper`: writes backup sets to targets, replicates them, fetches them for a restore | built; its source interface is being changed (see below) |
-| [`module/`](module/README.md) | the kernel module `backup`: targets, holders and run records as objects, profiles, the drone form, the administration page "Backup" | in progress |
-| [`abnahme/`](abnahme/README.md) | `i3cm-abnahme`: acceptance bench (load, cut, reference restore, table-by-table comparison) | built, against a stand-in of the kernel |
+| [`shipper/`](shipper/README.md) | `i3cm-shipper`: reads the kernel's backup routes, writes backup sets to targets, replicates them, fetches them for a restore; by hand or as a drone | built, pre-release |
+| [`shipper/bench/`](shipper/bench/README.md) | Test bench against a real kernel: ship, fetch, restore into a second instance, compare | built |
+| [`module/`](module/README.md) | the kernel module `backup`: targets, holders and run records as objects, profiles, the administration page "Backup" | built; no signed package yet |
 | [`docs/`](docs/README.md) | Reference documentation: architecture, operation, formats, decisions | |
+| [`abnahme/`](abnahme/README.md) | an earlier acceptance bench against a stand-in of the kernel | kept for reference, does not build against the current shipper |
 
-**What changes for kernel 0.12 (in progress).** The shipper on `main` reads a change journal of
-the shape of a kernel draft; a PostgreSQL stand-in (`init-pg`, `mock`, `export-pg`) plays the
-kernel's part. Kernel 0.12 has no such journal: it offers the changes of each tenant in commit
-order through its API, numbered by the tenant's transaction sequence, and the shipper keeps its
-own position per tenant. The shipper is being rebuilt as a drone that reads these routes; sets,
-holders, targets, replicas and `fetch` stay. See [docs/architecture.md](docs/architecture.md).
+It needs kernel 0.12.8 or later. Only MinIO is tested as a store. To take one backup and restore
+it, start with [docs/operator/one-tenant.md](docs/operator/one-tenant.md).
 
 ## Building and testing
 
-Both crates are plain Cargo projects (Rust 2024 edition). `cargo test` in each runs the unit and
-flow tests; they need no database, store or network. The integration tests (`shipper/it/run.sh`,
-`abnahme/it/run.sh`) start MinIO with Object Lock and PostgreSQL with Docker Compose or rootless
-Podman and run the release binaries; see the READMEs of the two crates.
+`shipper/` is a plain Cargo project (Rust 2024 edition): `cargo build --release`, and `cargo test`
+for the unit and flow tests, which need no database, store or kernel. `sh shipper/bench/run.sh`
+runs the whole path against a real kernel with Docker; `sh module/check.sh` checks the module. See
+[docs/developer/testing.md](docs/developer/testing.md).
 
 ## License
 

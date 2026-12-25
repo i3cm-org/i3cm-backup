@@ -1,5 +1,8 @@
 # i3cm-abnahme
 
+> **Kept for reference.** This bench belongs to an earlier design with a change journal and does not
+> build against the current shipper. The bench in use is [`shipper/bench/`](../shipper/bench/README.md).
+
 Acceptance bench for the i3cm backup journal, stage 1.
 
 The kernel part of the journal does not exist yet. This bench implements the capture and closing rules of an earlier kernel design as a PL/pgSQL stand-in on a small schema of the kernel's shape, puts parallel load on it, and checks that a restore from the journal alone reproduces the source database row by row. It is the test the kernel implementation has to pass later, and it is where the rules were tried out first.

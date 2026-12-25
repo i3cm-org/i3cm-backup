@@ -3,54 +3,46 @@
 ## Unit and flow tests
 
 ```sh
-cd shipper && cargo test     # unit tests and tests/flow.rs (end to end against an in-memory store)
-cd abnahme && cargo test     # comparison, tenant filter, SQL forms, purge rules
+cd shipper && cargo test
 ```
 
-They need no database, store or network. The flow tests run the shipper against an in-memory
-object store and a directory or mock source: sets, holders, new set, retire, replicas by pull and
-push, gaps, forks, tampering, `fetch` with tenant filter.
+They need no database, store or kernel. The flow tests (`tests/`) run the shipper against the
+in-memory kernel (`mock`) and an in-memory object store: sets, holders, new set, retire, snapshots,
+replicas, gaps, rewound sources, forks, tampering, `fetch` with tenant filter and earlier states,
+the drone's configuration and token, targets from the module and from tenants, records of runs and
+tasks, TLS.
 
-## Integration test of the shipper (`shipper/it/run.sh`)
-
-Starts two MinIO stores with Object Lock and PostgreSQL 17 with Docker Compose (or rootless Podman:
-`COMPOSE="podman compose"`), then runs the release binary: keys and holders, shipping, a lost
-state rebuilt from the target, `fetch` compared with the journal, a replica by pull and one by
-push, new set and retire (refused while locked), a tenant target, and tampering found by `fetch`.
+## Test bench against a real kernel (`shipper/bench/`)
 
 ```sh
-export I3CM_IT_DIR=/path/to/workdir          # holds compose.yaml and bin/i3cm-shipper
-sh shipper/it/run.sh                          # ALL OK at the end, or the failing step
-sh shipper/it/run.sh clean                    # removes containers and data
+sh shipper/bench/run.sh
+KERNEL_IMAGE=ghcr.io/i3cm-org/i3cm-kernel:<tag> sh shipper/bench/run.sh
 ```
 
-`PG_IMAGE` and `MINIO_IMAGE` override the images.
+Ships tenants of a real kernel to MinIO with Object Lock, fetches the sets, restores them with the
+kernel's own `restore` into a second instance and compares source and copy over the API, version by
+version. It also covers earlier states, redaction and purge, damaged directories, TLS, the drone
+image, the module `backup`, tenant targets, explicit transactions, a kernel upgrade within a set
+and a large content. It needs a Docker host, removes what it created, and ends with
+`N passed, M failed`. Variables and cases: [shipper/bench/README.md](../../shipper/bench/README.md).
 
-## Acceptance bench (`abnahme/`)
+Run it for every kernel version you want to support, and after every change to the source, the
+formats or `fetch`.
 
-`i3cm-abnahme` proves the backup end to end against a stand-in of the kernel journal:
+## Module check (`module/check.sh`)
 
-1. load a small business schema with parallel writers, while
-2. a cut is taken during the load;
-3. the export is restored into a second database by a reference restore that applies erasures,
-   skips removed tenants and lists tokens to be issued anew;
-4. the restored database is compared with the source table by table, at the cut;
-5. the same path is run through the shipper: ship to MinIO, `fetch`, restore, compare.
-
-It also covers a new set from a base, the tenant filter, a cut by time, and the modes of a full
-journal (read only, discard with a gap and an automatic new set) and the off switch of the
-stand-in. The table list comes from the database catalogue, so the same bench can later run
-against the real kernel. Details and the recorded results: [abnahme/README.md](../../abnahme/README.md).
-
-```sh
-sh abnahme/it/run.sh                          # needs bin/i3cm-abnahme and bin/i3cm-shipper in I3CM_IT_DIR
-```
-
-> **For kernel 0.12 (planned):** the bench switches from the journal stand-in to the kernel: load
-> through the kernel's API, backup through the drone, restore by the kernel's command, then the
-> same table-by-table comparison.
+Declaration tests, the logic of the page "Backup", the type check against the oldest supported
+kernel, packing (unsigned) and the kernel's own `module check`.
 
 ## Continuous integration
 
-**Planned:** every push runs format check, clippy and the unit and flow tests on the shared
-workflows of the organisation; the integration tests run on a test host with Podman.
+On every push the workflow `image` builds the drone image and checks it (user, no shell, read-only
+start, end on `SIGTERM`); the workflow `module` runs `module/check.sh` when the module or the drone
+manifest changed. The Rust tests, clippy and the bench do **not** run there yet: run them before a
+merge.
+
+## Earlier benches
+
+`abnahme/` and `shipper/it/` date from a stage at which a PostgreSQL stand-in played the kernel's
+part. They use commands and interfaces the shipper no longer has, so they neither build nor run
+against it; `shipper/bench/` has taken their place.

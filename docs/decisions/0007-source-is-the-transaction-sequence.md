@@ -22,3 +22,7 @@ Every write in i3cm creates new versions, nothing is overwritten. A separate cha
 ## Consequences
 
 The shipper on `main` still reads the earlier journal draft through a stand-in; it is being rebuilt against the kernel's routes. A source restored to an earlier state reuses numbers, which the shipper must detect; how it does so reliably (also across the upgrade that introduces the sequence) is not yet fixed.
+
+## Later
+
+2026-12-25: built. The shipper reads the kernel's routes; it detects a source that was rolled back by comparing the last transaction it read, and the tenant's `lifeId`, before it extends a chain (see [source.md](../developer/source.md)).

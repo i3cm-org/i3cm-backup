@@ -1,7 +1,7 @@
 # Documentation
 
-Where to start, by what you want to do. Each document says what is built on `main` and marks what
-is **planned** or **in progress** for kernel 0.12.
+Where to start, by what you want to do. The documents describe what is
+built on `main`, for kernel 0.12.8 and later; what is **planned** is marked so.
 
 | You want to | Read |
 |---|---|
@@ -14,10 +14,12 @@ is **planned** or **in progress** for kernel 0.12.
 | Run the backup next to an infrastructure backup | [operator/infrastructure-backup.md](operator/infrastructure-backup.md) |
 | Give a tenant a backup of its own | [tenant-admin/README.md](tenant-admin/README.md) |
 | Know what the shipper reads and what lies on a target | [developer/source.md](developer/source.md), [developer/formats.md](developer/formats.md) |
-| Test changes, run the acceptance bench | [developer/testing.md](developer/testing.md) |
+| Install the module `backup`: targets, holders and records as objects | [module/README.md](../module/README.md) |
+| Test changes, run the test bench | [developer/testing.md](developer/testing.md) |
 
 The crate READMEs are the full references: [shipper/README.md](../shipper/README.md) (configuration,
-target layout, alerts, every command) and [abnahme/README.md](../abnahme/README.md) (the bench).
+target layout, alerts, every command) and [shipper/bench/README.md](../shipper/bench/README.md) (the
+bench).
 Where a document and the code disagree, the code is right.
 
 ## Terms
@@ -32,7 +34,8 @@ Where a document and the code disagree, the code is right.
 | **Head state** | A signed object that names, per chain, how far the set is complete. |
 | **Exchange format** | The directory `fetch` writes and the kernel's restore reads. |
 | **Entry** | One transaction of one tenant in a chain: its number, hashes, commit time and changed rows. |
-| **Drone** | A program beside the kernel with an account of its own, started by `i3cm-start`, the deployment tool of i3cm. The shipper becomes one for kernel 0.12. |
+| **Drone** | A program beside the kernel with an account of its own, started by `i3cm-start`, the deployment tool of i3cm. The shipper is one. |
 | **Operator tenant** | The tenant from which an instance is operated; the drone's account lives there. |
 | **Redaction** | Overwriting named attributes of an object with replacement values while the object stays valid. |
-| **Kernel 0.12** | The next kernel release, which brings the transaction sequence and the backup routes. |
+| **Transaction sequence** (`seq`) | The number of a transaction within its tenant, without gaps, in commit order. |
+| **Backup scope** | The tenants a drone may read, set by the operator (`base:BackupScope`). |
