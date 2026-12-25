@@ -2189,7 +2189,7 @@ impl Shipper {
             // a snapshot drone fixes its point in the first round: every tenant up to its seq now
             if env.snapshot && live.st.snapshot.is_none() {
                 // a snapshot of nothing would be sealed at once and look like a finished backup
-                if mine.is_empty() {
+                if mine.iter().all(|t| t.purged) {
                     live.event(
                         "",
                         "backup.ship_error",
@@ -2387,10 +2387,12 @@ impl Shipper {
         }
         if self.failed.is_none() {
             for live in self.cur.iter_mut().chain(self.next.iter_mut()) {
+                let mut listed = true;
                 if source_known && !live.st.sealed {
                     let refs: Vec<&Tenant> = tenants.iter().filter(|t| live.st.snapshot.as_ref().is_none_or(|s| s.contains_key(&t.id))).collect();
                     if let Err(e) = live.write_tenants(&env, &refs, now).await {
                         live.events.push((String::new(), "backup.ship_error", "warn", format!("tenant list: {e:#}")));
+                        listed = false;
                     }
                 }
                 if !live.st.sealed
@@ -2425,7 +2427,9 @@ impl Shipper {
                     || (live.st.sealed && !live.st.sealed_heads)
                     || (live.st.written && (!live.behind || live.st.heads_at.is_none_or(|t| age(now, t) >= catching)))
                     || live.st.heads_at.is_none_or(|t| age(now, t) >= env.heads_interval);
-                if due && !(live.st.sealed && live.st.sealed_heads) {
+                // a head state with a snapshot point needs the list that names its tenants
+                let nameless = !listed && live.st.snapshot.is_some();
+                if due && !nameless && !(live.st.sealed && live.st.sealed_heads) {
                     match live.write_heads(&env, now, None, &trusted).await {
                         Ok(()) => rep.heads = true,
                         Err(e) => {
@@ -2464,6 +2468,12 @@ impl Shipper {
                     live.st.snapshot.as_ref().map_or(0, BTreeMap::len),
                     short.iter().take(10).copied().collect::<Vec<_>>().join(", ")
                 );
+                rep.errors.push(format!("backup.snapshot_incomplete: {detail}"));
+                alerts.push(alert("backup.snapshot_incomplete", "alarm", &env.name, None, now, detail));
+            }
+            // begun and sealed by an earlier version while the kernel listed no tenant
+            if live.st.sealed && live.st.snapshot.as_ref().is_some_and(BTreeMap::is_empty) {
+                let detail = format!("set {} is sealed but holds no tenant; begin a new snapshot with an unused prefix", live.st.set);
                 rep.errors.push(format!("backup.snapshot_incomplete: {detail}"));
                 alerts.push(alert("backup.snapshot_incomplete", "alarm", &env.name, None, now, detail));
             }
@@ -2644,25 +2654,37 @@ impl Shipper {
         let store = Sub::new(self.root.clone(), layout::set_prefix(set));
         let trusted = vec![self.env.signer.public_hex()];
         let keys = store.list("heads/", None).await?;
-        // the point stands from the first round that read the tenant list; head states before it
-        // (the kernel away, no tenant in the scope yet) carry none
-        let mut found = None;
-        for key in &keys {
-            let bytes = store.get(key).await?.context("heads listed but not found")?;
-            let mut body: HeadsBody = serde_json::from_slice(&Signed::open(&bytes, KIND_HEADS, &trusted)?)?;
-            if let Some(snap) = body.snapshot.take() {
-                found = Some((body, snap));
-                break;
-            }
+        if keys.is_empty() {
+            return Ok(None);
         }
-        let Some((body, snap)) = found else { return Ok(None) };
-        let (latest, _) = crate::replicate::latest_heads(&store, set, &trusted, now).await?;
-        let sealed = latest.is_some_and(|h| h.body.sealed);
-        // pseudonyms back to tenants: the tenant list of the set names them
+        // the point stands from the first round that read the tenant list, and every head state
+        // after it carries it; those before (the kernel away, no tenant in the scope yet) do not
+        let (latest, invalid) = crate::replicate::latest_heads(&store, set, &trusted, now).await?;
+        let latest = latest
+            .with_context(|| format!("set {set}: no valid head state to take the snapshot point from: {}", invalid.join("; ")))?
+            .body;
+        let Some(snap) = &latest.snapshot else { return Ok(None) };
+        // pseudonyms back to tenants: the tenant lists name them; the newest first, then those of
+        // the head states from the first on (a tenant may have left the scope since)
         let mut out = BTreeMap::new();
-        if let Some(t) = &body.tenants {
+        let mut read = BTreeSet::new();
+        let mut lists: Vec<ObjRef> = latest.tenants.iter().cloned().collect();
+        let mut older = keys.iter();
+        while out.len() < snap.len() {
+            let Some(t) = lists.pop() else {
+                let Some(key) = older.next() else { break };
+                let bytes = store.get(key).await?.with_context(|| format!("{key} listed but not found"))?;
+                let body: HeadsBody = Signed::open(&bytes, KIND_HEADS, &trusted)
+                    .and_then(|b| Ok(serde_json::from_slice(&b)?))
+                    .with_context(|| key.clone())?;
+                lists.extend(body.tenants);
+                continue;
+            };
+            if !read.insert(t.key.clone()) {
+                continue;
+            }
             let data = store.get(&t.key).await?.context("tenant list missing")?;
-            let plain = open_record(k, t, &data, &layout::tenants_context(&t.key))?;
+            let plain = open_record(k, &t, &data, &layout::tenants_context(&t.key))?;
             let list: TenantList = serde_json::from_slice(&plain)?;
             for row in list.tenants {
                 if let Some(id) = row["id"].as_str()
@@ -2672,6 +2694,14 @@ impl Shipper {
                 }
             }
         }
+        // a smaller point would be sealed as if it held every tenant
+        anyhow::ensure!(
+            out.len() == snap.len(),
+            "set {set}: its tenant lists name {} of the {} tenants of the snapshot; begin a new snapshot with an unused prefix",
+            out.len(),
+            snap.len()
+        );
+        let sealed = latest.sealed;
         Ok(Some((out, sealed)))
     }
 

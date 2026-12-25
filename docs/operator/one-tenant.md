@@ -131,7 +131,7 @@ snapshot fixes the last transaction of every tenant when it begins; what comes l
 ```sh
 sealed() { i3cm-shipper status --config backup.toml 2>/dev/null | jq -e '.state.cur.sealed' >/dev/null; }
 until sealed; do
-  i3cm-shipper once --config backup.toml --server $URL --token-file token
+  i3cm-shipper once --config backup.toml --server $URL --token-file token || true
   sleep 2
 done
 ```

@@ -1583,6 +1583,41 @@ async fn snapshot_of_no_tenant_is_not_begun() {
 }
 
 #[tokio::test]
+async fn a_snapshot_point_without_its_tenant_list_is_not_written() {
+    let mut w = World::new(&["inhouse"], false, |c| c.mode = config::Mode::Snapshot).await;
+    // the first head state refers to an empty list
+    w.round(later(60)).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    *w.store("inhouse").fail_puts_matching.lock().unwrap() = Some(("/tenants/".into(), u32::MAX));
+    let r = w.round(later(120)).await;
+    assert!(r[0].errors.iter().any(|e| e.contains("tenant list")) && !r[0].heads, "{r:?}");
+    *w.store("inhouse").fail_puts_matching.lock().unwrap() = None;
+    w.drone = None;
+    std::fs::remove_file(w.dir.path().join("state").join(format!("t-{}.json", keys::target_hash("inhouse")))).unwrap();
+    w.start();
+    for i in 0..3 {
+        w.round(later(180 + i * 60)).await;
+    }
+    let st = &w.shipper("inhouse").cur.as_ref().unwrap().st;
+    assert!(st.sealed && st.snapshot.as_ref().unwrap().contains_key(&a), "{:?}", st.snapshot);
+}
+
+#[tokio::test]
+async fn an_empty_sealed_snapshot_is_an_error() {
+    let mut w = World::new(&["inhouse"], false, |c| c.mode = config::Mode::Snapshot).await;
+    w.round(later(60)).await;
+    // as an earlier version left it
+    let live = w.d().shipper("inhouse").unwrap().cur.as_mut().unwrap();
+    live.st.snapshot = Some(Default::default());
+    live.st.sealed = true;
+    for i in 0..2 {
+        let r = w.round(later(120 + i * 60)).await;
+        assert!(r[0].errors.iter().any(|e| e.starts_with("backup.snapshot_incomplete")), "{r:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_round_says_when_the_tenant_list_was_not_read() {
     let mut w = World::new(&["inhouse"], false, |_| {}).await;
     let a = w.k.add_tenant("acme");

@@ -11,9 +11,10 @@
 - `once` ends with exit 1 and says why when the kernel's tenant list could not be read; its line per
   target counts the contents that still wait (`pending`).
 - A snapshot is not begun while the kernel lists no tenant (an account without a `BackupScope`);
-  before, an empty set was sealed at once and looked finished.
+  before, an empty set was sealed at once and looked finished. One left by an earlier version is
+  reported (`backup.snapshot_incomplete`); begin a new snapshot with an unused prefix.
 - A snapshot whose local state is lost finds its point again also when the first head states of the
-  set carry none.
+  set carry none, and stops with an error when it cannot name every tenant of the point.
 
 ### Documentation
 
