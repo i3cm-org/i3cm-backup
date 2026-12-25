@@ -1508,6 +1508,16 @@ def upgrade_case(dst, holder_pub, minio):
     unique value freed by that and given away again must not stop the restore."""
     docker("exec", f"{PFX}-pg", "psql", "-U", "postgres", "-c", "CREATE DATABASE upg")
     k = Kernel("upg", "upg", image=UPGRADE_FROM)
+    drones = []
+    try:
+        upgrade_steps(k, drones, dst, holder_pub, minio)
+    finally:
+        for d in drones:
+            d.stop()
+        k.stop()
+
+
+def upgrade_steps(k, drones, dst, holder_pub, minio):
     k.start()
     v_old = js(http("GET", k.base + "/v1/version")[2]).get("version")
     kops = k.init_tenant("ops", operator=True)
@@ -1525,7 +1535,7 @@ def upgrade_case(dst, holder_pub, minio):
         st, r = t.api("DELETE", f"/v1/objects/{gone[name]}")
         need(st == 200, f"delete the group {name}", r)
     st, r, _ = group(t, "Taken again")
-    need(st not in (200, 201), f"kernel {v_old} keeps the unique value of a deleted object taken", r)
+    need(st not in (200, 201) and "value.not_unique" in json.dumps(r), f"kernel {v_old} keeps the unique value of a deleted object taken", r)
 
     st, r = kops.api("POST", "/v1/drones", {"name": "bench-upg", "profiles": ["base:backupReader"], "ttl": 30})
     need(st in (200, 201), "drone account bench-upg", r)
@@ -1534,6 +1544,7 @@ def upgrade_case(dst, holder_pub, minio):
     st, r = k.op("PUT", f"/v1/operator/backup-scopes/{did}", {"tenants": [t.id]})
     need(st == 200, "scope of bench-upg", r)
     d = Drone("bench-upg", tok, "upg", "bench-upg", True, holder_pub, keygen("signing-keygen", "sign-upg.key"), minio)
+    drones.append(d)
     sh([SHIPPER, "init-bucket", "--config", d.config, "--target", d.target])
     d.start(k)
     before = d.caught_up(k, {t.id})["cur"]
@@ -1573,7 +1584,6 @@ def upgrade_case(dst, holder_pub, minio):
     check(st not in (200, 201) and "value.not_unique" in json.dumps(r), "the value in use is taken on the restored tenant", f"{st} {r}")
     st, r, _ = group(tr, "Left free")
     check(st in (200, 201), "the value nobody took again is free on the restored tenant", f"{st} {r}")
-    k.stop()
 
 
 # ---------------------------------------------------------------- a large content
@@ -1663,6 +1673,9 @@ def main():
             pass
         time.sleep(1)
     need(ready, "MinIO answers", docker("logs", "--tail", "20", f"{PFX}-minio", check_rc=False).stderr[-1500:])
+
+    if UPGRADE_FROM and docker("image", "inspect", UPGRADE_FROM, check_rc=False, quiet=True).returncode != 0:
+        docker("pull", UPGRADE_FROM)  # a wrong name ends the run here, not in the last cases
 
     src, dst = Kernel("src", "src"), Kernel("dst", "dst")
     src.start()

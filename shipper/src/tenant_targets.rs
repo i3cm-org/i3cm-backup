@@ -826,10 +826,18 @@ mod tests {
         // from 0.13.0-alpha.2 on also the row of the type table, with `deletedAt`
         let mut row = target("a", 4, "x");
         row["row"]["deletedAt"] = json!("2026-12-25T07:18:58Z");
-        let mut lines = vec![line(4, TARGET_TABLE, "closed", json!({"objectId": "a", "validFrom": 10})), row];
-        lines.extend(deletion(4, "a"));
+        // on its own, so that the rows of `object_state` do not hide what it does
+        let lines = vec![line(4, TARGET_TABLE, "closed", json!({"objectId": "a", "validFrom": 10})), row];
+        assert!(!marked.targets.is_empty() && !marked.holders.is_empty());
         apply(&mut marked, 4, &lines);
         assert!(marked.targets.is_empty() && marked.extra.is_empty());
+        let holders: Vec<String> = marked.holders.keys().cloned().collect();
+        for h in &holders {
+            let gone = json!({"objectId": h, "validFrom": 20, "deletedAt": "2026-12-25T07:18:58Z", "name": h, "recipient": R});
+            let closed = line(5, HOLDER_TABLE, "closed", json!({"objectId": h, "validFrom": 9}));
+            apply(&mut marked, 5, &[closed, line(5, HOLDER_TABLE, "opened", gone)]);
+        }
+        assert!(marked.holders.is_empty());
     }
 
     #[test]

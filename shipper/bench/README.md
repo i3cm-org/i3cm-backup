@@ -173,8 +173,8 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
     and by `backup:owner`), and a detach of `tasks:Task` by `backup:owner` (no `delete`) is tried
     as a dry run. Keys for the second target end its task; records older than the retention go,
     a full one stays. The rows of a deletion are checked (only `object_change`, `object_state` and,
-    from kernel 0.13.0-alpha.2 on, the type table `t_backup_run`), and over three passes of the retention no record that is not
-    full is written without another transaction.
+    from kernel 0.13.0-alpha.2 on, the type table `t_backup_run`), and over three
+    passes of the retention no record that is not full is written without another transaction.
 
     Then a **tenant target**: the module is activated in `acme`, whose admin (with
     `backup:admin`) creates a `backup:Target` with `scope = "tenant"` and a holder over the API.
