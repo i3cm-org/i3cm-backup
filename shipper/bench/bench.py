@@ -1199,6 +1199,11 @@ def module_case(holder_pub):
         log(f"detach of tasks:Task by backup:owner (dry run): {st} {json.dumps(r)[:300]}")
         check(st in (403, 404, 422) and "rights.denied" in json.dumps(r) and '"delete"' in json.dumps(r), "a detach needs delete on tasks:Task (backup:owner is refused)",
               f"{st} {json.dumps(r)[:300]}")
+        # the drone may delete tasks and records of runs, not targets: a target that carries a task
+        # it attached is no exception, whatever the kernel asks of a deletion
+        st, r = Tenant(k, "ops", tok).api("DELETE", f"/v1/objects/{t_late}?dry_run=true")
+        check(st in (403, 409, 422), "the drone may not delete a target that carries its task", f"{st} {json.dumps(r)[:400]}")
+        log(f"DELETE ?dry_run=true of a target with a task by the drone: {st} {json.dumps(r)[:300]}")
     # the fix: keys for modlate; the target runs, the task is detached
     put_secret("secret.s3-credentials", json.dumps({"mods": keys, "modlate": keys, "fromsettings": keys}), 10001, vol=vol)
     gone = wait(lambda: "modlate" in (status().get("targets") or []) and task_of(t_late) is None, "after the fix modlate runs and its task is detached", 200)
