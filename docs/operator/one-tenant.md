@@ -44,7 +44,7 @@ There is no published build yet. Build it from the tag, on a build host with Doc
 one static program out of the image:
 
 ```sh
-git clone --branch v0.1.0-alpha.4 https://github.com/i3cm-org/i3cm-backup
+git clone --branch v0.1.0-alpha.5 https://github.com/i3cm-org/i3cm-backup
 docker build -t i3cm-shipper i3cm-backup/shipper
 c=$(docker create i3cm-shipper /i3cm/i3cm-drone) && docker cp "$c:/i3cm/i3cm-drone" ./i3cm-shipper && docker rm "$c"
 ./i3cm-shipper --version

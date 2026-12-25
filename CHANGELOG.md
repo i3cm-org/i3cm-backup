@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.0-alpha.5 — 2026-12-25
+
+Checked against kernel 0.12.8 (the oldest supported) and 0.13.0-alpha.4, and against the kernel's
+branch that protects references.
+
 ### Changed
 
 - For kernels that protect references (a later 0.13): the page "Backup" names what refers to a target or holder
@@ -18,12 +23,13 @@
 
 ### Documentation
 
+- A guide for one backup and restore from start to end: `docs/operator/one-tenant.md`.
 - The exit codes of `i3cm-server restore`: a tenant that exists already is exit 1 with every kernel
   so far, not 3 from kernel 0.12.10 on.
 
 ### Tests
 
-- Checked against kernel 0.13.0-alpha.3 and 0.13.0-alpha.4: from 0.13.0-alpha.2 on a deletion also writes the
+- From kernel 0.13.0-alpha.2 on a deletion also writes the
   row of the type table, which the drone already takes; unit tests cover it.
 - The bench has a case with a kernel upgrade in the middle of a set (`BENCH_UPGRADE_FROM`).
 
