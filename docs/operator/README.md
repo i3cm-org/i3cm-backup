@@ -62,8 +62,7 @@ writes a signed acknowledgement back, which `run` reports as the replica's progr
   `backup.no_object_lock` (a target that does not take writes or has no lock),
   `backup.replica_behind`, and `backup.target_dead` from `watch`. The full list is in
   [shipper/README.md §8](../../shipper/README.md#8-alerts).
-- Nothing warns yet when a set grows older than its retention; plan new sets yourself (an alert
-  for it is **planned**).
+- `backup.retention_error`: the lock of a running set could not be renewed.
 - `watch --config F --target T` is the dead man's switch: run it from cron on a host other than the
   instance; exit 2 means the newest signed head state is too old or does not verify.
 
@@ -94,6 +93,7 @@ retired; see [sets-and-erasure.md](sets-and-erasure.md).
 
 - Running as a drone: [drone.md](drone.md)
 - Erasure, new sets, retiring old sets: [sets-and-erasure.md](sets-and-erasure.md)
+- One backup and restore from start to end: [one-tenant.md](one-tenant.md)
 - Restore: [restore.md](restore.md)
 - Infrastructure backup beside this one: [infrastructure-backup.md](infrastructure-backup.md)
 - Configuration, commands and limits: [shipper/README.md §6](../../shipper/README.md#6-configuration), [§9](../../shipper/README.md#9-commands), [§10](../../shipper/README.md#10-limits)

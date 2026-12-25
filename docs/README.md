@@ -9,6 +9,7 @@ is **planned** or **in progress** for kernel 0.12.
 | Run the shipper, set up targets, holders and replicas | [operator/README.md](operator/README.md), [operator/configuration.md](operator/configuration.md) |
 | Run the shipper as a drone under `i3cm-start`: image, secrets, token, volume | [operator/drone.md](operator/drone.md) |
 | Erase data from backups, retire old sets | [operator/sets-and-erasure.md](operator/sets-and-erasure.md) |
+| Take one backup before an upgrade or as a drill, and restore it | [operator/one-tenant.md](operator/one-tenant.md) |
 | Restore a tenant, or every tenant of an instance | [operator/restore.md](operator/restore.md) |
 | Run the backup next to an infrastructure backup | [operator/infrastructure-backup.md](operator/infrastructure-backup.md) |
 | Give a tenant a backup of its own | [tenant-admin/README.md](tenant-admin/README.md) |

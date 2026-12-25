@@ -4,9 +4,8 @@ A restore has two halves: `i3cm-shipper fetch` reads a set from a target and wri
 format, verified; the kernel's restore command builds the instance or a tenant from that
 directory, up to a chosen point.
 
-> **State.** `fetch` and `verify-export` are built. The kernel's restore command for this format
-> is part of kernel 0.12 (**in progress**); until then the acceptance bench has a reference
-> restore that plays its part against the stand-in.
+> **First time?** [one-tenant.md](one-tenant.md) walks through a whole backup and restore, step by
+> step. This page explains the two halves.
 
 ## Fetch
 
@@ -42,33 +41,36 @@ i3cm-shipper verify-export export
 - Details of the format, the state, the phases and skipped contents:
   [../../shipper/README.md](../../shipper/README.md).
 
-## The kernel's restore (kernel 0.12, in progress)
-
-The kernel restores one tenant per call from the directory, optionally under a new id and up to a
-transaction number of that tenant:
+## The kernel's restore
 
 ```sh
-i3cm-server restore --tenant NAME [--as NEW] --from DIR [--until SEQ]
+i3cm-server restore --from DIR [--tenant ID_OR_NAME]... [--as OLD=NEW]... [--until SEQ]
+                    [--phase rows|contents|all] [--complete] [--report FILE] [--revoke-credentials]
 ```
 
-- Exit codes: 0 restored; 1 a tenant failed, also when the instance holds it already by id or
-  name (`restore.tenant_exists` in the report; a later kernel may exit 3 when that is the only
-  kind of failure); 8 restored, but contents were missing and are lost (they answer `content.lost`); 9
-  the `--report` file could not be written. Run
+The kernel's documentation describes it in full
+([Restoring](https://github.com/i3cm-org/i3cm-base/blob/main/docs/operator/tokens-backup-fuse.md#restoring)).
+In short:
+
+- Without `--tenant` it restores every tenant of the directory. A tenant whose id or name the
+  instance holds is refused (`restore.tenant_exists`), the others go on; `--as` restores under a new
+  name and id.
+- Exit codes: 0 restored; 1 a tenant failed, also when the instance holds it already (a later kernel
+  may exit 3 when that is the only kind of failure); 8 restored, but contents were missing and are
+  lost (they answer `content.lost`); 9 the `--report` file could not be written. Run
   `i3cm-shipper verify-export --complete DIR` before it: exit 8 then means contents waived in the
   backup.
-- It checks first that the modules the backup needs are installed in the same or a newer version,
-  then writes the objects, applies erasures up to `--until`, recomputes what is derived and runs
-  the module sync.
-- `--until` counts per tenant. Restoring "to a point in time" means choosing the last
-  transaction number committed before that time; a time option for this is not yet decided.
-- Credentials for third-party systems are not in the backup and must be entered again.
-- **Tokens** (proposed, not yet confirmed). With `--as` or `--until`, the restored tenant's tokens are revoked and their number
-  reported; they are issued anew. With a plain restore they stay valid, and a token revoked after
-  the last backed-up state is valid again: revoke it once more after the restore.
-- **Requested of the kernel, not committed:** a list of tenants in one call (today "all" means one call per tenant), and a
-  two-phase restore as an option (current versions first, history afterwards); the full restore
-  stays the default.
+- The modules the tenant used must be installed in the same or a newer version. The instance must know every table
+  and column of the rows: restore into the same kernel version or a newer one.
+- `--until` is a transaction number of one tenant. To restore to a point in time, `fetch` with
+  `--until-time`, which finds the number per tenant.
+- **Two phases:** `--phase rows` makes the tenant usable, contents answer `503
+  content.not_restored` until `--phase contents --complete` has brought them.
+- **Tokens.** Under the same id they work as before, also one revoked after the last backed-up
+  state: revoke it once more. With `--as`, `--until` or `--revoke-credentials` all tokens and open
+  invitations of the tenant are revoked. Tokens of backup readers are always revoked.
+- Generators, credentials for third-party systems, module packages and the instance's own secrets are not
+  in the backup and are set up again.
 
 ## After a restore
 
@@ -76,7 +78,7 @@ i3cm-server restore --tenant NAME [--as NEW] --from DIR [--until SEQ]
   continue its targets. Start a new set (`new-set --force`) or a new target, so that the backup
   does not mix two histories.
 - Erasures up to `--until` are applied by the restore; later ones are listed in its report. Repeat
-  them before the instance is released. **Open question:** whether redactions after `--until`
-  are always applied, or listed like erasures.
+  them before the instance is released. The same holds for redactions: those after `--until` are
+  listed, not applied.
 - Run the comparison of your restore drill: the acceptance bench shows how
   ([../developer/testing.md](../developer/testing.md)).

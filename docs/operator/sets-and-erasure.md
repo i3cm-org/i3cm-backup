@@ -9,10 +9,10 @@ page explains how that serves erasure and how long data remain.
 1. **First set.** The first round on an empty target starts a set: a new data key, wrapped for
    every holder, and a signed descriptor.
 2. **Current set.** The shipper appends segments, contents and head states to it.
-3. **New set.** `new-set` (with `run` stopped) starts a successor that leaves out what was erased,
-   brings the old set up to the cut and marks it with its successor. From then on the shipper
-   writes only the new set; the old set's data key is removed from the instance, so only the
-   holders can open it.
+3. **New set.** `new-set` (with `run` stopped), a raised `policy.set.generation` or
+   `policy.set.max_age` starts a successor that leaves out what was erased. It is built beside the
+   running set; once it has caught up, the old set names it as its successor and gets nothing more, and
+   its data key is removed from the instance, so only the holders can open it.
 4. **Retire.** After the old set's retention has passed, `retire-set` (administrator's
    credentials) deletes it. It refuses everything that is still locked, and a set that no newer
    set has replaced: while a new set is still being built, the old one is the current set.
@@ -29,26 +29,27 @@ i3cm-shipper retire-set --config replica-admin.toml --target offsite --set <old 
 When data must be erased (a purged object, a removed tenant, a request under data protection law):
 
 1. The kernel erases the data in the instance; the backup records that as a change.
-2. Start a new set. On `main` it starts from a base cut of every chain without the purged rows;
-   for kernel 0.12 it reads every tenant from number 0 again (**in progress**) — what the kernel
-   has erased is no longer there to read.
+2. Start a new set. It reads every tenant from the beginning again; what the kernel has erased is
+   no longer there to read.
 3. Retire the old set on every target and replica once its retention allows.
 
 Only then are the erased data gone from this backup. Retention is a promise in both directions:
 nobody can delete a set earlier, so erased data stay in it until the lock ends.
 
-**Redaction** (overwriting named attributes of an object in place, kernel 0.12, **planned**)
+**Redaction** (overwriting named attributes of an object in place)
 reaches the backup as a new change with a new number and a new entry that names what was
 redacted; old entries are not rewritten. The old values stay in existing sets until a new set is
-started and the old one is retired; today the operator does both. Whether a redaction starts a new
-set automatically is an **open question**.
+started and the old one is retired. A redaction does not start a new set by itself; `status` counts
+redactions and purges per set, so that the operator can decide.
 
 ## Retention and new sets
 
-- Records are locked for `policy.lock.days` from the time they are written; the lock is not
-  extended. The descriptor and the holder files are renewed while the set lives.
-- A set older than `lock.days` therefore has records without a lock. Start a new set at least
-  every `lock.days`. On `main` nothing does that by itself; plan it.
+- Records are locked for `policy.lock.days`. While a set runs, the drone renews the lock of every record
+  that has less than half of it left, so a running set stays complete however old it is. A drone that
+  rests or is gone renews nothing.
+- A replaced or sealed set is no longer renewed: `lock.days` after its last renewal at the latest,
+  `retire-set` can delete it.
+- `policy.set.max_age` (off unless set) starts a new set by age; `new-set` starts one at once.
 - Choose `lock.days` from two sides: long enough to survive an attack that is noticed late, short
   enough that erasure becomes effective in time. State both dates in the erasure policy: when the
   old set is retired, and when the last infrastructure backup taken before the erasure expires
