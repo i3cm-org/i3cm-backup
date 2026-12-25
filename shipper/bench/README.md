@@ -191,12 +191,16 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
     change stream holds nothing of it, and a restore of that state equals the source and leaves no
     lock behind. Ended, all of it comes under the one `seq` of its end, is shipped and fetched
     within `BENCH_RSS_MAX_MIB` and restored with every content. One rolled back leaves nothing.
-16. **An upgrade within a set** (`BENCH_UPGRADE_FROM`): under the earlier kernel two groups are
+16. **Clones** (left out on kernels without the feature `clone`): a document is cloned, the clone
+    cloned again, and the source redacted with a replaced content, once after the drone shipped it
+    and once before. The clones share the content by its hash: they keep it in the set, in the
+    export and after the restore, and still name their sources.
+17. **An upgrade within a set** (`BENCH_UPGRADE_FROM`): under the earlier kernel two groups are
     created and deleted, and a drone ships the tenant. The same database then runs under the
     kernel under test, the name of one group is given to a new one, and the drone goes on with the
     same set, which still holds the rows of the deleted groups without their deletion mark. The
     set restores; the name in use is taken there and the other one is free.
-17. **A large content** (`BENCH_LARGE`): one content of 256 MiB (an upload session in parts) is
+18. **A large content** (`BENCH_LARGE`): one content of 256 MiB (an upload session in parts) is
     shipped, fetched and restored with its hash; the peak resident memory of the drone and of
     `fetch` stays within `BENCH_RSS_MAX_MIB`.
 

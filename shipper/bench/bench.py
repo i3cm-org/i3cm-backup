@@ -1531,6 +1531,81 @@ def transaction_case(src, dst, reader, holder_pub, minio):
     check(not wrong, f"all {len(made)} contents of the transaction are there with their hashes", f"{len(wrong)} wrong: {wrong[:3]}")
 
 
+# ---------------------------------------------------------------- clones
+
+
+def clone_case(src, dst, reader, holder_pub, minio):
+    """Cloned objects (kernels with the feature `clone`): a clone shares its content with its
+    source by the hash and links to it. A redaction of the source must not take the content from
+    the clone, neither in the set nor in an export, whether the drone had shipped it or not."""
+    st, _, v = http("GET", src.base + "/v1/version")
+    if "clone" not in (js(v).get("features") or []):
+        log("this kernel has no clone operation: the case is left out")
+        return
+    t = src.init_tenant("clones")
+
+    def clone(oid, title=None):
+        op = {"op": "clone", "id": oid, "ref": "c"}
+        if title:
+            op["types"] = {DOC: {"title": title}}
+        return t.order([op], f"clone {oid}")["created"]["c"]
+
+    def redact(oid):
+        new = b"removed\n"
+        body = {"object": oid, "reason": "bench redaction",
+                "attributes": {f"{DOC}.title": "xxx", f"{DOC}.contentHash": f"sha256:{sha(new)}"}, "texts": {TEXT: "xxx"},
+                "content": {"ticket": t.upload(new, "removed.txt", "text/plain"), "deleteBlob": True,
+                            "mediaType": "text/plain", "filename": "removed.txt"}}
+        st_, x = src.op("POST", f"/v1/operator/tenants/{t.id}/redact", body)
+        need(st_ == 200, "redact the source of a clone", x)
+
+    def content(who, oid):
+        c, _, b = who.raw(f"/v1/objects/{oid}/content")
+        return sha(b) if c == 200 else c
+
+    def source_of(who, oid):
+        c, x = who.api("GET", f"/v1/objects/{oid}/ends/clonedFrom")
+        return c == 200 and x
+
+    datas = [b"early " + os.urandom(3000), b"late " + os.urandom(3000)]
+    early = t.create("Early", (b"first version", "e.bin", "application/octet-stream"), "text of early")
+    t.update(early, content=(datas[0], "e.bin", "application/octet-stream"))
+    c1 = clone(early, "Clone of early")
+    c2 = clone(c1)
+    did, tok = reader("bench-clone", {"tenants": [t.id]})
+    d = Drone("bench-clone", tok, "clones", "bench-clone", True, holder_pub, keygen("signing-keygen", "sign-clone.key"), minio)
+    sh([SHIPPER, "init-bucket", "--config", d.config, "--target", d.target])
+    d.start(src)
+    d.caught_up(src, {t.id})
+    d.stop()
+    # while the drone stands: one more pair, and both sources are redacted
+    late = t.create("Late", (datas[1], "l.bin", "application/octet-stream"), "text of late")
+    c3 = clone(late, "Clone of late")
+    redact(early)
+    redact(late)
+    want = {c1: sha(datas[0]), c2: sha(datas[0]), c3: sha(datas[1])}
+    need(all(content(t, o) == h for o, h in want.items()), "the kernel keeps the contents of the clones", {o: content(t, o) for o in want})
+    ids = [early, late, *want]
+    snap = t.snapshot(ids)
+    links = {o: source_of(t, o) for o in want}
+    need(all(s_ in json.dumps(links[o]) for o, s_ in ((c1, early), (c2, c1), (c3, late))), "every clone names its source", links)
+    d.start(src)
+    d.caught_up(src, {t.id})
+    d.stop()
+    out, rc, rep, err = d.fetch("clones")
+    rcv, ov = verify_export(out)
+    check(rc == 0 and rep.get("ok") and rcv == 0, "fetch of clones whose sources were redacted, verified",
+          f"{rc} {rcv} {json.dumps(rep)[:400]} {err[-300:]} {ov[-300:]}")
+    rc, report, o = restore(dst, out, "--as", "clones=clones-r", name="clones")
+    check(rc == 0, "restore of the clones", o[-600:])
+    r = Tenant(dst, "clones-r", dst.token("clones-r"))
+    same("the restored clones and sources equal the source (versions, contents, texts)", snap, r, ids)
+    got = {o_: content(r, o_) for o_ in want}
+    check(got == want, "every clone has its content after the redaction of its source", got)
+    back = {o_: source_of(r, o_) for o_ in want}
+    check(all(s_ in json.dumps(back[o_]) for o_, s_ in ((c1, early), (c2, c1), (c3, late))), "every restored clone names its source", back)
+
+
 # ---------------------------------------------------------------- an upgrade within a set
 
 
@@ -2274,6 +2349,7 @@ def main():
         optional("the module backup", module_case, holder_pub)
     if TX_FILES:
         optional("an explicit transaction", transaction_case, src, dst, reader, holder_pub, minio)
+    optional("clones", clone_case, src, dst, reader, holder_pub, minio)
     if UPGRADE_FROM:
         optional("an upgrade within a set", upgrade_case, dst, holder_pub, minio)
     if LARGE:
