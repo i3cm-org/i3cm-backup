@@ -14,7 +14,7 @@ built on `main`, for kernel 0.12.8 and later; what is **planned** is marked so.
 | Run the backup next to an infrastructure backup | [operator/infrastructure-backup.md](operator/infrastructure-backup.md) |
 | Give a tenant a backup of its own | [tenant-admin/README.md](tenant-admin/README.md) |
 | Know what the shipper reads and what lies on a target | [developer/source.md](developer/source.md), [developer/formats.md](developer/formats.md) |
-| Install the module `backup`: targets, holders and records as objects | [module/README.md](../module/README.md) |
+| Install the module `backup`: targets, holders and records as objects (no signed package yet) | [module/README.md](../module/README.md) |
 | Test changes, run the test bench | [developer/testing.md](developer/testing.md) |
 
 The crate READMEs are the full references: [shipper/README.md](../shipper/README.md) (configuration,

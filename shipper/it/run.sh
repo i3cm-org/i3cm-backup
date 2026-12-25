@@ -1,5 +1,6 @@
 #!/bin/sh
 # Integration test of i3cm-shipper against MinIO with Object Lock and a PostgreSQL stand-in journal.
+# Kept for reference: it uses commands the shipper no longer has; the bench in use is shipper/bench/run.sh.
 # Runs in its own directory (default /opt/i3cm-test/backup); `run.sh clean` removes everything.
 set -eu
 # container tool: "docker compose" (default) or "podman compose" for rootless Podman

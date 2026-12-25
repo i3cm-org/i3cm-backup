@@ -17,7 +17,8 @@ that tenant's changes, under holders of the tenant's choosing.
 
 ## How a tenant gets one
 
-**With the module `backup`** active in the tenant:
+**With the module `backup`** installed in the operator tenant and active in the tenant, and the
+tenant in the drone's scope:
 
 1. The tenant's administrator (profile `backup:admin`) provides a bucket with Object Lock, creates
    holder keys on machines of their own (`i3cm-shipper holder-keygen`), and creates the
@@ -34,14 +35,19 @@ takes effect with the next set. After a change of endpoint or bucket the target 
 operator's entry follows, then a new set begins there. Limits and names:
 [module/README.md](../../module/README.md).
 
-**Without the module**, the shipper run by hand takes a tenant target from its configuration file
-([../operator/configuration.md](../operator/configuration.md)): the administrator hands bucket,
-credentials and the holders' recipients to the operator, who adds the target.
+**Without the module in the operator tenant**, the operator adds the target to the drone's settings
+or, for a shipper run by hand, to its configuration file
+([../operator/configuration.md](../operator/configuration.md)); the administrator hands over
+bucket, credentials and the holders' recipients.
 
-Retiring old sets is done by whoever holds the bucket's administrator credentials
+**Erasure.** Erased data leave the backup with a new set. It begins when `set.generation` in the
+target's `policy` is raised, or by age with `set.max_age`, at most once a day. Retiring old sets is done by whoever holds the bucket's administrator credentials
 ([../operator/sets-and-erasure.md](../operator/sets-and-erasure.md)).
 
 ## What the tenant does not see yet
 
 Records of runs and tasks lie in the operator tenant only. The tenant's administrator sees nothing
-of the backup's state in the tenant: ask the operator, or check the bucket with `watch` or `sets`.
+of the backup's state in the tenant: ask the operator, or check
+the bucket with `watch` or `sets`. Both need a configuration file that names the target, with read
+access to the bucket and the drone's public signing key in `trusted_heads_keys`; the operator can
+give you the key.

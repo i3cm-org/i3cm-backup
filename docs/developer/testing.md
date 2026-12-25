@@ -22,8 +22,10 @@ KERNEL_IMAGE=ghcr.io/i3cm-org/i3cm-kernel:<tag> sh shipper/bench/run.sh
 Ships tenants of a real kernel to MinIO with Object Lock, fetches the sets, restores them with the
 kernel's own `restore` into a second instance and compares source and copy over the API, version by
 version. It also covers earlier states, redaction and purge, damaged directories, TLS, the drone
-image, the module `backup`, tenant targets, explicit transactions, a kernel upgrade within a set
-and a large content. It needs a Docker host, removes what it created, and ends with
+image, the module `backup`, tenant targets and a large content; with a kernel from 0.13 on explicit
+transactions, and with `BENCH_UPGRADE_FROM` a kernel upgrade within a set. Without variables it
+builds and tests kernel 0.12.8. It needs a Docker host with network access, Rust, git, OpenSSL and
+Python 3 (node 22.18 or later for the module), removes what it created, and ends with
 `N passed, M failed`. Variables and cases: [shipper/bench/README.md](../../shipper/bench/README.md).
 
 Run it for every kernel version you want to support, and after every change to the source, the

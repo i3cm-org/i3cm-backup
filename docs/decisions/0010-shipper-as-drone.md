@@ -1,6 +1,6 @@
 # 0010 — The shipper runs as a drone
 
-- Status: accepted in part (points 3 and 4 proposed or open)
+- Status: accepted (points 3 and 4 were open when it was written, see Later)
 - Date: 2026-12-05
 
 ## Context
@@ -24,4 +24,4 @@ Backup credentials and keys never enter the kernel. The drone must stream large 
 
 ## Later
 
-2026-12-25: built. Point 3 as proposed, with the profile `base:backupReader` and a `base:BackupScope`. Point 4: the module `backup` holds targets, holders and records of runs; positions and keys stay with the drone, and transactions that only write such records do not lead to further records (see [module/README.md](../../module/README.md)).
+2026-12-25: built. Point 3: an ordinary drone account with the profile `base:backupReader` and a `base:BackupScope`; how long its token lives is up to the deployment, the drone takes a new one while it runs. Point 4: the module `backup` holds targets, holders and records of runs; positions and keys stay with the drone, and transactions that only write such records do not lead to further records (see [module/README.md](../../module/README.md)).

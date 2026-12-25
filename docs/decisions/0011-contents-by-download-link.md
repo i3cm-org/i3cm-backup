@@ -27,3 +27,7 @@ learns a hash fetch the file, and would make hashes worth hiding everywhere.
 The shipper never builds links itself, and hashes do not appear in addresses, logs or messages.
 The right that lets the credential use these routes is proposed in
 [0010](0010-shipper-as-drone.md).
+
+## Later
+
+2026-12-25: built. The right is the profile `base:backupReader`.

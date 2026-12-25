@@ -24,3 +24,7 @@ Old values stay readable in existing sets until they are retired; nothing remove
 **Open questions:** (1) Does a restore up to a point before a redaction apply it anyway (always apply all redactions), or only those up to its end point, listing later ones for the operator to repeat? (2) Should a redaction start a new set automatically (a switch per target), and how soon must the old set go?
 
  The form of redaction itself is provisional; if it changes, this record will be superseded.
+
+## Later
+
+2026-12-25: built. A restore applies the redactions up to its end point and lists later ones in its report (see [restore.md](../operator/restore.md)). A redaction starts no new set by itself; the operator decides (see [sets-and-erasure.md](../operator/sets-and-erasure.md)).

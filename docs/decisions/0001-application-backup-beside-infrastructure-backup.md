@@ -23,3 +23,7 @@ A database cluster backup with a write-ahead log archive restores a whole instan
 ## Consequences
 
 Two backups to run and to watch in production. Erasure is complete only when both have let go of the erased data, so both retentions belong in the erasure policy.
+
+## Later
+
+2026-12-25: built that way. The kernel has no switch: the backup is off when no shipper runs, and a shipper that falls behind does not hold up the instance.
