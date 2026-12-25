@@ -9,7 +9,7 @@
 
 ### Tests
 
-- Checked against kernel 0.13.0-alpha.2: a deletion there also writes the row of the type table,
+- Checked against kernel 0.13.0-alpha.3: from 0.13.0-alpha.2 on a deletion also writes the row of the type table,
   which the drone already takes; unit tests cover it.
 - The bench has a case with a kernel upgrade in the middle of a set (`BENCH_UPGRADE_FROM`).
 
