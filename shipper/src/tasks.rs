@@ -27,7 +27,8 @@
 //! * **Reserved part:** a version of `tasks` may refuse a part `tasks:Task` on an object of another
 //!   module's type to anyone but that module's bearer (`tasks.part_reserved`). A
 //!   drone counts as the bearer only where the kernel registers its account with the module
-//!   (`base:Registered`). Otherwise the drone changes no task in that run and
+//!   (`base:Registered`). Otherwise the drone changes no task in that run
+//!   (a task attached under an earlier `tasks` stays until a person takes it off) and
 //!   tries again after [`RESERVED_PAUSE`] (logged once); the cause stays visible as an alert and
 //!   in the records of runs.
 
@@ -92,7 +93,7 @@ struct OwnFile {
 }
 
 /// Whether a refusal is about the role, by its error id: the attribute `role` is unknown (`tasks`
-/// before 0.7), or only the module's carrier may write it (a kernel that does not register the drone with its module).
+/// before 0.7), or only the module's bearer may write it (a kernel that does not register the drone with its module).
 pub fn refuses_role(e: &ApiError) -> bool {
     match e.id() {
         "attribute.unknown" => e.attribute() == Some("role"),

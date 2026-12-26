@@ -5,7 +5,8 @@
 ### Known limits
 
 - With `tasks` 0.7 or later the drone attaches no task to a target (`tasks.part_reserved`) until the
-  kernel registers a drone's account with its module. The backup runs on, and the alert stays in the
+  kernel registers a drone's account with its module, and cannot detach one it attached before an
+  upgrade of `tasks`: the administrator of the operator tenant takes it off by hand. The backup runs on, and the alert stays in the
   log, at the webhook and in the records of runs.
 
 ### Documentation

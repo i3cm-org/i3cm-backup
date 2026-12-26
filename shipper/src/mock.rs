@@ -11,7 +11,7 @@
 //! (`create`, `update`, `attach`, `detach`, `unlink` of an end, `delete`). Every order becomes a
 //! transaction of the operator tenant with rows `object_change`, `object_type` and the type
 //! table, as the kernel writes them. `tasks` can behave as before 0.7 (no attribute `role`) or as
-//! a `tasks` that reserves the role for the module's carrier.
+//! a `tasks` that reserves the role for the module's bearer.
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};

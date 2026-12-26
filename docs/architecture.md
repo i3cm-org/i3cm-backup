@@ -39,7 +39,7 @@ backup of the database cluster and the file store (see
   signed acknowledgements back, so the shipper sees how far each replica is.
 - **Module `backup`.** Optional. With it, targets and holders are objects in the operator tenant
   (and in a tenant that wants a backup of its own), the drone writes records of its runs and
-  attaches a task where a person must act, and the page "Backup" shows them. Positions and keys
+  attaches a task where a person must act (where the module `tasks` lets it), and the page "Backup" shows them. Positions and keys
   stay with the shipper. See [module/README.md](../module/README.md).
 - **Restore.** `fetch` reads a set from any target, verifies it without trusting the store and
   writes the exchange format; the kernel's restore command builds the instance or single tenants

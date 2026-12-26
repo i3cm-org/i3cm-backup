@@ -71,7 +71,8 @@ a minute, once the round under way has ended: it reads no changes, writes nothin
 (no segments, contents or head states) and renews no retention. That holds for every target of the
 drone, those of tenants as well. So that nobody forgets it, the alarm `backup.paused` stays open
 meanwhile, in `status` and the webhook, and with the module `backup` in the records of runs and as a
-task on every target of the operator tenant. An independent `watch` raises `backup.target_dead`
+task on every target of the operator tenant (where `tasks` lets the drone attach one, see
+[configuration.md](configuration.md#targets-from-the-module-backup)). An independent `watch` raises `backup.target_dead`
 after its time, as for a drone that is gone.
 
 With `paused: false` the drone goes on where it stopped; nothing is lost as long as the kernel keeps

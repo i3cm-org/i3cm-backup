@@ -114,7 +114,7 @@ message in `subject`, and detaches it once the cause is gone. Whoever holds `bac
 in the views of the module `tasks`.
 
 `tasks` 0.6 has no attribute `role` (`attribute.unknown`), and `tasks` 0.7 and later reserve the
-role for the module's own carrier (`tasks.role_reserved`). The
+role for the module's bearer (`tasks.role_reserved`). The
 drone then attaches the task without a role while it runs and logs this once; such a task is
 found in the target's room, not by the role, and a person may close it: it then stays closed
 until the cause changes (another message). Unreachable after the retries means: no write to the

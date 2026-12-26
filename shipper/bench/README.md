@@ -168,7 +168,11 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
     `I3CM_SHIPPER_SHORT_RETENTION=1`, which also makes a full record due every 30 s) takes its targets from the objects and ignores the
     settings' target with a hint, writes a full `backup:Run` with every tenant of its scope and
     further records on progress, and attaches `tasks:Task` to the target that is not ready
-    (`tasks` 0.6: without a role). The page's list queries run against the kernel (`where=full =
+    (`tasks` 0.6: without a role). Where `tasks` 0.7 or later refuses it (`tasks.part_reserved`), the
+    run checks that the drone's account is indeed not registered with the module, that the drone
+    says so and that the alert stands in the records of runs; the operator then attaches a task and
+    takes it off again, so that the refused deletion of a target with a task is tried either way,
+    and the checks of the drone's own task are left out. The page's list queries run against the kernel (`where=full =
     true`; `attr=at&from=…&desc=true` paged with `after`; `DELETE …?dry_run=true` by the operator
     and by `backup:owner`), and a detach of `tasks:Task` by `backup:owner` (no `delete`) is tried
     as a dry run. Keys for the second target end its task; records older than the retention go,
@@ -183,7 +187,7 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
     where it is fetched and restored as `acme-tt` and compared. A bucket changed by the tenant's
     admin gives `backup.target_not_ready`; changed back, the target runs again. With `paused` in the
     drone's `base:DroneConfig` (left out on kernels before 0.13) the alarm `backup.paused` and a
-    task on `mods` appear and nothing is written to the target; taken back, both end and it is
+    task on `mods` (unless refused as above) appear and nothing is written to the target; taken back, both end and it is
     written again. Deleted, it gets a
     last head state and nothing is written after it.
 15. **An explicit transaction** (`BENCH_TX_FILES`; left out on kernels before 0.13): a transaction

@@ -1170,6 +1170,9 @@ def module_case(holder_pub):
     if reserved:
         task = None
         log("tasks reserves the part: " + " | ".join(refused())[:900])
+        account = objects(ops, [did])
+        check(account and not attrs(account[0], "base:Registered"),
+              "tasks refuses only a drone whose account is not registered with its module", json.dumps(account)[:600])
         check(any("tasks.part_reserved" in l_ for l_ in refused()) and task_of(t_late) is None, "tasks refuses the drone the part (tasks.part_reserved), none is attached")
         check(wait(lambda: any("target_not_ready" in json.dumps(r_.get("alerts")) for r_ in runs() if r_.get("target") == "modlate"),
                    "without a task the alert stands in the records of runs"), "without a task the alert stands in the records of runs")
@@ -1229,9 +1232,10 @@ def module_case(holder_pub):
         ops.order([{"op": "unlink", "id": t_late, "end": "assignees"}, {"op": "detach", "id": t_late, "type": "tasks:Task"}], "the operator takes the task off again")
     # the fix: keys for modlate; the target runs, the task is detached
     put_secret("secret.s3-credentials", json.dumps({"mods": keys, "modlate": keys, "fromsettings": keys}), 10001, vol=vol)
-    gone = wait(lambda: "modlate" in (status().get("targets") or []) and task_of(t_late) is None, "after the fix modlate runs and its task is detached", 200)
+    name_ = "after the fix modlate runs" + ("" if reserved else " and its task is detached")
+    gone = wait(lambda: "modlate" in (status().get("targets") or []) and task_of(t_late) is None, name_, 200)
     if gone:
-        check(True, "after the fix modlate runs and its task is detached")
+        check(True, name_)
     # retention: records older than run_retention (1 min) go, the newest full one of a target stays
     if later and full:
         old = {r_["_id"] for r_ in later}
