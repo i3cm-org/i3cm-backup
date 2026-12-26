@@ -7,8 +7,8 @@
 - The names of a set on the target are compared before the start probes: on a target of another
   drone or instance the drone now writes no probe either and aborts no upload left open there.
   This also holds for a drone with a state whose target was moved to such a bucket.
-- When a descriptor on the target cannot be read, the drone writes nothing in that round
-  (`backup.ship_error`) instead of deciding without it whose the target is.
+- When the drone starts and cannot read the descriptor that says whose the target is, it writes
+  nothing (`backup.ship_error`) instead of deciding without it.
 
 ## 0.1.0-alpha.6 — 2026-12-26
 

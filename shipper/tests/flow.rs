@@ -980,6 +980,21 @@ async fn empty_volume_starts_a_new_set_naming_the_old_one() {
     assert_eq!(set_keys(&w, "inhouse", &old).await, before, "nothing written to the old set");
     assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0), "the new set from seq 1");
 
+    // the volume is lost again and the oldest set can no longer be read: the newest one is the
+    // drone's own, so that holds nothing up
+    w.drone = None;
+    std::fs::remove_dir_all(w.dir.path().join("state")).unwrap();
+    std::fs::remove_dir_all(w.dir.path().join("keys")).unwrap();
+    *w.store("inhouse").fail_gets_matching.lock().unwrap() = Some((layout::set_prefix(&old), u32::MAX));
+    w.start();
+    let r = w.round(later(150)).await;
+    assert!(r[0].errors.is_empty(), "{r:?}");
+    let third = w.shipper("inhouse").state.set().unwrap().to_string();
+    assert!(third != new && third != old);
+    let d = i3cm_shipper::sets::descriptor_self(&*w.store("inhouse"), &third).await.unwrap().unwrap();
+    assert_eq!(d.predecessor.as_deref(), Some(new.as_str()));
+    *w.store("inhouse").fail_gets_matching.lock().unwrap() = None;
+
     // another drone name: nothing written, target_foreign
     let mut w2 = World::new(&["inhouse"], true, |c| c.drone = Some("other-drone".into())).await;
     w2.stores.insert("inhouse".into(), w.store("inhouse"));

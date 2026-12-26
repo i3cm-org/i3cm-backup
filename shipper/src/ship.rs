@@ -1981,7 +1981,17 @@ impl Shipper {
         // a lost state: the descriptors on the target say whose sets they are
         let mut predecessor = None;
         for set in crate::sets::list(&*self.root).await?.into_iter().rev() {
-            let Some(d) = crate::sets::descriptor_named(&*self.root, &set).await? else { continue };
+            let d = match crate::sets::descriptor_named(&*self.root, &set).await {
+                Ok(Some(d)) => d,
+                Ok(None) => continue,
+                // whose the target is, is not known yet: a failed read is no answer
+                Err(e) if predecessor.is_none() => return Err(e),
+                // known: an old set that cannot be read (archived, refused) holds nothing up
+                Err(e) => {
+                    tracing::warn!(target = %name, set = %set, "an older set is passed over: {e:#}");
+                    continue;
+                }
+            };
             if d.target != name {
                 continue;
             }
