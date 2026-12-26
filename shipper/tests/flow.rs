@@ -1014,7 +1014,7 @@ async fn a_renamed_drone_does_not_write_on_into_its_set() {
         w.round(later(120 + 60 * i as i64)).await;
         assert!(w.has_alert("inhouse", "backup.target_foreign"));
         assert_eq!(set_keys(&w, "inhouse", &set).await, before, "nothing written under another name");
-        assert_eq!(sets_on(&w, "inhouse").await, [set.clone()], "no new set");
+        assert_eq!(sets_on(&w, "inhouse").await, std::slice::from_ref(&set), "no new set");
     }
     w.drone = None;
     w.cfg.drone = drone;
