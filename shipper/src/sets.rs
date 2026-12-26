@@ -104,11 +104,16 @@ pub async fn descriptor_self(root: &dyn ObjectStore, set: &str) -> Result<Option
     let Some(bytes) = root.get(&(layout::set_prefix(set) + layout::DESCRIPTOR)).await? else {
         return Ok(None);
     };
-    let s: Signed = serde_json::from_slice(&bytes).context("not a signed object")?;
+    descriptor_of(&bytes, set).map(Some)
+}
+
+/// The same from the bytes of the descriptor.
+pub fn descriptor_of(bytes: &[u8], set: &str) -> Result<SetDescriptor> {
+    let s: Signed = serde_json::from_slice(bytes).context("not a signed object")?;
     let claimed: SetDescriptor = serde_json::from_slice(&s.body).with_context(|| format!("descriptor of set {set}"))?;
-    let d: SetDescriptor = serde_json::from_slice(&Signed::open(&bytes, KIND_SET, std::slice::from_ref(&claimed.signing_key))?)?;
+    let d: SetDescriptor = serde_json::from_slice(&Signed::open(bytes, KIND_SET, std::slice::from_ref(&claimed.signing_key))?)?;
     anyhow::ensure!(d.v == layout::VERSION && d.set == set, "descriptor of set {set}: other version or set");
-    Ok(Some(d))
+    Ok(d)
 }
 
 /// The key to read a set: none needed for a plain set; for an encrypted one, the data key

@@ -984,7 +984,7 @@ async fn empty_volume_starts_a_new_set_naming_the_old_one() {
     let mut w2 = World::new(&["inhouse"], true, |c| c.drone = Some("other-drone".into())).await;
     w2.stores.insert("inhouse".into(), w.store("inhouse"));
     w2.start();
-    let real = |w: &World| w.store("inhouse").keys().into_iter().filter(|k| !k.starts_with("probe/")).collect::<Vec<_>>();
+    let real = |w: &World| w.store("inhouse").keys().into_iter().collect::<Vec<_>>();
     let n = real(&w);
     w2.k.add_tenant("acme");
     w2.round(later(180)).await;
@@ -1015,6 +1015,7 @@ async fn a_renamed_drone_does_not_write_on_into_its_set() {
     w.round(later(60)).await;
     let set = w.shipper("inhouse").state.set().unwrap().to_string();
     let before = set_keys(&w, "inhouse", &set).await;
+    let all = w.store("inhouse").keys().len();
     let (drone, instance) = (w.cfg.drone.clone(), w.cfg.instance.clone());
     w.k.put_object(&a, "y", None);
     for (i, (d, n)) in [(Some("renamed".to_string()), instance.clone()), (drone.clone(), "renamed".to_string())]
@@ -1028,6 +1029,7 @@ async fn a_renamed_drone_does_not_write_on_into_its_set() {
         w.round(later(120 + 60 * i as i64)).await;
         assert!(w.has_alert("inhouse", "backup.target_foreign"));
         assert_eq!(set_keys(&w, "inhouse", &set).await, before, "nothing written under another name");
+        assert_eq!(w.store("inhouse").keys().len(), all, "no probe either");
         assert_eq!(sets_on(&w, "inhouse").await, std::slice::from_ref(&set), "no new set");
     }
     w.drone = None;

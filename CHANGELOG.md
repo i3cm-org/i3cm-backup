@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- The names of a set on the target are compared before the start probes: on a target of another
+  drone or instance the drone now writes no probe either and aborts no upload left open there.
+
 ## 0.1.0-alpha.6 — 2026-12-26
 
 Checked against kernel 0.12.8 (the oldest supported) and 0.13.0-beta.1, and against the kernel's
