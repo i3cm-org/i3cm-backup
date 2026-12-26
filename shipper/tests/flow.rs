@@ -1118,9 +1118,34 @@ async fn an_unfinished_snapshot_moved_to_an_empty_store_is_reported() {
     for i in 0..3 {
         w.round(later(300 + i * 60)).await;
     }
+    assert!(!w.has_alert("inhouse", "backup.snapshot_incomplete"));
     let now = &w.shipper("inhouse").cur.as_ref().unwrap().st;
     assert!(now.sealed && now.set == st.set && now.snapshot == st.snapshot);
     assert_eq!(w.fetched("inhouse", &a).await.len(), point);
+}
+
+/// The state is there, but the key of its set is gone: one round fails and says so, the next begins a
+/// new set that names the old one.
+#[tokio::test]
+async fn a_lost_key_with_the_state_kept_begins_a_new_set() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    w.round(later(60)).await;
+    let old = w.shipper("inhouse").state.set().unwrap().to_string();
+    let before = set_keys(&w, "inhouse", &old).await;
+    w.drone = None;
+    std::fs::remove_dir_all(w.dir.path().join("keys")).unwrap();
+    w.start();
+    let r = w.round(later(120)).await;
+    assert!(r[0].errors.iter().any(|e| e.contains("set-key")), "{r:?}");
+    let r = w.round(later(180)).await;
+    assert!(r[0].errors.is_empty(), "{r:?}");
+    let new = w.shipper("inhouse").state.set().unwrap().to_string();
+    let d = i3cm_shipper::sets::descriptor_self(&*w.store("inhouse"), &new).await.unwrap().unwrap();
+    assert!(new != old && d.predecessor.as_deref() == Some(old.as_str()));
+    assert_eq!(set_keys(&w, "inhouse", &old).await, before, "nothing written to the old set");
+    assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0), "complete from seq 1");
 }
 
 /// The state is there, but `drone` or `instance` changed: nothing is written until the name is back.

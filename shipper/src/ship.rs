@@ -1944,7 +1944,7 @@ impl Shipper {
         // be read (no descriptor, no holders, no beginning), so the target is treated as with a lost
         // state. The keys stay on the volume: back at the old store, the drone finds its set there.
         let Some(st) = &self.state.cur else { return Ok(()) };
-        let (set, snapshot, sealed) = (st.set.clone(), st.snapshot.is_some(), st.sealed);
+        let (set, snapshot, sealed) = (st.set.clone(), st.snapshot.is_some(), st.sealed && st.sealed_heads);
         let key = layout::set_prefix(&set) + layout::DESCRIPTOR;
         if self.root.get(&key).await.with_context(|| format!("descriptor of set {set}"))?.is_some() {
             return Ok(());
@@ -1988,12 +1988,16 @@ impl Shipper {
         }
         let name = self.env.name.clone();
         if let Some(st) = self.state.cur.clone() {
-            let k = self.keys.set_key(&name, &st.set)?.with_context(|| {
-                format!(
-                    "the key of set {} of target {name} is not on this instance: take it back with `set-key`, or start a new set",
+            let Some(k) = self.keys.set_key(&name, &st.set)? else {
+                // this round fails and says so; the next one goes on as with a lost state: with the
+                // set when `set-key` has brought its key back, with a new set otherwise
+                self.state.cur = None;
+                self.state.next = None;
+                bail!(
+                    "the key of set {} of target {name} is not on this instance: take it back with `set-key`, or a new set begins with the next round",
                     st.set
-                )
-            })?;
+                );
+            };
             self.cur = Some(Live::new(st, k, &self.root, &self.env.tap));
             if let Some(nx) = self.state.next.clone() {
                 match self.keys.set_key(&name, &nx.set)? {

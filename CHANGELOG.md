@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.0-alpha.7 — 2026-12-26
+
+Checked against kernel 0.12.8 (the oldest supported) and 0.13.0-beta.2. With 0.13.0-beta.2 the drone
+attaches its tasks to targets again.
+
 ### Fixed
 
 - An instance target moved to a bucket or prefix without its set begins a new set there. Before, the
