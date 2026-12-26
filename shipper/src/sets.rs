@@ -107,8 +107,18 @@ pub async fn descriptor_self(root: &dyn ObjectStore, set: &str) -> Result<Option
     descriptor_of(&bytes, set).map(Some)
 }
 
+/// The same, for deciding whose set it is: `None` for a descriptor that is missing or does not
+/// verify, an error only when the read failed, which is no answer.
+pub async fn descriptor_named(root: &dyn ObjectStore, set: &str) -> Result<Option<SetDescriptor>> {
+    let bytes = root
+        .get(&(layout::set_prefix(set) + layout::DESCRIPTOR))
+        .await
+        .with_context(|| format!("descriptor of set {set}"))?;
+    Ok(bytes.and_then(|b| descriptor_of(&b, set).ok()))
+}
+
 /// The same from the bytes of the descriptor.
-pub fn descriptor_of(bytes: &[u8], set: &str) -> Result<SetDescriptor> {
+fn descriptor_of(bytes: &[u8], set: &str) -> Result<SetDescriptor> {
     let s: Signed = serde_json::from_slice(bytes).context("not a signed object")?;
     let claimed: SetDescriptor = serde_json::from_slice(&s.body).with_context(|| format!("descriptor of set {set}"))?;
     let d: SetDescriptor = serde_json::from_slice(&Signed::open(bytes, KIND_SET, std::slice::from_ref(&claimed.signing_key))?)?;

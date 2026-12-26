@@ -984,12 +984,16 @@ async fn empty_volume_starts_a_new_set_naming_the_old_one() {
     let mut w2 = World::new(&["inhouse"], true, |c| c.drone = Some("other-drone".into())).await;
     w2.stores.insert("inhouse".into(), w.store("inhouse"));
     w2.start();
-    let real = |w: &World| w.store("inhouse").keys().into_iter().collect::<Vec<_>>();
-    let n = real(&w);
+    let keys = |w: &World| w.store("inhouse").keys().into_iter().collect::<Vec<_>>();
+    // an old upload of the owner, left open: not another drone's to abort
+    w.store("inhouse").multipart_start("sets/x", None).await.unwrap();
+    w.store("inhouse").age_uploads(Duration::hours(2));
+    let n = keys(&w);
     w2.k.add_tenant("acme");
     w2.round(later(180)).await;
     assert!(w2.has_alert("inhouse", "backup.target_foreign"));
-    assert_eq!(real(&w), n, "the other drone wrote nothing");
+    assert_eq!(keys(&w), n, "the other drone wrote nothing, no probe either");
+    assert_eq!(w.store("inhouse").open_uploads(), 1, "and aborted nothing");
 
     // the same drone name on another instance, no state: the same
     let mut w3 = World::new(&["inhouse"], true, |c| {
@@ -1003,7 +1007,34 @@ async fn empty_volume_starts_a_new_set_naming_the_old_one() {
     w3.k.add_tenant("acme");
     w3.round(later(240)).await;
     assert!(w3.has_alert("inhouse", "backup.target_foreign"));
-    assert_eq!(real(&w), n, "the other instance wrote nothing");
+    assert_eq!(keys(&w), n, "the other instance wrote nothing");
+    assert_eq!(w.store("inhouse").open_uploads(), 1);
+
+    // the descriptor cannot be read: nothing is decided and nothing written until it can
+    w3.start();
+    *w.store("inhouse").fail_gets_matching.lock().unwrap() = Some((layout::DESCRIPTOR.into(), u32::MAX));
+    let r = w3.round(later(270)).await;
+    assert!(!r[0].errors.is_empty(), "{r:?}");
+    assert!(!w3.has_alert("inhouse", "backup.target_foreign"));
+    assert_eq!(keys(&w), n, "nothing written while the owner is unknown");
+    *w.store("inhouse").fail_gets_matching.lock().unwrap() = None;
+    w3.round(later(280)).await;
+    assert!(w3.has_alert("inhouse", "backup.target_foreign"));
+
+    // a drone with a state of its own whose target is moved to this bucket: the same
+    let mut w4 = World::new(&["inhouse"], true, |c| c.drone = Some("moved-drone".into())).await;
+    let b = w4.k.add_tenant("beta");
+    w4.k.put_object(&b, "x", None);
+    let r = w4.round(later(300)).await;
+    assert!(r[0].errors.is_empty(), "{r:?}");
+    w4.drone = None;
+    w4.stores.insert("inhouse".into(), w.store("inhouse"));
+    w4.start();
+    w4.k.put_object(&b, "y", None);
+    w4.round(later(360)).await;
+    assert!(w4.has_alert("inhouse", "backup.target_foreign"));
+    assert_eq!(keys(&w), n, "the moved drone wrote nothing");
+    assert_eq!(w.store("inhouse").open_uploads(), 1);
 }
 
 /// The state is there, but `drone` or `instance` changed: nothing is written until the name is back.
@@ -1015,7 +1046,7 @@ async fn a_renamed_drone_does_not_write_on_into_its_set() {
     w.round(later(60)).await;
     let set = w.shipper("inhouse").state.set().unwrap().to_string();
     let before = set_keys(&w, "inhouse", &set).await;
-    let all = w.store("inhouse").keys().len();
+    let all: Vec<_> = w.store("inhouse").keys().into_iter().collect();
     let (drone, instance) = (w.cfg.drone.clone(), w.cfg.instance.clone());
     w.k.put_object(&a, "y", None);
     for (i, (d, n)) in [(Some("renamed".to_string()), instance.clone()), (drone.clone(), "renamed".to_string())]
@@ -1029,7 +1060,7 @@ async fn a_renamed_drone_does_not_write_on_into_its_set() {
         w.round(later(120 + 60 * i as i64)).await;
         assert!(w.has_alert("inhouse", "backup.target_foreign"));
         assert_eq!(set_keys(&w, "inhouse", &set).await, before, "nothing written under another name");
-        assert_eq!(w.store("inhouse").keys().len(), all, "no probe either");
+        assert_eq!(w.store("inhouse").keys().into_iter().collect::<Vec<_>>(), all, "no probe either");
         assert_eq!(sets_on(&w, "inhouse").await, std::slice::from_ref(&set), "no new set");
     }
     w.drone = None;

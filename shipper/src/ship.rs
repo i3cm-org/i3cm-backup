@@ -1917,26 +1917,18 @@ impl Shipper {
         d.drone == self.env.drone && d.instance == self.env.instance
     }
 
-    /// Before anything is written, the probes included: the set this drone would write on into, or the
-    /// newest one on the target when the state is lost, must carry its names.
+    /// Before anything is written, the probes included: the set in the state must carry the names of
+    /// this drone. Without a state, or when its set is not on the target (another bucket), the
+    /// newest set on the target decides.
     async fn check_names(&mut self, now: DateTime<Utc>) -> Result<()> {
-        if let Some(set) = self.state.cur.as_ref().map(|s| s.set.clone()) {
-            // head states under another name than the descriptor's would make the set unusable; a
-            // failed read is no answer
-            let bytes = self
-                .root
-                .get(&(layout::set_prefix(&set) + layout::DESCRIPTOR))
-                .await
-                .with_context(|| format!("descriptor of set {set}"))?;
-            if let Some(Ok(d)) = bytes.map(|b| crate::sets::descriptor_of(&b, &set))
-                && !self.own_names(&d)
-            {
-                return Err(self.foreign(&d, &set, now));
-            }
-            return Ok(());
+        if let Some(set) = self.state.cur.as_ref().map(|s| s.set.clone())
+            && let Some(d) = crate::sets::descriptor_named(&*self.root, &set).await?
+        {
+            // head states under another name than the descriptor's would make the set unusable
+            return if self.own_names(&d) { Ok(()) } else { Err(self.foreign(&d, &set, now)) };
         }
         for set in crate::sets::list(&*self.root).await?.into_iter().rev() {
-            let Ok(Some(d)) = crate::sets::descriptor_self(&*self.root, &set).await else { continue };
+            let Some(d) = crate::sets::descriptor_named(&*self.root, &set).await? else { continue };
             if d.target != self.env.name {
                 continue;
             }
@@ -1989,7 +1981,7 @@ impl Shipper {
         // a lost state: the descriptors on the target say whose sets they are
         let mut predecessor = None;
         for set in crate::sets::list(&*self.root).await?.into_iter().rev() {
-            let Ok(Some(d)) = crate::sets::descriptor_self(&*self.root, &set).await else { continue };
+            let Some(d) = crate::sets::descriptor_named(&*self.root, &set).await? else { continue };
             if d.target != name {
                 continue;
             }
