@@ -124,7 +124,7 @@ keeps its state when its store is changed by hand.
 |---|---|
 | of its own drone name, signed with its own key, key on the volume | continues it |
 | of its own drone name, signed with another key (empty volume) | begins a new set naming the old one as predecessor; never writes to the old one |
-| of another drone name or instance (also with the state still there) | writes nothing and raises `backup.target_foreign` |
+| of another drone name or instance (also with the state still there) | writes nothing into the sets and raises `backup.target_foreign` |
 
 While the descriptor of the predecessor cannot be read after a lost state, the drone writes nothing
 to this target and raises `backup.ship_error` each round: it cannot tell yet whether the old set

@@ -47,8 +47,10 @@ drone accounts). What differs from the file:
 - **`drone`** defaults to the name of the drone account (without `drone:`). The account the kernel
   makes for the module's drone form gives `backup.shipper`, also after a renewal. The sets carry
   `drone` and `instance`: change neither while a target is in use. Under another name the drone writes
-  nothing to the target and reports `backup.target_foreign` until the old name is back. Two drones that
-  write to the same targets need different names.
+  nothing into the sets and reports `backup.target_foreign` until the old name is back, or the target
+  gets another `prefix` and with it a new set. A target is written by one drone: a second one under
+  another name is refused in the same way; under the same `drone` and `instance` it is taken for the
+  first one with a lost volume and begins a new set.
 - **Only TLS with names.** Every `s3.endpoint` is `https://<host name>` (port 443 or none), no
   path; the webhook `https://<host name>/<path>` on port 443. `http://`, another port or an IP
   address is refused. By hand, `http://` stays possible for tests.

@@ -990,6 +990,20 @@ async fn empty_volume_starts_a_new_set_naming_the_old_one() {
     w2.round(later(180)).await;
     assert!(w2.has_alert("inhouse", "backup.target_foreign"));
     assert_eq!(real(&w), n, "the other drone wrote nothing");
+
+    // the same drone name on another instance, no state: the same
+    let mut w3 = World::new(&["inhouse"], true, |c| {
+        c.drone = Some(c.drone_name());
+        c.instance = "other-instance".into();
+    })
+    .await;
+    assert_eq!(w3.cfg.drone_name(), w.cfg.drone_name());
+    w3.stores.insert("inhouse".into(), w.store("inhouse"));
+    w3.start();
+    w3.k.add_tenant("acme");
+    w3.round(later(240)).await;
+    assert!(w3.has_alert("inhouse", "backup.target_foreign"));
+    assert_eq!(real(&w), n, "the other instance wrote nothing");
 }
 
 /// The state is there, but `drone` or `instance` changed: nothing is written until the name is back.
@@ -1022,6 +1036,7 @@ async fn a_renamed_drone_does_not_write_on_into_its_set() {
     w.start();
     let r = w.round(later(300)).await;
     assert!(r[0].errors.is_empty(), "{r:?}");
+    assert!(!w.has_alert("inhouse", "backup.target_foreign"));
     assert_eq!(w.shipper("inhouse").state.set(), Some(set.as_str()));
     assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0), "the old name goes on");
 }
