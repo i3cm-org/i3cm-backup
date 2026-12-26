@@ -1085,6 +1085,44 @@ async fn a_target_moved_to_an_empty_store_begins_a_new_set() {
     assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0));
 }
 
+/// An unfinished snapshot whose target points to an empty bucket: nothing is written there, also not in
+/// a later round; back at the old bucket it is finished with its point.
+#[tokio::test]
+async fn an_unfinished_snapshot_moved_to_an_empty_store_is_reported() {
+    let mut w = World::new(&["inhouse"], true, |c| c.mode = config::Mode::Snapshot).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    let point = w.k.lines(&a, 0).len();
+    *w.store("inhouse").fail_puts_matching.lock().unwrap() = Some(("/s/".into(), u32::MAX));
+    w.round(later(60)).await;
+    let st = w.shipper("inhouse").cur.as_ref().unwrap().st.clone();
+    assert!(st.snapshot.is_some() && !st.sealed);
+    let first = w.store("inhouse");
+
+    w.drone = None;
+    w.stores.insert("inhouse".into(), Arc::new(MemStore::new(true)));
+    w.start();
+    w.k.put_object(&a, "after the point", None);
+    for i in 0..2 {
+        w.round(later(120 + i * 60)).await;
+        assert!(w.has_alert("inhouse", "backup.snapshot_incomplete"));
+        assert!(w.store("inhouse").keys().is_empty(), "nothing written, no probe either");
+        // and a restart changes nothing
+        w.start();
+    }
+
+    w.drone = None;
+    *first.fail_puts_matching.lock().unwrap() = None;
+    w.stores.insert("inhouse".into(), first);
+    w.start();
+    for i in 0..3 {
+        w.round(later(300 + i * 60)).await;
+    }
+    let now = &w.shipper("inhouse").cur.as_ref().unwrap().st;
+    assert!(now.sealed && now.set == st.set && now.snapshot == st.snapshot);
+    assert_eq!(w.fetched("inhouse", &a).await.len(), point);
+}
+
 /// The state is there, but `drone` or `instance` changed: nothing is written until the name is back.
 #[tokio::test]
 async fn a_renamed_drone_does_not_write_on_into_its_set() {

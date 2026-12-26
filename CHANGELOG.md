@@ -6,8 +6,11 @@
 
 - An instance target moved to a bucket or prefix without its set begins a new set there. Before, the
   drone wrote on into the old set, whose descriptor, holders and beginning were missing in the new
-  place, so that nothing could be restored from it, and gave no alert. After such a move with an
-  earlier version, begin a new set (`new-set`).
+  place, so that nothing could be restored from it, and gave no alert. This version does so
+  itself at its next start, also when the move was made with an earlier version. An unfinished
+  snapshot is not begun again but reported (`backup.snapshot_incomplete`).
+- The state on the volume is kept when a target could not be opened at the start (refused or not
+  reached). Before, it was emptied and rebuilt from the target.
 
 ### Changed
 

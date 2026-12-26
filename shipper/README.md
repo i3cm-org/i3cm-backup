@@ -116,9 +116,10 @@ of `encrypt`, takes effect with the next set; two holders with the same key coun
 **A new store.** When a tenant target from a change stream names another `s3.endpoint` or
 `s3.bucket` (the tenant changed it and the operator's entry followed), the drone begins a new set
 in the new store from the start of each chain; the old store keeps its sets. An instance target whose
-store is changed by hand goes on with its set when the set is there (the bucket was copied); when it
-is not, the drone begins a new set from the start of each chain. A snapshot is not begun again; use an
-unused prefix with a new target.
+store is changed by hand goes on with its set when the set is there; stop the drone before you copy
+the bucket, since rounds missing in the copy are not noticed. When the set is not there, the drone
+begins a new one from the start of each chain. An unfinished snapshot is not begun again: the drone
+writes nothing and raises `backup.snapshot_incomplete`; a finished one stays as it is.
 
 **Ownership** (a lost state, or several drones on one target). The newest descriptor decides:
 
@@ -482,7 +483,7 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 | `backup.fork` | the target holds manifests the state does not follow |
 | `backup.retention_error` | the retention could not be renewed |
 | `backup.snapshot_complete` | (info) a snapshot set is sealed |
-| `backup.snapshot_incomplete` | (alarm) a snapshot set is sealed, but the named tenants do not reach the snapshot point: a rewound or purged tenant, or rows that cannot be read. It stands as long as the set; a one-shot command exits 1 |
+| `backup.snapshot_incomplete` | (alarm) a snapshot set is sealed, but the named tenants do not reach the snapshot point: a rewound or purged tenant, or rows that cannot be read; or an unfinished snapshot is not on the target any more (another bucket or prefix). It stands as long as the set; a one-shot command exits 1 |
 | `backup.config_invalid` | (drone) the configuration or a secret cannot be read or is not allowed; the one in effect stays. Also while a `/data/config.toml` lies on the volume |
 | `backup.paused` (level `alarm`) | (drone) `paused` is set in the drone's `base:DroneConfig` (kernel 0.13): the drone rests, nothing is backed up |
 | `backup.target_not_ready` | (drone) a target has no matching keys in `s3-credentials`; the other targets run |

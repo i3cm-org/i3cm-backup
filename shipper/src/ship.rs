@@ -1828,8 +1828,11 @@ impl Shipper {
     }
 
     fn save(&mut self) -> Result<()> {
-        self.state.cur = self.cur.as_ref().map(|l| l.st.clone());
-        self.state.next = self.next.as_ref().map(|l| l.st.clone());
+        // not opened (the target refused, or was not reached): the state on the volume stays
+        if let Some(cur) = &self.cur {
+            self.state.cur = Some(cur.st.clone());
+            self.state.next = self.next.as_ref().map(|l| l.st.clone());
+        }
         self.state_file.save(&self.state)
     }
 
@@ -1940,15 +1943,24 @@ impl Shipper {
         // The set of the state never began here: another bucket or prefix. Written on, it could not
         // be read (no descriptor, no holders, no beginning), so the target is treated as with a lost
         // state. The keys stay on the volume: back at the old store, the drone finds its set there.
-        // A snapshot is not begun again by itself.
-        if let Some(st) = self.state.cur.as_ref().filter(|st| st.snapshot.is_none()) {
-            let set = st.set.clone();
-            let key = layout::set_prefix(&set) + layout::DESCRIPTOR;
-            if self.root.get(&key).await.with_context(|| format!("descriptor of set {set}"))?.is_none() {
-                tracing::warn!(target = %self.env.name, set = %set, "the set written so far is not on the target (another bucket or prefix?); it is not written on");
-                self.state.cur = None;
-                self.state.next = None;
-            }
+        let Some(st) = &self.state.cur else { return Ok(()) };
+        let (set, snapshot, sealed) = (st.set.clone(), st.snapshot.is_some(), st.sealed);
+        let key = layout::set_prefix(&set) + layout::DESCRIPTOR;
+        if self.root.get(&key).await.with_context(|| format!("descriptor of set {set}"))?.is_some() {
+            return Ok(());
+        }
+        if !snapshot {
+            tracing::warn!(target = %self.env.name, set = %set, "the set written so far is not on the target (another bucket or prefix?); it is not written on");
+            self.state.cur = None;
+            self.state.next = None;
+        } else if !sealed {
+            // begun again it would hold another point than the one asked for
+            let detail = format!(
+                "the snapshot set {set} is not on target {} (another bucket or prefix?); nothing is written: take the old store back, or begin a new snapshot under another target name",
+                self.env.name
+            );
+            self.note("backup.snapshot_incomplete", "alarm", detail.clone(), now);
+            bail!(detail);
         }
         Ok(())
     }
