@@ -1539,6 +1539,7 @@ def clone_case(src, dst, reader, holder_pub, minio):
     source by the hash and links to it. A redaction of the source must not take the content from
     the clone, neither in the set nor in an export, whether the drone had shipped it or not."""
     st, _, v = http("GET", src.base + "/v1/version")
+    need(st == 200, "the kernel names its features", js(v))
     if "clone" not in (js(v).get("features") or []):
         log("this kernel has no clone operation: the case is left out")
         return
@@ -1550,8 +1551,9 @@ def clone_case(src, dst, reader, holder_pub, minio):
             op["types"] = {DOC: {"title": title}}
         return t.order([op], f"clone {oid}")["created"]["c"]
 
+    new = b"removed\n"
+
     def redact(oid):
-        new = b"removed\n"
         body = {"object": oid, "reason": "bench redaction",
                 "attributes": {f"{DOC}.title": "xxx", f"{DOC}.contentHash": f"sha256:{sha(new)}"}, "texts": {TEXT: "xxx"},
                 "content": {"ticket": t.upload(new, "removed.txt", "text/plain"), "deleteBlob": True,
@@ -1562,6 +1564,18 @@ def clone_case(src, dst, reader, holder_pub, minio):
     def content(who, oid):
         c, _, b = who.raw(f"/v1/objects/{oid}/content")
         return sha(b) if c == 200 else c
+
+    def redacted(who, oid):
+        """Every version with a content shows the replacement, and the old title is gone."""
+        c, _, b = who.raw(f"/v1/objects/{oid}/versions?limit=1000")
+        vs = js(b) if isinstance(js(b), list) else js(b).get("versions", [])
+        got = []
+        for v_ in vs:
+            c2, o_ = who.api("GET", f"/v1/objects/{oid}?at={v_['version']}")
+            if c2 == 200 and o_.get("content"):
+                c3, _, cb = who.raw(f"/v1/objects/{oid}/content?at={v_['version']}")
+                got.append(c3 == 200 and sha(cb) == sha(new) and [x["attributes"].get("title") for x in o_["parts"] if x["type"] == DOC] == ["xxx"])
+        return c == 200 and bool(got) and all(got)
 
     def source_of(who, oid):
         c, x = who.api("GET", f"/v1/objects/{oid}/ends/clonedFrom")
@@ -1585,6 +1599,7 @@ def clone_case(src, dst, reader, holder_pub, minio):
     redact(late)
     want = {c1: sha(datas[0]), c2: sha(datas[0]), c3: sha(datas[1])}
     need(all(content(t, o) == h for o, h in want.items()), "the kernel keeps the contents of the clones", {o: content(t, o) for o in want})
+    need(redacted(t, early) and redacted(t, late), "the redaction replaced the contents of the sources in every version")
     ids = [early, late, *want]
     snap = t.snapshot(ids)
     links = {o: source_of(t, o) for o in want}
@@ -1596,12 +1611,14 @@ def clone_case(src, dst, reader, holder_pub, minio):
     rcv, ov = verify_export(out)
     check(rc == 0 and rep.get("ok") and rcv == 0, "fetch of clones whose sources were redacted, verified",
           f"{rc} {rcv} {json.dumps(rep)[:400]} {err[-300:]} {ov[-300:]}")
+    check(all(os.path.exists(blob_file(out, sha(x))) for x in datas), "the export holds the contents the clones still have")
     rc, report, o = restore(dst, out, "--as", "clones=clones-r", name="clones")
     check(rc == 0, "restore of the clones", o[-600:])
     r = Tenant(dst, "clones-r", dst.token("clones-r"))
     same("the restored clones and sources equal the source (versions, contents, texts)", snap, r, ids)
     got = {o_: content(r, o_) for o_ in want}
     check(got == want, "every clone has its content after the redaction of its source", got)
+    check(redacted(r, early) and redacted(r, late), "the restored sources carry the replacement in every version")
     back = {o_: source_of(r, o_) for o_ in want}
     check(all(s_ in json.dumps(back[o_]) for o_, s_ in ((c1, early), (c2, c1), (c3, late))), "every restored clone names its source", back)
 
