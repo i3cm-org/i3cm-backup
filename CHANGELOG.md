@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.0-alpha.6 — 2026-12-26
+
+Checked against kernel 0.12.8 (the oldest supported) and 0.13.0-beta.1, and against the kernel's
+branch that registers the accounts of drone forms with their module.
+
 ### Fixed
 
 - A drone deployed from the module's drone form starts without `drone` in its settings. The kernel
@@ -10,15 +15,15 @@
   the kernel has renewed the account. Before this version, set `drone` in the settings.
 - A drone whose `drone` or `instance` was changed no longer writes on into its set under the new
   name, which made `fetch` and `verify` report the set as not restorable. It writes nothing into
-  the sets and reports `backup.target_foreign` until the old name is back. The same alarm now also comes for a set
-  of another instance on the target.
+  the sets and reports `backup.target_foreign` until the old name is back. The same alarm
+  now also comes for a set of another instance on the target.
 
 ### Known limits
 
 - With `tasks` 0.7 or later the drone attaches no task to a target (`tasks.part_reserved`) until the
-  kernel registers a drone's account with its module, and cannot detach one it attached before an
-  upgrade of `tasks`: the administrator of the operator tenant takes it off by hand. The backup runs on, and the alert stays in the
-  log, at the webhook and in the records of runs.
+  kernel registers the account of the module's drone form (0.13.0-beta.1 does not yet), and cannot detach one it attached before an
+  upgrade of `tasks`: the administrator of the operator tenant takes it off by
+  hand. The backup runs on, and the alert stays in the log, at the webhook and in the records of runs.
 
 ### Documentation
 

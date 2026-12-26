@@ -1226,7 +1226,10 @@ def module_case(holder_pub):
     if task:
         st, r = owner.api("POST", "/v1/orders", {"ops": [{"op": "detach", "id": t_late, "type": "tasks:Task"}], "dry_run": True})
         log(f"detach of tasks:Task by backup:owner (dry run): {st} {json.dumps(r)[:300]}")
-        check(st in (403, 404, 422) and "rights.denied" in json.dumps(r) and '"delete"' in json.dumps(r), "a detach needs delete on tasks:Task (backup:owner is refused)",
+        # tasks 0.7 and later refuse everybody but the module's bearer before the right counts
+        t = json.dumps(r)
+        check(st in (403, 404, 422) and ("rights.denied" in t and '"delete"' in t or r.get("error_id") == "tasks.part_reserved"),
+              "backup:owner may not detach the drone's task (no delete on tasks:Task, or reserved for the module)",
               f"{st} {json.dumps(r)[:300]}")
     if task or reserved:
         # the drone may delete tasks and records of runs, not targets: a target that carries a task
