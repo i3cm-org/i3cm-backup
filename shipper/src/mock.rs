@@ -11,7 +11,7 @@
 //! (`create`, `update`, `attach`, `detach`, `unlink` of an end, `delete`). Every order becomes a
 //! transaction of the operator tenant with rows `object_change`, `object_type` and the type
 //! table, as the kernel writes them. `tasks` can behave as before 0.7 (no attribute `role`) or as
-//! a kernel before 0.12.9 that reserves the role for the module's carrier.
+//! a `tasks` that reserves the role for the module's carrier.
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -88,11 +88,11 @@ pub struct ModuleMock {
     pub operator: Option<String>,
     /// `tasks` 0.6: no attribute `role` (`400 attribute.unknown`).
     pub no_role: bool,
-    /// A kernel before 0.12.9 with `tasks` 0.7: the role is the module carrier's
+    /// `tasks` 0.7 where the drone is not registered with its module: the role is the module carrier's
     /// (`422 tasks.role_reserved`).
     pub role_reserved: bool,
     /// A `tasks` that reserves a part `tasks:Task` on an object of another module's type to that
-    /// module's bearer, as on a kernel before 0.12.9 (`422 tasks.part_reserved`; after the role's
+    /// module's bearer, where the drone is not registered with it (`422 tasks.part_reserved`; after the role's
     /// refusal when both apply).
     pub part_reserved: bool,
     /// Requests of the object API answer 503.

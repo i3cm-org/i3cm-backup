@@ -391,8 +391,9 @@ its targets from objects instead of the settings, every 60 s with the rest of it
   else attached is neither changed nor detached; the drone's message waits until it is gone.
   Without a role a person may close the drone's task; it stays closed until the cause changes.
   When `tasks` reserves the part on a target to the module's bearer (`tasks.part_reserved`, also
-  after `tasks.role_reserved` and the try without the role; drones count as the bearer from
-  kernel 0.12.9), the drone attaches nothing more, logs it once and tries again after an hour;
+  after `tasks.role_reserved` and the try without the role; a drone counts
+  as the bearer only where the kernel registers its account with the module, which no release up to
+  0.13.0-alpha.4 does), the drone attaches nothing more, logs it once and tries again after an hour;
   the cause stays in the record of the run. Tasks are attached in the operator tenant only.
 - **Tenant targets** come from the change streams of the tenants: a `backup:Target` with
   `scope = "tenant"` and its `backup:Holder`s in a tenant's own room `backup`, created by the

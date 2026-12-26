@@ -118,13 +118,14 @@ from the tenants' own objects ([Tenant targets](#tenant-targets)).
   target cannot be written to for `alerts.warn`), the drone attaches a task (`tasks:Task`, role
   `backup:owner`, no `origin`) to the target and detaches it when the cause is gone, ending the
   task's links first. It never closes a task; a task with the role cannot be closed by anyone and
-  ends with the detach. Where the kernel or `tasks` refuses the role (kernels before 0.12.9), it
+  ends with the detach. Where the kernel or `tasks` refuses the role, it
   attaches the task without the role, so it is found in the room `backup`, not by the role; a
   person may then close it, and it stays closed until the cause changes. The drone knows its own
   tasks by the role, and without it by the targets it attached them to (kept in
   `/data/state/tasks.json`, so a restart keeps them). A task someone else attached to a target is
   left alone. Where `tasks` reserves the part on a target to the module's bearer
-  (`tasks.part_reserved`; a drone counts as the bearer from kernel 0.12.9), the drone attaches
+  (`tasks.part_reserved`, from `tasks` 0.7 on; a drone counts as the bearer only where the kernel
+  registers its account with the module, which no release up to 0.13.0-alpha.4 does), the drone attaches
   nothing, logs it once and tries again after an hour (the role too); the alert itself stays in the records of
   runs. Tasks are attached to targets of the operator tenant only. How long a target has not
   taken writes is counted from the drone's start.

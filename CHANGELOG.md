@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Known limits
+
+- With `tasks` 0.7 or later the drone attaches no task to a target (`tasks.part_reserved`) until the
+  kernel registers a drone's account with its module. The backup runs on, and the alert stays in the
+  log, at the webhook and in the records of runs.
+
+### Documentation
+
+- The documents describe the shipper as it is built; statements on which kernels let the drone
+  attach tasks were wrong and are corrected.
+
 ## 0.1.0-alpha.5 — 2026-12-25
 
 Checked against kernel 0.12.8 (the oldest supported) and 0.13.0-alpha.4, and against the kernel's

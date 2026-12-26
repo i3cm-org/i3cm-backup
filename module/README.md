@@ -113,8 +113,8 @@ part type `tasks:Task` to the `backup:Target` with `role: "backup:owner"`, `stat
 message in `subject`, and detaches it once the cause is gone. Whoever holds `backup:owner` finds it
 in the views of the module `tasks`.
 
-A kernel before 0.12.9 bundles `tasks` 0.6, which has no attribute `role` (`attribute.unknown`),
-and with `tasks` 0.7 reserves the role for the module's own carrier (`tasks.role_reserved`). The
+`tasks` 0.6 has no attribute `role` (`attribute.unknown`), and `tasks` 0.7 and later reserve the
+role for the module's own carrier (`tasks.role_reserved`). The
 drone then attaches the task without a role while it runs and logs this once; such a task is
 found in the target's room, not by the role, and a person may close it: it then stays closed
 until the cause changes (another message). Unreachable after the retries means: no write to the
@@ -124,8 +124,9 @@ The drone sets no `origin`. It knows its own tasks by the role `backup:owner`, a
 by the targets it attached a task to itself (kept in its state, so a restart keeps them); a task
 someone else attached to a target is neither changed nor detached (the part type can be attached
 only once, so the drone's message waits until that task is gone). The drone never closes a task.
-Where `tasks` reserves the part on a target to the module's bearer (`tasks.part_reserved`; a drone
-counts as the bearer from kernel 0.12.9), the drone attaches no task, logs it once and tries again
+Where `tasks` reserves the part on a target to the module's bearer (`tasks.part_reserved`, from
+`tasks` 0.7 on; a drone counts as the bearer only where the kernel registers its account with the
+module, which no release up to 0.13.0-alpha.4 does), the drone attaches no task, logs it once and tries again
 after an hour; the cause stays visible in the records of runs. Tasks are attached to targets in
 the operator tenant only. Before detaching, the drone ends the
 links at the task's ends (and any end the kernel names in its refusal).

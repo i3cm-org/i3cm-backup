@@ -4,8 +4,8 @@
 //! with the message in `subject`, `status: "open"` and the role `backup:owner`; it detaches the
 //! part once the cause is gone. Nobody closes a task with a role: only the detach ends it.
 //!
-//! * **Role.** `tasks` 0.6 (bundled with kernel 0.12.8) has no attribute `role`, and before kernel
-//!   0.12.9 only a module's carrier may write a role of its module. The drone attaches with the
+//! * **Role.** `tasks` 0.6 (bundled with kernel 0.12.8) has no attribute `role`, and later
+//!   ones let only a module's bearer write a role of its module. The drone attaches with the
 //!   role first; when the kernel or `tasks` refuses the role (`attribute.unknown` for `role`,
 //!   `tasks.role_reserved`, `tasks.role_invalid`), it attaches without, and keeps to that while
 //!   it runs (logged once).
@@ -25,8 +25,9 @@
 //!   role cannot be closed: it ends only when the drone detaches it. The drone never closes a
 //!   task.
 //! * **Reserved part:** a version of `tasks` may refuse a part `tasks:Task` on an object of another
-//!   module's type to anyone but that module's bearer (`tasks.part_reserved`; a drone counts as
-//!   the bearer of its module from kernel 0.12.9). Then the drone changes no task in that run and
+//!   module's type to anyone but that module's bearer (`tasks.part_reserved`). A
+//!   drone counts as the bearer only where the kernel registers its account with the module
+//!   (`base:Registered`). Otherwise the drone changes no task in that run and
 //!   tries again after [`RESERVED_PAUSE`] (logged once); the cause stays visible as an alert and
 //!   in the records of runs.
 
@@ -91,7 +92,7 @@ struct OwnFile {
 }
 
 /// Whether a refusal is about the role, by its error id: the attribute `role` is unknown (`tasks`
-/// before 0.7), or only the module's carrier may write it (kernel before 0.12.9).
+/// before 0.7), or only the module's carrier may write it (a kernel that does not register the drone with its module).
 pub fn refuses_role(e: &ApiError) -> bool {
     match e.id() {
         "attribute.unknown" => e.attribute() == Some("role"),
@@ -246,7 +247,7 @@ impl Tasks {
                 Err(e) if e.id() == "tasks.part_reserved" => {
                     if !self.reserved_logged {
                         self.reserved_logged = true;
-                        tracing::warn!(target = %name, "the module tasks refuses the drone a task on backup:Target ({e}); before kernel 0.12.9 the drone is not the bearer of its module. No task is attached; the alerts stay visible in the records of runs. Tried again every hour");
+                        tracing::warn!(target = %name, "the module tasks refuses the drone a task on backup:Target ({e}); the kernel does not count the drone as the bearer of its module. No task is attached; the alerts stay visible in the records of runs. Tried again every hour");
                     }
                     self.reserved_until = Some(now + chrono::Duration::from_std(RESERVED_PAUSE).unwrap_or_default());
                     out.push(Done::Failed {

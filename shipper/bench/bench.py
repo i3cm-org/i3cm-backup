@@ -1159,7 +1159,24 @@ def module_case(holder_pub):
     def task_of(tid):
         o = objects(ops, [tid])
         return attrs(o[0], "tasks:Task") if o else None
-    task = wait(lambda: task_of(t_late), "a task is attached to modlate (not ready)")
+    # `tasks` from 0.7 on leaves a task on a module's object to the module's bearer; where the kernel
+    # does not count the drone as one, it attaches none, says so and keeps the alert
+    def refused():
+        """The drone's lines on a task refused, from its whole log."""
+        p = docker("logs", name, check_rc=False)
+        return [l_ for l_ in (p.stdout + p.stderr).splitlines() if "refuses the drone a task on backup:Target" in l_]
+    task = wait(lambda: task_of(t_late) or (refused() and "reserved"), "a task is attached to modlate (not ready), or refused by tasks")
+    reserved = task == "reserved"
+    if reserved:
+        task = None
+        log("tasks reserves the part: " + " | ".join(refused())[:900])
+        check(any("tasks.part_reserved" in l_ for l_ in refused()) and task_of(t_late) is None, "tasks refuses the drone the part (tasks.part_reserved), none is attached")
+        check(wait(lambda: any("target_not_ready" in json.dumps(r_.get("alerts")) for r_ in runs() if r_.get("target") == "modlate"),
+                   "without a task the alert stands in the records of runs"), "without a task the alert stands in the records of runs")
+        # a task of the operator's own, for the check of the deletion below
+        ops.order([{"op": "attach", "id": t_late, "type": "tasks:Task", "values": {"subject": "by the operator", "status": "open"}},
+                   {"op": "link", "reference": "tasks:Task.assignees", "from": t_late, "to": owner_id}],
+                  "the operator attaches a task to modlate")
     if task:
         check(task.get("status") == "open" and "not ready" in (task.get("subject") or ""), "the task is open and says why",
               json.dumps(task))
@@ -1172,7 +1189,8 @@ def module_case(holder_pub):
         acme_t.create(f"module bench {i}")
         time.sleep(12)
     later = wait(lambda: [r_ for r_ in runs() if r_.get("target") == "mods" and not r_.get("full")], "records that are not full follow progress")
-    # the page's list queries
+    # the page's list queries; the records seen first may be gone by the retention
+    full = sorted((r_ for r_ in runs() if r_.get("target") == "mods" and r_.get("full")), key=lambda r_: r_["at"])[-1:] or full
     st, r = ops.api("GET", "/v1/types/backup:Run/objects?where=" + urllib.parse.quote("full = true") + "&limit=500")
     check(st == 200 and full and any(x["id"] == full[0]["_id"] for x in r), "where=full = true finds the full record", json.dumps(r)[:300])
     all_ids = ids(ops, "attr=at")
@@ -1199,13 +1217,16 @@ def module_case(holder_pub):
         log(f"detach of tasks:Task by backup:owner (dry run): {st} {json.dumps(r)[:300]}")
         check(st in (403, 404, 422) and "rights.denied" in json.dumps(r) and '"delete"' in json.dumps(r), "a detach needs delete on tasks:Task (backup:owner is refused)",
               f"{st} {json.dumps(r)[:300]}")
+    if task or reserved:
         # the drone may delete tasks and records of runs, not targets: a target that carries a task
-        # it attached is no exception, whatever the kernel asks of a deletion
+        # is no exception, whatever the kernel asks of a deletion
         st, r = Tenant(k, "ops", tok).api("DELETE", f"/v1/objects/{t_late}?dry_run=true")
         # refused for the right, by the kernel or by the module tasks; not for some other conflict
         check(st in (403, 404, 409, 422) and any(e_ in json.dumps(r) for e_ in ("rights.denied", "tasks.delete_reserved")),
-              "the drone may not delete a target that carries its task", f"{st} {json.dumps(r)[:400]}")
+              "the drone may not delete a target that carries a task", f"{st} {json.dumps(r)[:400]}")
         log(f"DELETE ?dry_run=true of a target with a task by the drone: {st} {json.dumps(r)[:300]}")
+    if reserved:
+        ops.order([{"op": "unlink", "id": t_late, "end": "assignees"}, {"op": "detach", "id": t_late, "type": "tasks:Task"}], "the operator takes the task off again")
     # the fix: keys for modlate; the target runs, the task is detached
     put_secret("secret.s3-credentials", json.dumps({"mods": keys, "modlate": keys, "fromsettings": keys}), 10001, vol=vol)
     gone = wait(lambda: "modlate" in (status().get("targets") or []) and task_of(t_late) is None, "after the fix modlate runs and its task is detached", 200)
@@ -1248,12 +1269,12 @@ def module_case(holder_pub):
     check(c1 - c0 == 0 if foreign == 0 else c1 - c0 <= foreign,
           "records of runs and their deletion beget no records (three passes of the retention)",
           f"{c1 - c0} records not full after {foreign} other transactions")
-    tenant_target_case(k, acme, did, tok, keys, ca, endpoint, holder_pub, vol, status, runs, wait)
+    tenant_target_case(k, acme, did, tok, keys, ca, endpoint, holder_pub, vol, status, runs, wait, reserved)
     docker("stop", "-t", "30", name, check_rc=False, timeout=90)
     k.stop()
 
 
-def tenant_target_case(k, acme, did, tok, keys, ca, endpoint, holder_pub, vol, status, runs, wait):
+def tenant_target_case(k, acme, did, tok, keys, ca, endpoint, holder_pub, vol, status, runs, wait, reserved):
     """A tenant target from the tenant's change stream: the tenant's admin creates target and
     holder in acme; it waits for the operator; with the operator's entry the drone ships acme to
     the fixed prefix; fetch and restore from it; a bucket that does not match the entry; the
@@ -1327,7 +1348,7 @@ def tenant_target_case(k, acme, did, tok, keys, ca, endpoint, holder_pub, vol, s
         p_ = sh([SHIPPER, "sets", "--config", host.config, "--target", tt], check_rc=False, quiet=True)
         return {s_["set"]: (s_.get("heads_at"), s_.get("objects")) for s_ in js(p_.stdout.encode())} if p_.returncode == 0 else {}
 
-    pause_case(k, admin, did, tok, tt, status, sets_info, wait)
+    pause_case(k, admin, did, tok, tt, status, sets_info, wait, reserved)
 
     # a kernel that protects references: a holder a target names cannot be deleted
     protects = admin.api("GET", f"/v1/objects/{holder}/blockers")[0] == 200
@@ -1372,9 +1393,9 @@ def tenant_target_case(k, acme, did, tok, keys, ca, endpoint, holder_pub, vol, s
         check(st == 200, "the holder of a deleted target only can be deleted", f"{st} {json.dumps(e_)[:400]}")
 
 
-def pause_case(k, admin, did, tok, tt, status, sets_info, wait):
+def pause_case(k, admin, did, tok, tt, status, sets_info, wait, reserved):
     """`paused` in the drone's base:DroneConfig (kernel 0.13): nothing goes to any target, with an
-    alarm and a task, until it is taken back."""
+    alarm and (unless `tasks` refuses the drone one) a task, until it is taken back."""
     st, _, b = http("GET", k.base + "/v1/drones/me", tok)
     if "paused" not in (js(b).get("config") or {}):
         log("this kernel has no switch `paused`: the case is left out")
@@ -1389,10 +1410,12 @@ def pause_case(k, admin, did, tok, tt, status, sets_info, wait):
         task = (((s_.get("module") or {}).get("targets") or {}).get("mods") or {}).get("task") or ""
         return bool(s_.get("paused")), "backup.paused" in json.dumps(s_.get("alerts")), "paused" in task
 
+    name = "paused: the alarm is open" + ("" if reserved else " and mods carries a task")
     switch(True)
-    if not wait(lambda: state() == (True, True, True), "paused: the alarm is open and mods carries a task", 200):
+    if not wait(lambda: state() == (True, True, not reserved), name, 200):
+        switch(False)  # or the cases after this one meet a drone at rest
         return
-    check(True, "paused: the alarm is open and mods carries a task")
+    check(True, name)
     i1 = sets_info()
     admin.create("written in the pause")
     time.sleep(75)
