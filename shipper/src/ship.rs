@@ -1937,6 +1937,19 @@ impl Shipper {
             }
             break;
         }
+        // The set of the state never began here: another bucket or prefix. Written on, it could not
+        // be read (no descriptor, no holders, no beginning), so the target is treated as with a lost
+        // state. The keys stay on the volume: back at the old store, the drone finds its set there.
+        // A snapshot is not begun again by itself.
+        if let Some(st) = self.state.cur.as_ref().filter(|st| st.snapshot.is_none()) {
+            let set = st.set.clone();
+            let key = layout::set_prefix(&set) + layout::DESCRIPTOR;
+            if self.root.get(&key).await.with_context(|| format!("descriptor of set {set}"))?.is_none() {
+                tracing::warn!(target = %self.env.name, set = %set, "the set written so far is not on the target (another bucket or prefix?); it is not written on");
+                self.state.cur = None;
+                self.state.next = None;
+            }
+        }
         Ok(())
     }
 
@@ -2851,8 +2864,8 @@ impl Shipper {
     /// A tenant target of a change stream that names another store than its sets were written to
     /// (the tenant changed address or bucket, and the operator's entry followed): its sets are
     /// not there; a new set begins in the new store, the old one stays where it is and its key
-    /// leaves the volume. Only in the drone, only for tenant targets: an instance target keeps
-    /// its state when its store is changed by hand.
+    /// leaves the volume. Only in the drone, only for tenant targets: for an instance target
+    /// `check_names` looks whether its set is in the store.
     pub fn follow_store(&mut self) {
         if crate::keys::tenant_target(&self.env.name).is_none() {
             return;

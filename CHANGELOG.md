@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- An instance target moved to a bucket or prefix without its set begins a new set there. Before, the
+  drone wrote on into the old set, whose descriptor, holders and beginning were missing in the new
+  place, so that nothing could be restored from it, and gave no alert. After such a move with an
+  earlier version, begin a new set (`new-set`).
+
 ### Changed
 
 - The names of a set on the target are compared before the start probes: on a target of another

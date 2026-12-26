@@ -115,8 +115,10 @@ of `encrypt`, takes effect with the next set; two holders with the same key coun
 
 **A new store.** When a tenant target from a change stream names another `s3.endpoint` or
 `s3.bucket` (the tenant changed it and the operator's entry followed), the drone begins a new set
-in the new store from the start of each chain; the old store keeps its sets. An instance target
-keeps its state when its store is changed by hand.
+in the new store from the start of each chain; the old store keeps its sets. An instance target whose
+store is changed by hand goes on with its set when the set is there (the bucket was copied); when it
+is not, the drone begins a new set from the start of each chain. A snapshot is not begun again; use an
+unused prefix with a new target.
 
 **Ownership** (a lost state, or several drones on one target). The newest descriptor decides:
 

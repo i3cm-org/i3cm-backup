@@ -1052,6 +1052,39 @@ async fn empty_volume_starts_a_new_set_naming_the_old_one() {
     assert_eq!(w.store("inhouse").open_uploads(), 1);
 }
 
+/// The state is there, but the target points to an empty bucket: a new, complete set there; back at the
+/// old bucket the old set goes on.
+#[tokio::test]
+async fn a_target_moved_to_an_empty_store_begins_a_new_set() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    w.round(later(60)).await;
+    let old = w.shipper("inhouse").state.set().unwrap().to_string();
+    let first = w.store("inhouse");
+    let before = set_keys(&w, "inhouse", &old).await;
+
+    w.drone = None;
+    w.stores.insert("inhouse".into(), Arc::new(MemStore::new(true)));
+    w.start();
+    w.k.put_object(&a, "y", None);
+    let r = w.round(later(120)).await;
+    assert!(r[0].errors.is_empty(), "{r:?}");
+    let new = w.shipper("inhouse").state.set().unwrap().to_string();
+    assert_ne!(new, old);
+    assert_eq!(sets_on(&w, "inhouse").await, std::slice::from_ref(&new), "nothing of the old set in the new store");
+    assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0), "complete from seq 1");
+
+    w.drone = None;
+    w.stores.insert("inhouse".into(), first);
+    assert_eq!(set_keys(&w, "inhouse", &old).await, before, "the old set untouched");
+    w.start();
+    let r = w.round(later(180)).await;
+    assert!(r[0].errors.is_empty(), "{r:?}");
+    assert_eq!(w.shipper("inhouse").state.set(), Some(old.as_str()), "the old set goes on");
+    assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0));
+}
+
 /// The state is there, but `drone` or `instance` changed: nothing is written until the name is back.
 #[tokio::test]
 async fn a_renamed_drone_does_not_write_on_into_its_set() {
