@@ -44,10 +44,11 @@ drone accounts). What differs from the file:
 - **No credentials in the settings.** The kernel refuses keys that look like credentials, and
   the drone needs none there: `s3.access_key_file` and `s3.secret_key_file` are refused; the keys
   come from the secret `s3-credentials`.
-- **`drone`** defaults to the name of the drone account (without `drone:`), with `-` for every
-  character a name may not have: `backup-shipper` for the account the kernel makes for the module's
-  drone form. Set it when the account is replaced (a renewed one has another name): under another name
-  the drone takes its own target for a foreign one (`backup.target_foreign`).
+- **`drone`** defaults to the name of the drone account (without `drone:`). The account the kernel
+  makes for the module's drone form gives `backup.shipper`, also after a renewal. The sets carry
+  `drone` and `instance`: change neither while a target is in use. Under another name the drone writes
+  nothing to the target and reports `backup.target_foreign` until the old name is back. Two drones that
+  write to the same targets need different names.
 - **Only TLS with names.** Every `s3.endpoint` is `https://<host name>` (port 443 or none), no
   path; the webhook `https://<host name>/<path>` on port 443. `http://`, another port or an IP
   address is refused. By hand, `http://` stays possible for tests.

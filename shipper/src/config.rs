@@ -462,10 +462,16 @@ pub fn valid_name(n: &str) -> bool {
     (1..=64).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// The drone's name from the name of its account: what [`valid_name`] does not allow becomes `-`.
-/// The account the kernel makes for a module's drone form is called `<module>:<form>`.
+/// The drone's name from the name of its account. The account the kernel makes for a module's drone
+/// form is called `<module>:<form>`, a renewed one `<module>:<form>:<8 hex digits>`: both give
+/// `<module>.<form>`, so that a renewal does not change the name the drone's sets carry. Any other
+/// name stays as it is.
 pub fn name_of_account(n: &str) -> String {
-    n.chars().take(64).map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).collect()
+    match n.split(':').collect::<Vec<_>>()[..] {
+        [m, f] => format!("{m}.{f}"),
+        [m, f, x] if x.len() == 8 && x.bytes().all(|b| b.is_ascii_hexdigit()) => format!("{m}.{f}"),
+        _ => n.to_string(),
+    }
 }
 
 fn run_retention() -> Duration {
@@ -944,9 +950,11 @@ secret_key_file = "/s"
         assert_eq!(c.drone_name(), "backup-1");
         // the account the kernel makes for the drone form of the module
         let f = |n: &str| Config::from_settings(&s, Path::new("/data"), Path::new("/c"), Some(n)).unwrap().drone_name();
-        assert_eq!(f("backup:shipper"), "backup-shipper");
-        assert_eq!(f("backup:shipper:0a1b2c3d"), "backup-shipper-0a1b2c3d");
-        assert_eq!(f(&"ä".repeat(80)), "-".repeat(64));
+        assert_eq!(f("backup:shipper"), "backup.shipper");
+        assert_eq!(f("backup:shipper:0a1b2c3d"), "backup.shipper", "a renewed account keeps the name");
+        for bad in ["backup shipper", "a:b:c", "a:b:0a1b2c3d:e", &"x".repeat(65)] {
+            assert!(Config::from_settings(&s, Path::new("/data"), Path::new("/c"), Some(bad)).is_err(), "{bad}");
+        }
         // a name given in the settings is not changed but refused
         let mut b = s.clone();
         b["drone"] = serde_json::json!("backup:shipper");

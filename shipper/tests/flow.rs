@@ -992,6 +992,40 @@ async fn empty_volume_starts_a_new_set_naming_the_old_one() {
     assert_eq!(real(&w), n, "the other drone wrote nothing");
 }
 
+/// The state is there, but `drone` or `instance` changed: nothing is written until the name is back.
+#[tokio::test]
+async fn a_renamed_drone_does_not_write_on_into_its_set() {
+    let mut w = World::new(&["inhouse"], true, |_| {}).await;
+    let a = w.k.add_tenant("acme");
+    w.k.put_object(&a, "x", None);
+    w.round(later(60)).await;
+    let set = w.shipper("inhouse").state.set().unwrap().to_string();
+    let before = set_keys(&w, "inhouse", &set).await;
+    let (drone, instance) = (w.cfg.drone.clone(), w.cfg.instance.clone());
+    w.k.put_object(&a, "y", None);
+    for (i, (d, n)) in [(Some("renamed".to_string()), instance.clone()), (drone.clone(), "renamed".to_string())]
+        .into_iter()
+        .enumerate()
+    {
+        w.drone = None;
+        w.cfg.drone = d.or_else(|| Some(instance.clone()));
+        w.cfg.instance = n;
+        w.start();
+        w.round(later(120 + 60 * i as i64)).await;
+        assert!(w.has_alert("inhouse", "backup.target_foreign"));
+        assert_eq!(set_keys(&w, "inhouse", &set).await, before, "nothing written under another name");
+        assert_eq!(sets_on(&w, "inhouse").await, [set.clone()], "no new set");
+    }
+    w.drone = None;
+    w.cfg.drone = drone;
+    w.cfg.instance = instance;
+    w.start();
+    let r = w.round(later(300)).await;
+    assert!(r[0].errors.is_empty(), "{r:?}");
+    assert_eq!(w.shipper("inhouse").state.set(), Some(set.as_str()));
+    assert_eq!(w.fetched("inhouse", &a).await, w.k.lines(&a, 0), "the old name goes on");
+}
+
 #[tokio::test]
 async fn new_tenant_gets_a_chain_and_the_tenant_list_names_it() {
     let mut w = World::new(&["inhouse"], true, |_| {}).await;

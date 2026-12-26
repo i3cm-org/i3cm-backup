@@ -124,7 +124,7 @@ keeps its state when its store is changed by hand.
 |---|---|
 | of its own drone name, signed with its own key, key on the volume | continues it |
 | of its own drone name, signed with another key (empty volume) | begins a new set naming the old one as predecessor; never writes to the old one |
-| of another drone name | writes nothing and raises `backup.target_foreign` |
+| of another drone name or instance (also with the state still there) | writes nothing and raises `backup.target_foreign` |
 
 While the descriptor of the predecessor cannot be read after a lost state, the drone writes nothing
 to this target and raises `backup.ship_error` each round: it cannot tell yet whether the old set
@@ -476,7 +476,7 @@ waits in the state and is sent again, in order, after 10 s, doubling up to 15 mi
 | `backup.content_unavailable` | a content does not come and was not waived |
 | `backup.ship_error`, `backup.heads_error` | a write failed |
 | `backup.no_object_lock`, `backup.no_conditional_put` | the target is unfit; nothing is written |
-| `backup.target_foreign` | the target belongs to another drone |
+| `backup.target_foreign` | the target belongs to another drone or instance, or `drone` or `instance` was changed |
 | `backup.fork` | the target holds manifests the state does not follow |
 | `backup.retention_error` | the retention could not be renewed |
 | `backup.snapshot_complete` | (info) a snapshot set is sealed |

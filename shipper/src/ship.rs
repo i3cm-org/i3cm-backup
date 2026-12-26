@@ -1911,6 +1911,26 @@ impl Shipper {
         }
     }
 
+    /// Whether a set carries the names of this drone and its instance.
+    fn own_names(&self, d: &layout::SetDescriptor) -> bool {
+        d.drone == self.env.drone && d.instance == self.env.instance
+    }
+
+    /// The alarm for a set under other names, and the error that ends the round.
+    fn foreign(&mut self, d: &layout::SetDescriptor, set: &str, now: DateTime<Utc>) -> anyhow::Error {
+        let (name, drone, instance) = (self.env.name.clone(), self.env.drone.clone(), self.env.instance.clone());
+        self.note(
+            "backup.target_foreign",
+            "alarm",
+            format!(
+                "target {name} holds set {set} of drone {} of instance {}, this is drone {drone} of instance {instance}; nothing is written",
+                d.drone, d.instance
+            ),
+            now,
+        );
+        anyhow::anyhow!("target {name} belongs to drone {} of instance {}", d.drone, d.instance)
+    }
+
     /// Open the sets of the state, or find the drone's own set on the target (a lost state), or
     /// start the first one.
     async fn open(&mut self, now: DateTime<Utc>) -> Result<Option<String>> {
@@ -1919,6 +1939,17 @@ impl Shipper {
         }
         let name = self.env.name.clone();
         if let Some(st) = self.state.cur.clone() {
+            // head states under another name than the descriptor's would make the set unusable; a
+            // failed read is no answer
+            self.root
+                .get(&(layout::set_prefix(&st.set) + layout::DESCRIPTOR))
+                .await
+                .with_context(|| format!("descriptor of set {}", st.set))?;
+            if let Ok(Some(d)) = crate::sets::descriptor_self(&*self.root, &st.set).await
+                && !self.own_names(&d)
+            {
+                return Err(self.foreign(&d, &st.set, now));
+            }
             let k = self.keys.set_key(&name, &st.set)?.with_context(|| {
                 format!(
                     "the key of set {} of target {name} is not on this instance: take it back with `set-key`, or start a new set",
@@ -1941,15 +1972,9 @@ impl Shipper {
             if d.target != name {
                 continue;
             }
-            if d.drone != self.env.drone {
+            if !self.own_names(&d) {
                 if predecessor.is_none() {
-                    self.note(
-                        "backup.target_foreign",
-                        "alarm",
-                        format!("target {name} holds set {set} of drone {}; nothing is written", d.drone),
-                        now,
-                    );
-                    bail!("target {name} belongs to drone {}", d.drone);
+                    return Err(self.foreign(&d, &set, now));
                 }
                 continue;
             }

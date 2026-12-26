@@ -1160,7 +1160,7 @@ def module_case(holder_pub):
         r0 = dict(full[0], tenants=shipped[0]["tenants"])
         ten = {t_["tenant"]: t_ for t_ in r0.get("tenants") or []}
         a_ = ten.get(acme.id) or {}
-        check(r0.get("drone") == "backup-shipper" and r0.get("set") and r0.get("setStartedAt") and ops.id in ten and acme.id in ten
+        check(r0.get("drone") == "backup.shipper" and r0.get("set") and r0.get("setStartedAt") and ops.id in ten and acme.id in ten
               and a_.get("name") == "acme" and all(k_ in a_ for k_ in ("shippedSeq", "completeSeq", "shippedAt", "headSeq", "headAt", "redacted", "purged")),
               "the full record names drone, set and every tenant of the scope; a later record gives every field", json.dumps(r0)[:800])
     # the task on the target that is not ready

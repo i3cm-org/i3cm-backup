@@ -6,8 +6,12 @@
 
 - A drone deployed from the module's drone form starts without `drone` in its settings. The kernel
   calls its account `backup:shipper`; the colon made the drone refuse its configuration
-  (`backup.config_invalid`), and nothing was backed up. The name is now `backup-shipper`. Before this
-  version, set `drone` in the settings.
+  (`backup.config_invalid`), and nothing was backed up. The name is now `backup.shipper`, also after
+  the kernel has renewed the account. Before this version, set `drone` in the settings.
+- A drone whose `drone` or `instance` was changed no longer writes on into its set under the new
+  name, which made `fetch` and `verify` report the set as not restorable. It writes nothing and
+  reports `backup.target_foreign` until the old name is back. The same alarm now also comes for a set
+  of another instance on the target.
 
 ### Known limits
 
