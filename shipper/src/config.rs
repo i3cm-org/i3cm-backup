@@ -462,6 +462,12 @@ pub fn valid_name(n: &str) -> bool {
     (1..=64).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// The drone's name from the name of its account: what [`valid_name`] does not allow becomes `-`.
+/// The account the kernel makes for a module's drone form is called `<module>:<form>`.
+pub fn name_of_account(n: &str) -> String {
+    n.chars().take(64).map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).collect()
+}
+
 fn run_retention() -> Duration {
     Duration::from_secs(30 * 86400)
 }
@@ -537,7 +543,7 @@ impl Config {
 
     /// The configuration of a drone from the settings of its `base:DroneConfig` (a JSON object
     /// of the same shape as the file). The places on the volume are fixed and may not be given;
-    /// `drone` defaults to `name`, the name of the drone account. Checked like a file, and for
+    /// `drone` defaults to `name`, the name of the drone account ([`name_of_account`]). Checked like a file, and for
     /// the way out of a deployment ([`Config::check_drone`]).
     pub fn from_settings(settings: &serde_json::Value, data_dir: &Path, ca_file: &Path, name: Option<&str>) -> Result<Config> {
         let mut m = settings.as_object().context("the settings are not a JSON object")?.clone();
@@ -550,7 +556,7 @@ impl Config {
         m.insert("signing_key_file".into(), path(data_dir.join("signing.key")));
         let mut c: Config = serde_json::from_value(serde_json::Value::Object(m))?;
         if c.drone.is_none() {
-            c.drone = name.map(String::from);
+            c.drone = name.map(name_of_account);
         }
         c.ca_file = Some(ca_file.into());
         c.apply_profile();
@@ -936,6 +942,15 @@ secret_key_file = "/s"
         assert_eq!(c.signing_key_file, Path::new("/data/signing.key"));
         assert_eq!(c.ca_file.as_deref(), Some(Path::new("/run/secrets/secret.ca-bundle")));
         assert_eq!(c.drone_name(), "backup-1");
+        // the account the kernel makes for the drone form of the module
+        let f = |n: &str| Config::from_settings(&s, Path::new("/data"), Path::new("/c"), Some(n)).unwrap().drone_name();
+        assert_eq!(f("backup:shipper"), "backup-shipper");
+        assert_eq!(f("backup:shipper:0a1b2c3d"), "backup-shipper-0a1b2c3d");
+        assert_eq!(f(&"ä".repeat(80)), "-".repeat(64));
+        // a name given in the settings is not changed but refused
+        let mut b = s.clone();
+        b["drone"] = serde_json::json!("backup:shipper");
+        assert!(Config::from_settings(&b, Path::new("/data"), Path::new("/c"), None).is_err());
         assert_eq!(c.poll().as_secs(), 10);
         for k in DRONE_FIXED {
             let mut b = s.clone();

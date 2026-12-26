@@ -163,7 +163,9 @@ docker network ls -q --filter label=i3cm.bench=<prefix> | xargs -r docker networ
     third kernel on its own database, with `I3CM_ALLOW_DEVELOPMENT` and
     `I3CM_ALLOW_UNSIGNED_PACKAGES`, installs it (`i3cm-server module install`), and the operator
     activates it. A `backup:Holder` and two `backup:Target` objects are created over the API, one
-    without keys in `s3-credentials`; the settings hold a target of their own. The drone image
+    without keys in `s3-credentials`; the settings hold a target of their own. The drone runs with the
+    account the kernel made for the module's drone form (`backup:shipper`) and without `drone` in its
+    settings, so its records name `backup-shipper`. The drone image
     (`run_interval` 10 s, `run_retention` 1 min with the test switch
     `I3CM_SHIPPER_SHORT_RETENTION=1`, which also makes a full record due every 30 s) takes its targets from the objects and ignores the
     settings' target with a hint, writes a full `backup:Run` with every tenant of its scope and

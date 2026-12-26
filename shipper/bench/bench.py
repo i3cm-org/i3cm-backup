@@ -1003,10 +1003,18 @@ def module_case(holder_pub):
     st, a = ops.api("POST", "/v1/assignments", {"profile": "backup:owner", "carrier": owner_id})
     need(st in (200, 201), "assign backup:owner to owner1", a)
     owner = Tenant(k, "ops", k.token("ops", "owner1"))
-    # the drone: base:backupReader and backup:drone, scope ops and acme
-    st, d = ops.api("POST", "/v1/drones", {"name": "bench-m", "profiles": ["base:backupReader", "backup:drone"], "ttl": 30})
-    need(st in (200, 201), "drone account with base:backupReader and backup:drone", d)
-    did = d.get("id") or d.get("drone", {}).get("id")
+    # the drone: the account the kernel made for the module's drone form when it was activated, with
+    # base:backupReader and backup:drone, scope ops and acme; its deployment is not approved, so the
+    # token comes from the tenant's administrator
+    st, ds = ops.api("GET", "/v1/drones")
+    ds = ds if isinstance(ds, list) else ds.get("drones") or []
+    did = next((x["id"] for x in ds if x.get("name") == "backup:shipper"), None)
+    need(st == 200 and did, "the kernel made the drone account of the form backup:shipper", ds)
+    for pr in ("base:backupReader", "backup:drone"):
+        st, a = ops.api("POST", "/v1/assignments", {"profile": pr, "carrier": did})
+        need(st in (200, 201), f"assign {pr} to the drone", a)
+    st, d = ops.api("POST", f"/v1/drones/{did}/rotate-token", {"ttl": 30})
+    need(st in (200, 201), "a token for the drone", d)
     tok = d["token"]["token"] if isinstance(d.get("token"), dict) else d["token"]
     st, sc = k.op("PUT", f"/v1/operator/backup-scopes/{did}", {"tenants": [ops.id, acme.id]})
     need(st == 200, "scope of the module's drone", sc)
@@ -1152,7 +1160,7 @@ def module_case(holder_pub):
         r0 = dict(full[0], tenants=shipped[0]["tenants"])
         ten = {t_["tenant"]: t_ for t_ in r0.get("tenants") or []}
         a_ = ten.get(acme.id) or {}
-        check(r0.get("drone") == "bench-m" and r0.get("set") and r0.get("setStartedAt") and ops.id in ten and acme.id in ten
+        check(r0.get("drone") == "backup-shipper" and r0.get("set") and r0.get("setStartedAt") and ops.id in ten and acme.id in ten
               and a_.get("name") == "acme" and all(k_ in a_ for k_ in ("shippedSeq", "completeSeq", "shippedAt", "headSeq", "headAt", "redacted", "purged")),
               "the full record names drone, set and every tenant of the scope; a later record gives every field", json.dumps(r0)[:800])
     # the task on the target that is not ready

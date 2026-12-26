@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- A drone deployed from the module's drone form starts without `drone` in its settings. The kernel
+  calls its account `backup:shipper`; the colon made the drone refuse its configuration
+  (`backup.config_invalid`), and nothing was backed up. The name is now `backup-shipper`. Before this
+  version, set `drone` in the settings.
+
 ### Known limits
 
 - With `tasks` 0.7 or later the drone attaches no task to a target (`tasks.part_reserved`) until the
